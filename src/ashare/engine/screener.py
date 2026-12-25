@@ -173,14 +173,14 @@ def stage1_filter_candidates(
     *,
     attack_boards: list[dict[str, Any]],
     constituents_by_board: Mapping[str, list[dict[str, Any]]],
-    total_equity: float,
+    total_equity: float | None = None,
     account_cfg: Mapping[str, Any],
     filters_cfg: Mapping[str, Any],
     quote_time_bj: str | datetime | None = None,
     is_closed: bool = False,
     top_n: int = 20,
 ) -> list[dict[str, Any]]:
-    """Stage 1 watchlist pre-filter (decoupled from available_cash so full-position & midday still emit watchlist)."""
+    """Stage 1 watchlist pre-filter (supports capital-agnostic cloud mode when total_equity=None)."""
     fees_cfg = account_cfg["fees"]
     lot_size = int(account_cfg.get("lot_size", 100))
     slip = float(fees_cfg.get("slippage_one_way_pct", 0.0010))
@@ -220,11 +220,12 @@ def stage1_filter_candidates(
             if est_turnover < min_turnover or est_tr < min_tr:
                 continue
 
-            # Affordability against total_equity (watchlist pool)
-            p_buf = round_half_up(price * (1.0 + slip), 2)
-            gross_1lot = round_half_up(p_buf * lot_size, 2)
-            if gross_1lot + calc_buy_fee(gross_1lot, fees_cfg)["total"] > total_equity + 1e-9:
-                continue
+            # Affordability against total_equity (skipped in capital-agnostic public cloud mode)
+            if total_equity is not None:
+                p_buf = round_half_up(price * (1.0 + slip), 2)
+                gross_1lot = round_half_up(p_buf * lot_size, 2)
+                if gross_1lot + calc_buy_fee(gross_1lot, fees_cfg)["total"] > total_equity + 1e-9:
+                    continue
 
             pre_rank_score = est_turnover * (1.0 + clamp(pct_chg, -3.0, 10.0) / 20.0)
             cand = dict(m)
@@ -545,6 +546,81 @@ def _build_plain_buy_reason(cand: Mapping[str, Any]) -> str:
 
 def _time_gt(now_hhmmss: str, cutoff_hhmmss: str) -> bool:
     return str(now_hhmmss).strip()[:8] > str(cutoff_hhmmss).strip()[:8]
+
+
+def prepare_public_candidates(
+    *,
+    scored_candidates: list[dict[str, Any]],
+    strategy_cfg: Mapping[str, Any],
+    target_trade_date: str,
+    limit: int = 15,
+) -> list[dict[str, Any]]:
+    """Enrich up to Top 15 scored Main Board candidates with capital-agnostic levels and public rule status."""
+    min_score = float(strategy_cfg.get("min_stock_score", 72))
+    out: list[dict[str, Any]] = []
+
+    for cand in scored_candidates[:limit]:
+        code = str(cand["code"])
+        ref_price = round_half_up(float(cand["price"]), 2)
+        prev_close = float(cand.get("prev_close") or ref_price)
+        ma5 = round_half_up(float(cand.get("ma5") or 0.0), 2)
+        score = float(cand.get("score") or 0.0)
+        bstage = str(cand.get("board_stage") or "")
+
+        levels = calc_trade_levels(
+            ref_price=ref_price,
+            prev_close=prev_close,
+            code=code,
+            ma5=ma5,
+            strategy_cfg=strategy_cfg,
+            trade_date=target_trade_date,
+        )
+
+        block_reasons: list[str] = []
+        if bstage not in ATTACK_STAGES:
+            block_reasons.append(f"板块处于{bstage}非进攻阶段")
+        if score < min_score:
+            block_reasons.append(f"个股得分{score:.1f}低于门槛{min_score:.0f}")
+        if levels["headroom_to_limit"] < 0.02 - 1e-9:
+            block_reasons.append(f"距涨停空间仅{levels['headroom_to_limit']*100:.1f}%不足2%")
+
+        out.append(
+            {
+                "code": code,
+                "name": str(cand.get("name") or code),
+                "board_code": str(cand.get("board_code") or ""),
+                "board_name": str(cand.get("board_name") or ""),
+                "board_stage": bstage,
+                "board_main_rank": int(cand.get("board_main_rank") or 99),
+                "price": ref_price,
+                "ref_price": ref_price,
+                "prev_close": round_half_up(prev_close, 2),
+                "pct_chg": round(float(cand.get("pct_chg") or 0.0), 2),
+                "est_turnover_yuan": round(float(cand.get("est_turnover_yuan") or 0.0), 2),
+                "est_turnover_rate_pct": round(float(cand.get("est_turnover_rate_pct") or 0.0), 2),
+                "ma5": ma5,
+                "ma10": round_half_up(float(cand.get("ma10") or 0.0), 2),
+                "ma20": round_half_up(float(cand.get("ma20") or 0.0), 2),
+                "vol_ratio_5d": round(float(cand.get("vol_ratio_5d") or 0.0), 2),
+                "main_net_inflow_yuan": cand.get("main_net_inflow_yuan"),
+                "lhb_net_buy_yi": cand.get("lhb_net_buy_yi"),
+                "score": round(score, 1),
+                "score_components": cand.get("score_components") or {},
+                "ma_tag": str(cand.get("ma_tag") or ""),
+                "pattern_tag": str(cand.get("pattern_tag") or ""),
+                "limit_down": levels["limit_down"],
+                "limit_up": levels["limit_up"],
+                "headroom_to_limit": levels["headroom_to_limit"],
+                "max_buy_price": levels["max_buy_price"],
+                "stop_loss": levels["stop_loss"],
+                "take_profit": levels["take_profit"],
+                "abandon_rule": levels["abandon_rule"],
+                "reason": _build_plain_buy_reason(cand),
+                "qualifies_public_rules": len(block_reasons) == 0,
+                "rule_block_reasons": block_reasons,
+            }
+        )
+    return out
 
 
 def generate_close_decision_signals(

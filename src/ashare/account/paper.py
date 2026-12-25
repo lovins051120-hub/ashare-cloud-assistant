@@ -17,6 +17,44 @@ from ashare.engine.screener import (
 from ashare.sources.market import calc_limit_prices, round_half_up
 
 DEFAULT_ACCOUNT_DIR = DATA_DIR / "paper_account"
+DEFAULT_PUBLIC_TRACK_DIR = DATA_DIR / "public_track"
+
+PUBLIC_BENCHMARK_CODES: tuple[str, ...] = ("000001", "000300", "399001", "399006", "000688")
+
+PUBLIC_TRADES_CSV_COLUMNS: tuple[str, ...] = (
+    "trade_id",
+    "trade_date",
+    "side",
+    "code",
+    "name",
+    "slot_weight",
+    "exec_price",
+    "fee_rate_pct",
+    "realized_return_pct",
+    "trigger_source",
+    "reason",
+)
+
+PUBLIC_NAV_CSV_COLUMNS: tuple[str, ...] = (
+    "trade_date",
+    "cash_weight",
+    "market_weight",
+    "unit_nav",
+    "peak_unit_nav",
+    "drawdown_pct",
+    "positions_count",
+    "buy_paused",
+    "nav_000001",
+    "excess_000001",
+    "nav_000300",
+    "excess_000300",
+    "nav_399001",
+    "excess_399001",
+    "nav_399006",
+    "excess_399006",
+    "nav_000688",
+    "excess_000688",
+)
 
 TRADES_CSV_COLUMNS: tuple[str, ...] = (
     "trade_id",
@@ -1090,4 +1128,741 @@ def apply_unlock_drawdown(
     if account_dir is not None:
         save_account_state(state, account_dir)
         upsert_trades_csv([audit], account_dir)
+    return audit
+
+
+# ==================== CAPITAL-AGNOSTIC PUBLIC VERIFICATION TRACK (1.0000 UNIT-NAV) ====================
+
+def init_public_track_state(*, as_of_date: str) -> dict[str, Any]:
+    """Initialize a capital-agnostic public strategy verification state (unit_nav=1.0000, zero RMB capital)."""
+    return {
+        "schema_version": 1,
+        "as_of_date": as_of_date,
+        "last_slot": "init",
+        "last_run_id": f"{as_of_date}:init",
+        "cash_weight": 1.0,
+        "unit_nav": 1.0,
+        "peak_unit_nav": 1.0,
+        "current_drawdown_pct": 0.0,
+        "buy_paused": False,
+        "pause_reason": "",
+        "unlocked_at": None,
+        "benchmark_base_closes": {},
+        "positions": [],
+        "pending_orders": [],
+    }
+
+
+def load_public_track_state(track_dir: Path = DEFAULT_PUBLIC_TRACK_DIR) -> dict[str, Any] | None:
+    p = state_path(track_dir)
+    if not p.exists():
+        return None
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def save_public_track_state(state: Mapping[str, Any], track_dir: Path = DEFAULT_PUBLIC_TRACK_DIR) -> Path:
+    return save_account_state(state, track_dir)
+
+
+def load_or_init_public_track(
+    track_dir: Path = DEFAULT_PUBLIC_TRACK_DIR,
+    *,
+    as_of_date: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    existing = load_public_track_state(track_dir)
+    if existing is not None:
+        return existing, False
+    dt_str = as_of_date or now_beijing().strftime("%Y-%m-%d")
+    return init_public_track_state(as_of_date=dt_str), True
+
+
+def load_public_track_trades(track_dir: Path = DEFAULT_PUBLIC_TRACK_DIR) -> list[dict[str, str]]:
+    return load_trades_csv(track_dir)
+
+
+def upsert_public_track_trades(
+    new_rows: Iterable[Mapping[str, Any]],
+    track_dir: Path = DEFAULT_PUBLIC_TRACK_DIR,
+) -> int:
+    existing = load_public_track_trades(track_dir)
+    by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for r in existing:
+        tid = str(r.get("trade_id", "")).strip()
+        if tid:
+            if tid not in by_id:
+                order.append(tid)
+            by_id[tid] = dict(r)
+    for r in new_rows:
+        tid = str(r.get("trade_id", "")).strip()
+        if tid:
+            if tid not in by_id:
+                order.append(tid)
+            by_id[tid] = {col: r.get(col, "") for col in PUBLIC_TRADES_CSV_COLUMNS}
+
+    p = trades_path(track_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(PUBLIC_TRADES_CSV_COLUMNS))
+        writer.writeheader()
+        for tid in order:
+            row = by_id[tid]
+            writer.writerow({col: row.get(col, "") for col in PUBLIC_TRADES_CSV_COLUMNS})
+    return len(order)
+
+
+def load_public_track_nav(track_dir: Path = DEFAULT_PUBLIC_TRACK_DIR) -> list[dict[str, str]]:
+    return load_nav_csv(track_dir)
+
+
+def upsert_public_track_nav(
+    row: Mapping[str, Any],
+    track_dir: Path = DEFAULT_PUBLIC_TRACK_DIR,
+) -> int:
+    existing = load_public_track_nav(track_dir)
+    by_date: dict[str, dict[str, Any]] = {}
+    for r in existing:
+        td = str(r.get("trade_date", "")).strip()
+        if td:
+            by_date[td] = dict(r)
+    td_new = str(row.get("trade_date", "")).strip()
+    if td_new:
+        by_date[td_new] = {col: row.get(col, "") for col in PUBLIC_NAV_CSV_COLUMNS}
+
+    p = nav_path(track_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(PUBLIC_NAV_CSV_COLUMNS))
+        writer.writeheader()
+        for td in sorted(by_date):
+            r = by_date[td]
+            writer.writerow({col: r.get(col, "") for col in PUBLIC_NAV_CSV_COLUMNS})
+    return len(by_date)
+
+
+def apply_public_t_plus_one_unlock(state: dict[str, Any], target_trade_date: str) -> None:
+    for pos in state.get("positions") or []:
+        if str(pos.get("buy_date", "")) < target_trade_date:
+            pos["sellable"] = True
+
+
+def set_public_pending_orders(
+    state: dict[str, Any],
+    orders: list[dict[str, Any]],
+    *,
+    target_trade_date: str,
+) -> None:
+    kept = [o for o in (state.get("pending_orders") or []) if str(o.get("trade_date", "")) != target_trade_date]
+    kept.extend(dict(o) for o in orders)
+    state["pending_orders"] = kept
+    state["as_of_date"] = target_trade_date
+    state["last_slot"] = "close_decision"
+    state["last_run_id"] = f"{target_trade_date}:close_decision"
+
+
+def _apply_public_corporate_actions(
+    state: dict[str, Any],
+    *,
+    target_trade_date: str,
+    position_prev_closes: Mapping[str, float],
+    dividend_events_by_code: Mapping[str, list[dict[str, Any]]] | None = None,
+    dividend_fetcher: Callable[[str], list[dict[str, Any]]] | None = None,
+    existing_trades: Iterable[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    audit_rows: list[dict[str, Any]] = []
+    all_existing = list(existing_trades)
+
+    for pos in state.get("positions") or []:
+        code = str(pos["code"])
+        if str(pos.get("last_ex_div_date") or "") == target_trade_date:
+            continue
+        last_close = float(pos.get("last_close") or 0.0)
+        prev_close = float(position_prev_closes.get(code) or 0.0)
+
+        events: list[dict[str, Any]] = []
+        if dividend_events_by_code is not None and code in dividend_events_by_code:
+            events = list(dividend_events_by_code[code])
+        elif dividend_fetcher is not None and last_close > 0 and prev_close > 0 and abs(prev_close - last_close) > 0.005:
+            try:
+                events = list(dividend_fetcher(code))
+            except Exception:  # noqa: BLE001
+                events = []
+
+        matched = next((ev for ev in events if str(ev.get("ex_dividend_date", "")) == target_trade_date), None)
+        has_gap = last_close > 0 and prev_close > 0 and (last_close - prev_close) > 0.005
+        if matched is None and not has_gap:
+            continue
+
+        old_wshares = float(pos.get("weight_shares") or 0.0)
+        if old_wshares <= 0:
+            continue
+
+        if matched is not None:
+            cash_per_share = float(matched.get("cash_div_per_share") or 0.0)
+            stock_per_share = float(matched.get("stock_div_per_share") or 0.0)
+            cash_div_weight = old_wshares * cash_per_share
+            new_wshares = old_wshares * (1.0 + stock_per_share)
+            if prev_close > 0 and last_close > 0:
+                ex_factor = prev_close / last_close
+            else:
+                ex_factor = 1.0 / (1.0 + stock_per_share) if (1.0 + stock_per_share) > 0 else 1.0
+            reason = f"公开验证账除权调整(每股派{cash_per_share:.4f}元, 送转{stock_per_share:.4f}股)"
+        else:
+            ex_factor = prev_close / last_close
+            if not (0.05 <= ex_factor < 1.0):
+                continue
+            cash_div_weight = old_wshares * (last_close - prev_close)
+            new_wshares = old_wshares
+            reason = f"公开验证账除权缺口兜底({last_close:.2f}->{prev_close:.2f})"
+
+        state["cash_weight"] = round(float(state["cash_weight"]) + cash_div_weight, 8)
+        pos["weight_shares"] = round(new_wshares, 8)
+        pos["avg_cost"] = round(max(0.01, (float(pos["avg_cost"]) * old_wshares - cash_div_weight) / max(new_wshares, 1e-9)), 6)
+        if float(pos.get("stop_loss") or 0.0) > 0:
+            pos["stop_loss"] = round_half_up(float(pos["stop_loss"]) * ex_factor, 2)
+        if float(pos.get("take_profit") or 0.0) > 0:
+            pos["take_profit"] = round_half_up(float(pos["take_profit"]) * ex_factor, 2)
+        if prev_close > 0:
+            pos["last_close"] = round_half_up(prev_close, 2)
+        pos["last_ex_div_date"] = target_trade_date
+
+        tid = _next_audit_trade_id(all_existing + audit_rows, target_trade_date, "DIVIDEND")
+        audit_rows.append(
+            {
+                "trade_id": tid,
+                "trade_date": target_trade_date,
+                "side": "DIVIDEND",
+                "code": code,
+                "name": str(pos.get("name") or code),
+                "slot_weight": round(cash_div_weight, 6),
+                "exec_price": round_half_up(prev_close if prev_close > 0 else last_close, 2),
+                "fee_rate_pct": 0.0,
+                "realized_return_pct": 0.0,
+                "trigger_source": "dividend",
+                "reason": reason,
+            }
+        )
+
+    return audit_rows
+
+
+def select_public_track_orders(
+    *,
+    state: Mapping[str, Any],
+    target_trade_date: str,
+    now_time_bj: str,
+    sentiment: Mapping[str, Any],
+    public_candidates: list[dict[str, Any]],
+    board_lookup: Mapping[str, Mapping[str, Any]],
+    live_position_quotes: Mapping[str, Mapping[str, Any]],
+    account_cfg: Mapping[str, Any],
+    settings_cfg: Mapping[str, Any],
+    force: bool = False,
+) -> dict[str, Any]:
+    """Select 14:30 SELL & BUY orders for capital-agnostic public_track (strictly capped to Top 5)."""
+    strategy_cfg = settings_cfg.get("strategy") or {}
+    site_cfg = settings_cfg.get("site") or {}
+    filters_cfg = settings_cfg.get("filters") or {}
+    slot_cfg = (settings_cfg.get("slots") or {}).get("close_decision") or {}
+    buy_cutoff = str(slot_cfg.get("buy_cutoff_bj") or "14:45:00")
+    sell_cutoff = str(slot_cfg.get("sell_cutoff_bj") or "14:54:00")
+    buy_cutoff_hit = (not force) and (str(now_time_bj).strip()[:8] > buy_cutoff)
+    sell_cutoff_hit = (not force) and (str(now_time_bj).strip()[:8] > sell_cutoff)
+
+    max_positions = int(site_cfg.get("public_track_max_positions", 2))
+    slot_weight = float(site_cfg.get("public_track_slot_weight", 0.50))
+    pick_cap = int(filters_cfg.get("pick_count_max", 5))
+    max_dd_pct = float((account_cfg.get("risk") or {}).get("max_drawdown_pause_pct", 0.15))
+
+    positions = list(state.get("positions") or [])
+    cash_w = float(state.get("cash_weight", 1.0))
+    peak_nav = float(state.get("peak_unit_nav", 1.0))
+
+    live_mv_w = 0.0
+    sell_signals: list[dict[str, Any]] = []
+    for pos in positions:
+        code = str(pos["code"])
+        q = live_position_quotes.get(code) or {}
+        suspended = bool(q.get("suspended", False))
+        live_px = float(pos.get("last_close") or pos["avg_cost"]) if suspended else float(q.get("price") or pos.get("last_close") or pos["avg_cost"])
+        live_mv_w += float(pos.get("weight_shares") or 0.0) * live_px
+
+        if not pos.get("sellable") or suspended or sell_cutoff_hit:
+            continue
+        stop_loss = float(pos.get("stop_loss") or 0.0)
+        take_profit = float(pos.get("take_profit") or 0.0)
+        sell_reason = ""
+        action_label = "卖出"
+        if stop_loss > 0 and live_px <= stop_loss:
+            sell_reason = f"现价{live_px:.2f}跌破止损价{stop_loss:.2f}"
+            action_label = "止损"
+        elif take_profit > 0 and live_px >= take_profit:
+            sell_reason = f"现价{live_px:.2f}达到止盈价{take_profit:.2f}"
+            action_label = "止盈"
+        else:
+            bk = str(pos.get("board_code") or "").strip()
+            if bk and bk in board_lookup:
+                binfo = board_lookup[bk]
+                if binfo.get("stage") == "退潮":
+                    sell_reason = f"所属板块{binfo['board_name']}转入退潮"
+                elif not binfo.get("in_top20", True) and float(binfo.get("excess_pct", 0.0)) < -0.5:
+                    sell_reason = f"所属板块{binfo['board_name']}跌出前20且跑输大盘{binfo['excess_pct']:.1f}%"
+
+        if sell_reason:
+            sell_signals.append(
+                {
+                    "order_id": f"{target_trade_date}:SELL:{code}",
+                    "trade_date": target_trade_date,
+                    "signal_time_bj": now_time_bj,
+                    "side": "SELL",
+                    "action_label": action_label,
+                    "code": code,
+                    "name": str(pos.get("name") or code),
+                    "board_code": str(pos.get("board_code") or ""),
+                    "board_name": str(pos.get("board_name") or ""),
+                    "slot_weight": 0.0,
+                    "score": 0.0,
+                    "ma5": 0.0,
+                    "ref_price": round_half_up(live_px, 2),
+                    "max_buy_price": 0.0,
+                    "stop_loss": stop_loss,
+                    "take_profit": take_profit,
+                    "reason": sell_reason,
+                }
+            )
+
+    live_nav = round(cash_w + live_mv_w, 6)
+    eff_peak = max(peak_nav, live_nav)
+    live_dd = max(0.0, (eff_peak - live_nav) / eff_peak) if eff_peak > 0 else 0.0
+    live_buy_paused = bool(state.get("buy_paused", False)) or (live_dd > max_dd_pct)
+
+    sent_score = sentiment.get("score")
+    sent_min = float(strategy_cfg.get("sentiment_buy_min", 45))
+    sent_max = float(strategy_cfg.get("sentiment_buy_max", 82))
+    slots_left = max(max_positions - len(positions), 0)
+
+    blocked: list[str] = []
+    if live_buy_paused:
+        blocked.append(f"公开验证账回撤{live_dd*100:.1f}%超15%熔断")
+    if slots_left <= 0:
+        blocked.append(f"公开验证账已满仓({len(positions)}/{max_positions}只)")
+    if buy_cutoff_hit:
+        blocked.append(f"已超过尾盘买入截止线({buy_cutoff})")
+    if sent_score is None or not (sent_min <= float(sent_score) <= sent_max):
+        blocked.append(f"大盘情绪{sent_score}不在开仓区间[{sent_min:.0f}, {sent_max:.0f}]")
+
+    held_codes = {str(p["code"]) for p in positions}
+    occupied_boards = {str(p.get("board_code") or "").strip() for p in positions if str(p.get("board_code") or "").strip()}
+    buy_signals: list[dict[str, Any]] = []
+
+    if not blocked and slots_left > 0:
+        # Strictly cap candidate pool to Top 5 (pick_count_max)
+        for cand in public_candidates[:pick_cap]:
+            if len(buy_signals) >= slots_left:
+                break
+            code = str(cand["code"])
+            bk = str(cand.get("board_code") or "").strip()
+            if not cand.get("qualifies_public_rules", False):
+                continue
+            if code in held_codes or (bk and bk in occupied_boards):
+                continue
+            buy_signals.append(
+                {
+                    "order_id": f"{target_trade_date}:BUY:{code}",
+                    "trade_date": target_trade_date,
+                    "signal_time_bj": now_time_bj,
+                    "side": "BUY",
+                    "code": code,
+                    "name": str(cand.get("name") or code),
+                    "board_code": bk,
+                    "board_name": str(cand.get("board_name") or ""),
+                    "slot_weight": slot_weight,
+                    "score": float(cand.get("score") or 0.0),
+                    "ma5": float(cand.get("ma5") or 0.0),
+                    "ref_price": round_half_up(float(cand["ref_price"]), 2),
+                    "max_buy_price": float(cand["max_buy_price"]),
+                    "stop_loss": float(cand["stop_loss"]),
+                    "take_profit": float(cand["take_profit"]),
+                    "abandon_rule": str(cand.get("abandon_rule") or ""),
+                    "reason": str(cand.get("reason") or ""),
+                }
+            )
+            if bk:
+                occupied_boards.add(bk)
+
+    return {
+        "buy_signals": buy_signals,
+        "sell_signals": sell_signals,
+        "buy_blocked_reasons": blocked,
+        "buy_cutoff_hit": buy_cutoff_hit,
+        "sell_cutoff_hit": sell_cutoff_hit,
+        "live_unit_nav": round(live_nav, 4),
+        "live_drawdown_pct": round(live_dd, 4),
+        "live_buy_paused": live_buy_paused,
+    }
+
+
+def settle_public_verification_track(
+    state: dict[str, Any],
+    *,
+    target_trade_date: str,
+    daily_bars_by_code: Mapping[str, Mapping[str, Any] | None],
+    zt_codes: Iterable[str] = (),
+    benchmark_closes: Mapping[str, float] = {},
+    benchmark_prev_closes: Mapping[str, float] | None = None,
+    account_cfg: Mapping[str, Any] | None = None,
+    settings_cfg: Mapping[str, Any] | None = None,
+    dividend_events_by_code: Mapping[str, list[dict[str, Any]]] | None = None,
+    dividend_fetcher: Callable[[str], list[dict[str, Any]]] | None = None,
+    track_dir: Path | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Settle capital-agnostic 1.0000 unit-NAV public verification track with proportional fees & 5 benchmarks."""
+    if not force and str(state.get("last_run_id", "")) == f"{target_trade_date}:afterhours":
+        return {
+            "skipped_idempotent": True,
+            "trades_today": [],
+            "voided_orders": [],
+            "suspended_codes": [],
+            "benchmarks": {},
+            "nav_row": None,
+            "state": state,
+        }
+
+    cfg = account_cfg if account_cfg is not None else load_account_config()
+    settings = settings_cfg if settings_cfg is not None else load_settings()
+    fees_cfg = cfg["fees"]
+    site_cfg = settings.get("site") or {}
+    r_c = float(fees_cfg.get("commission_rate", 0.0005))
+    r_t = float(fees_cfg.get("transfer_fee_rate", 0.00001))
+    r_s = float(fees_cfg.get("sell_stamp_duty_rate", 0.0005))
+    slip = float(fees_cfg.get("slippage_one_way_pct", 0.0010))
+    buy_fee_rate = r_c + r_t
+    sell_fee_rate = r_c + r_t + r_s
+
+    max_positions = int(site_cfg.get("public_track_max_positions", 2))
+    default_slot_weight = float(site_cfg.get("public_track_slot_weight", 0.50))
+    max_dd_pct = float((cfg.get("risk") or {}).get("max_drawdown_pause_pct", 0.15))
+    st_change_date = str((cfg.get("rules") or {}).get("st_limit_change_date") or "2026-07-06")
+
+    existing_trades = load_public_track_trades(track_dir) if track_dir is not None else []
+    zt_set = {str(c).strip() for c in zt_codes if c}
+
+    apply_public_t_plus_one_unlock(state, target_trade_date)
+
+    pos_prev_closes: dict[str, float] = {}
+    for pos in state.get("positions") or []:
+        code = str(pos["code"])
+        bar = daily_bars_by_code.get(code)
+        if bar and float(bar.get("prev_close") or 0.0) > 0:
+            pos_prev_closes[code] = float(bar["prev_close"])
+
+    trades_today: list[dict[str, Any]] = []
+    div_rows = _apply_public_corporate_actions(
+        state,
+        target_trade_date=target_trade_date,
+        position_prev_closes=pos_prev_closes,
+        dividend_events_by_code=dividend_events_by_code,
+        dividend_fetcher=dividend_fetcher,
+        existing_trades=existing_trades,
+    )
+    trades_today.extend(div_rows)
+
+    pending_orders = list(state.get("pending_orders") or [])
+    pending_sell_by_code = {str(o["code"]): o for o in pending_orders if str(o.get("side", "")).upper() == "SELL"}
+
+    # 1. Settle SELLs strictly before BUYs
+    remaining_positions: list[dict[str, Any]] = []
+    suspended_codes: list[str] = []
+
+    for pos in list(state.get("positions") or []):
+        code = str(pos["code"])
+        bar = daily_bars_by_code.get(code)
+        is_suspended = (
+            bar is None
+            or bool(bar.get("suspended"))
+            or (float(bar.get("volume_lots") or 0.0) <= 0 and float(bar.get("amount_yuan") or 0.0) <= 0)
+        )
+        if is_suspended:
+            suspended_codes.append(code)
+            remaining_positions.append(pos)
+            continue
+
+        open_p = float(bar["open"])
+        high_p = float(bar["high"])
+        low_p = float(bar["low"])
+        close_p = float(bar["close"])
+        prev_close = float(bar.get("prev_close") or pos.get("last_close") or open_p)
+        limit_down, limit_up = calc_limit_prices(prev_close, code, is_st=False, trade_date=target_trade_date, st_change_date=st_change_date)
+        one_word_limit_down = limit_down > 0 and high_p <= limit_down + 1e-6
+        closed_limit_down = limit_down > 0 and close_p <= limit_down + 1e-6
+
+        stop_loss = float(pos.get("stop_loss") or 0.0)
+        take_profit = float(pos.get("take_profit") or 0.0)
+        sell_order = pending_sell_by_code.get(code)
+
+        raw_sell_price: float | None = None
+        trigger_source = ""
+        sell_reason = ""
+
+        if pos.get("sellable"):
+            if one_word_limit_down:
+                if pos.get("pending_sell_rollover") or sell_order is not None or (stop_loss > 0 and open_p <= stop_loss):
+                    pos["pending_sell_rollover"] = True
+                    if not pos.get("rollover_reason"):
+                        pos["rollover_reason"] = str(sell_order["reason"]) if sell_order else f"一字跌停卖不出(止损{stop_loss:.2f})顺延"
+            elif pos.get("pending_sell_rollover"):
+                raw_sell_price = open_p
+                trigger_source = "rollover_sell"
+                sell_reason = str(pos.get("rollover_reason") or "前日跌停顺延，次日开盘优先卖出")
+            elif stop_loss > 0 and open_p <= stop_loss:
+                raw_sell_price = open_p
+                trigger_source = "stop_loss"
+                sell_reason = f"跳空低开({open_p:.2f}<=止损{stop_loss:.2f})开盘止损"
+            elif take_profit > 0 and open_p >= take_profit:
+                raw_sell_price = open_p
+                trigger_source = "take_profit"
+                sell_reason = f"高开越过止盈({open_p:.2f}>=止盈{take_profit:.2f})开盘止盈"
+            elif stop_loss > 0 and low_p <= stop_loss:
+                raw_sell_price = stop_loss
+                trigger_source = "stop_loss"
+                sell_reason = f"盘中最低{low_p:.2f}触及止损价{stop_loss:.2f}"
+            elif take_profit > 0 and high_p >= take_profit:
+                raw_sell_price = take_profit
+                trigger_source = "take_profit"
+                sell_reason = f"盘中最高{high_p:.2f}触及止盈价{take_profit:.2f}"
+            elif sell_order is not None:
+                if closed_limit_down:
+                    pos["pending_sell_rollover"] = True
+                    pos["rollover_reason"] = str(sell_order.get("reason") or "14:30卖出挂单因收盘封死跌停顺延")
+                else:
+                    raw_sell_price = float(sell_order["ref_price"])
+                    trigger_source = "close_decision"
+                    sell_reason = str(sell_order.get("reason") or "14:30尾盘信号卖出")
+
+        if raw_sell_price is not None:
+            slipped = round_half_up(raw_sell_price * (1.0 - slip), 2)
+            exec_price = slipped
+            if limit_down > 0:
+                exec_price = max(exec_price, limit_down)
+            if limit_up > 0:
+                exec_price = min(exec_price, limit_up)
+            wshares = float(pos["weight_shares"])
+            proceeds_w = wshares * exec_price * (1.0 - sell_fee_rate)
+            realized_ret_pct = round(((exec_price * (1.0 - sell_fee_rate)) / max(float(pos["avg_cost"]), 1e-6) - 1.0) * 100.0, 2)
+            state["cash_weight"] = round(float(state["cash_weight"]) + proceeds_w, 8)
+            trades_today.append(
+                {
+                    "trade_id": f"{target_trade_date}:SELL:{code}",
+                    "trade_date": target_trade_date,
+                    "side": "SELL",
+                    "code": code,
+                    "name": str(pos.get("name") or code),
+                    "slot_weight": round(proceeds_w, 4),
+                    "exec_price": exec_price,
+                    "fee_rate_pct": round(sell_fee_rate * 100.0, 4),
+                    "realized_return_pct": realized_ret_pct,
+                    "trigger_source": trigger_source,
+                    "reason": sell_reason,
+                }
+            )
+        else:
+            pos["last_close"] = round_half_up(close_p, 2)
+            remaining_positions.append(pos)
+
+    state["positions"] = remaining_positions
+
+    # 2. Settle BUY orders sorted by score descending (equal proportional weight, zero min-5 distortion)
+    buy_orders = sorted(
+        [o for o in pending_orders if str(o.get("side", "")).upper() == "BUY"],
+        key=lambda o: (-float(o.get("score", 0.0)), str(o.get("code", ""))),
+    )
+    voided_orders: list[dict[str, Any]] = []
+    pre_buy_nav = float(state["cash_weight"]) + sum(
+        float(p["weight_shares"]) * float(p["last_close"]) for p in state["positions"]
+    )
+
+    for order in buy_orders:
+        code = str(order["code"])
+        if len(state["positions"]) >= max_positions:
+            voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": "公开验证账已满仓"})
+            continue
+        if any(str(p["code"]) == code for p in state["positions"]):
+            voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": "已持有该股"})
+            continue
+        bar = daily_bars_by_code.get(code)
+        if bar is None or bool(bar.get("suspended")):
+            voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": "停牌或无当日日线"})
+            continue
+
+        close_p = float(bar["close"])
+        prev_close = float(bar.get("prev_close") or order["ref_price"])
+        limit_down, limit_up = calc_limit_prices(prev_close, code, is_st=False, trade_date=target_trade_date, st_change_date=st_change_date)
+        max_buy_price = float(order.get("max_buy_price") or 0.0)
+        order_ma5 = float(order.get("ma5") or 0.0)
+
+        if limit_up > 0 and (code in zt_set) and close_p >= limit_up - 1e-6:
+            voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": "收盘封死涨停买不进"})
+            continue
+        if max_buy_price > 0 and close_p > max_buy_price + 1e-6:
+            voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": f"收盘{close_p:.2f}超追高上限{max_buy_price:.2f}"})
+            continue
+        if order_ma5 > 0 and close_p < order_ma5 - 1e-6:
+            voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": f"收盘{close_p:.2f}跌破5日线{order_ma5:.2f}"})
+            continue
+
+        raw_buy_price = float(order["ref_price"])
+        exec_price = round_half_up(raw_buy_price * (1.0 + slip), 2)
+        if limit_up > 0:
+            exec_price = min(exec_price, limit_up)
+        if limit_down > 0:
+            exec_price = max(exec_price, limit_down)
+
+        target_w = float(order.get("slot_weight") or default_slot_weight)
+        alloc = min(pre_buy_nav * target_w, float(state["cash_weight"]))
+        if alloc <= 1e-6:
+            voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": "可用权重不足"})
+            continue
+
+        avg_cost = round(exec_price * (1.0 + buy_fee_rate), 6)
+        wshares = round(alloc / avg_cost, 8)
+        state["cash_weight"] = round(max(0.0, float(state["cash_weight"]) - alloc), 8)
+        state["positions"].append(
+            {
+                "code": code,
+                "name": str(order.get("name") or code),
+                "board_code": str(order.get("board_code") or ""),
+                "board_name": str(order.get("board_name") or ""),
+                "weight_shares": wshares,
+                "sellable": False,
+                "avg_cost": avg_cost,
+                "buy_date": target_trade_date,
+                "last_close": round_half_up(close_p, 2),
+                "stop_loss": float(order.get("stop_loss") or round_half_up(exec_price * 0.95, 2)),
+                "take_profit": float(order.get("take_profit") or round_half_up(exec_price * 1.08, 2)),
+                "abandon_rule": str(order.get("abandon_rule") or ""),
+                "pending_sell_rollover": False,
+                "rollover_reason": "",
+            }
+        )
+        trades_today.append(
+            {
+                "trade_id": f"{target_trade_date}:BUY:{code}",
+                "trade_date": target_trade_date,
+                "side": "BUY",
+                "code": code,
+                "name": str(order.get("name") or code),
+                "slot_weight": round(target_w, 4),
+                "exec_price": exec_price,
+                "fee_rate_pct": round(buy_fee_rate * 100.0, 4),
+                "realized_return_pct": 0.0,
+                "trigger_source": "close_decision",
+                "reason": str(order.get("reason") or "14:30尾盘公开信号买入"),
+            }
+        )
+
+    state["pending_orders"] = []
+
+    # 3. Recompute unit_nav, 15% drawdown pause, and all 5 benchmark NAVs/excess returns
+    market_w = round(sum(float(p["weight_shares"]) * float(p["last_close"]) for p in state["positions"]), 8)
+    cash_w = round(float(state["cash_weight"]), 8)
+    unit_nav = round(cash_w + market_w, 6)
+    peak_nav = max(float(state.get("peak_unit_nav") or 1.0), unit_nav)
+    dd_pct = round(max(0.0, (peak_nav - unit_nav) / peak_nav), 6) if peak_nav > 0 else 0.0
+
+    state["cash_weight"] = cash_w
+    state["unit_nav"] = unit_nav
+    state["peak_unit_nav"] = peak_nav
+    state["current_drawdown_pct"] = dd_pct
+    if dd_pct > max_dd_pct and not state.get("buy_paused"):
+        state["buy_paused"] = True
+        state["pause_reason"] = f"公开验证净值回撤{dd_pct*100:.2f}%超过15%红线，自动暂停新买入"
+
+    bases = state.setdefault("benchmark_base_closes", {})
+    prev_map = benchmark_prev_closes or {}
+    benchmarks: dict[str, dict[str, float]] = {}
+    nav_row: dict[str, Any] = {
+        "trade_date": target_trade_date,
+        "cash_weight": round(cash_w, 4),
+        "market_weight": round(market_w, 4),
+        "unit_nav": round(unit_nav, 4),
+        "peak_unit_nav": round(peak_nav, 4),
+        "drawdown_pct": round(dd_pct * 100.0, 2),
+        "positions_count": len(state["positions"]),
+        "buy_paused": state["buy_paused"],
+    }
+    for bcode in PUBLIC_BENCHMARK_CODES:
+        bclose = float(benchmark_closes.get(bcode) or 0.0)
+        if bcode not in bases and bclose > 0:
+            anchor = float(prev_map.get(bcode) or bclose)
+            if anchor > 0:
+                bases[bcode] = round_half_up(anchor, 4)
+        bbase = float(bases.get(bcode) or 0.0)
+        bnav = round(bclose / bbase, 4) if (bclose > 0 and bbase > 0) else 1.0
+        ex_pct = round((unit_nav - bnav) * 100.0, 2)
+        benchmarks[bcode] = {"nav": bnav, "excess_return_pct": ex_pct}
+        nav_row[f"nav_{bcode}"] = bnav
+        nav_row[f"excess_{bcode}"] = ex_pct
+
+    state["as_of_date"] = target_trade_date
+    state["last_slot"] = "afterhours"
+    state["last_run_id"] = f"{target_trade_date}:afterhours"
+
+    if track_dir is not None:
+        save_public_track_state(state, track_dir)
+        if trades_today:
+            upsert_public_track_trades(trades_today, track_dir)
+        upsert_public_track_nav(nav_row, track_dir)
+
+    return {
+        "skipped_idempotent": False,
+        "trades_today": trades_today,
+        "voided_orders": voided_orders,
+        "suspended_codes": suspended_codes,
+        "benchmarks": benchmarks,
+        "nav_row": nav_row,
+        "state": state,
+    }
+
+
+def unlock_public_track_drawdown(
+    state: dict[str, Any],
+    *,
+    reason: str,
+    as_of_date: str,
+    track_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Maintainer unlock for public_track 15% drawdown pause; logs audit entry and resets peak_unit_nav."""
+    clean_reason = str(reason or "").strip()
+    if not clean_reason:
+        raise PaperAccountError("解除公开验证账熔断必须填写复盘说明 (--unlock-reason)。")
+
+    cur_nav = float(state.get("unit_nav") or 1.0)
+    state["buy_paused"] = False
+    state["pause_reason"] = ""
+    state["unlocked_at"] = now_beijing().strftime("%Y-%m-%d %H:%M:%S+08:00")
+    state["peak_unit_nav"] = cur_nav
+    state["current_drawdown_pct"] = 0.0
+    state["as_of_date"] = as_of_date
+    state["last_slot"] = "unlock_public_track"
+    state["last_run_id"] = f"{as_of_date}:unlock_public_track"
+
+    existing = load_public_track_trades(track_dir) if track_dir is not None else []
+    tid = _next_audit_trade_id(existing, as_of_date, "SYNC_AUDIT")
+    audit = {
+        "trade_id": tid,
+        "trade_date": as_of_date,
+        "side": "SYNC_AUDIT",
+        "code": "RISK",
+        "name": "公开账本解除熔断",
+        "slot_weight": 0.0,
+        "exec_price": round(cur_nav, 4),
+        "fee_rate_pct": 0.0,
+        "realized_return_pct": 0.0,
+        "trigger_source": "maintainer_unlock",
+        "reason": f"维护者复盘解锁(水位重置为{cur_nav:.4f}): {clean_reason}",
+    }
+    if track_dir is not None:
+        save_public_track_state(state, track_dir)
+        upsert_public_track_trades([audit], track_dir)
     return audit

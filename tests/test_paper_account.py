@@ -476,3 +476,120 @@ def test_buy_void_limit_up_chase_cap_stepdown_and_dividend_fallback() -> None:
     # 6% ex-div gap handled cleanly by fallback -> NOT stopped out, unit_nav stays 1.0000!
     assert len(st2["positions"]) == 1
     assert st2["unit_nav"] == pytest.approx(1.0, abs=1e-5)
+
+
+def test_public_verification_track_unit_nav_5_benchmarks_and_unlock(tmp_path: Path) -> None:
+    from ashare.account.paper import (
+        init_public_track_state,
+        load_public_track_nav,
+        load_public_track_trades,
+        select_public_track_orders,
+        set_public_pending_orders,
+        settle_public_verification_track,
+        unlock_public_track_drawdown,
+    )
+
+    cfg = load_account_config()
+    settings = load_settings()
+    track_dir = tmp_path / "public_track"
+
+    # 1. Capital-agnostic state: NO initial_capital RMB field, starts at unit_nav=1.0, cash_weight=1.0
+    st = init_public_track_state(as_of_date="2026-12-23")
+    assert "initial_capital" not in st
+    assert st["unit_nav"] == 1.0
+    assert st["cash_weight"] == 1.0
+
+    # 2. Top-5 cap: candidates #1-#5 all blocked by same board BK1 except #1, while #6 is on BK2 with score 85.
+    #    Strict Top-5 cap MUST pick ONLY #1 (slot_weight=0.50), NEVER reaching down to #6!
+    cands = []
+    for i in range(6):
+        cands.append(
+            {
+                "code": f"600{101 + i}",
+                "name": f"标的{i + 1}",
+                "board_code": "BK1" if i < 5 else "BK2",
+                "board_name": "半导体" if i < 5 else "电力",
+                "board_stage": "走强",
+                "score": 90.0 - i,
+                "ma5": 9.80,
+                "ref_price": 10.00,
+                "prev_close": 9.80,
+                "headroom_to_limit": 0.08,
+                "max_buy_price": 10.15,
+                "stop_loss": 9.50,
+                "take_profit": 10.80,
+                "abandon_rule": "破5日线放弃",
+                "reason": "走强板块前排",
+                "qualifies_public_rules": True,
+                "rule_block_reasons": [],
+            }
+        )
+    sel = select_public_track_orders(
+        state=st,
+        target_trade_date="2026-12-24",
+        now_time_bj="14:30:00",
+        sentiment={"score": 68.0},
+        public_candidates=cands,
+        board_lookup={},
+        live_position_quotes={},
+        account_cfg=cfg,
+        settings_cfg=settings,
+    )
+    assert len(sel["buy_signals"]) == 1
+    assert sel["buy_signals"][0]["code"] == "600101"
+    assert sel["buy_signals"][0]["slot_weight"] == 0.50
+
+    set_public_pending_orders(st, sel["buy_signals"], target_trade_date="2026-12-24")
+
+    # 3. EOD settle Day 1 (12-24): buys 600101 at 10.01 (0.1% slip) + 0.051% proportional fee, anchors all 5 benchmarks
+    res1 = settle_public_verification_track(
+        st,
+        target_trade_date="2026-12-24",
+        daily_bars_by_code={
+            "600101": {"open": 9.95, "high": 10.12, "low": 9.90, "close": 10.05, "prev_close": 9.80, "volume_lots": 50000, "amount_yuan": 5e8}
+        },
+        zt_codes=[],
+        benchmark_closes={"000001": 3400.0, "000300": 4000.0, "399001": 11000.0, "399006": 2200.0, "000688": 1000.0},
+        benchmark_prev_closes={"000001": 3380.0, "000300": 3990.0, "399001": 10900.0, "399006": 2180.0, "000688": 990.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        track_dir=track_dir,
+    )
+    assert len(st["positions"]) == 1
+    assert st["positions"][0]["sellable"] is False  # T+1 locked
+    assert set(res1["benchmarks"].keys()) == {"000001", "000300", "399001", "399006", "000688"}
+    assert len(load_public_track_nav(track_dir)) == 1
+    assert len(load_public_track_trades(track_dir)) == 1
+
+    # 4. Day 2 (12-25): 10-for-10 split + 0.50 RMB cash div -> unit_nav MUST remain continuous (no false stop/pause)
+    nav_before_div = st["unit_nav"]
+    res2 = settle_public_verification_track(
+        st,
+        target_trade_date="2026-12-25",
+        daily_bars_by_code={
+            "600101": {"open": 4.78, "high": 4.82, "low": 4.75, "close": 4.775, "prev_close": 4.775, "volume_lots": 80000, "amount_yuan": 4e8}
+        },
+        zt_codes=[],
+        benchmark_closes={"000001": 3410.0, "000300": 4010.0, "399001": 11050.0, "399006": 2210.0, "000688": 1005.0},
+        benchmark_prev_closes={"000001": 3400.0, "000300": 4000.0, "399001": 11000.0, "399006": 2200.0, "000688": 1000.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        dividend_events_by_code={
+            "600101": [{"code": "600101", "ex_dividend_date": "2026-12-25", "cash_div_per_share": 0.50, "stock_div_per_share": 1.0, "plan_profile": "10送10派5"}]
+        },
+        track_dir=track_dir,
+    )
+    assert len(st["positions"]) == 1
+    assert st["buy_paused"] is False
+    assert st["unit_nav"] == pytest.approx(nav_before_div, abs=0.005)
+    assert any(t["side"] == "DIVIDEND" for t in res2["trades_today"])
+
+    # 5. Simulate >15% drawdown breach & maintainer unlock
+    st["unit_nav"] = 0.82
+    st["peak_unit_nav"] = 1.00
+    st["current_drawdown_pct"] = 0.18
+    st["buy_paused"] = True
+    audit = unlock_public_track_drawdown(st, reason="维护者复盘完成恢复验证", as_of_date="2026-12-28", track_dir=track_dir)
+    assert st["buy_paused"] is False
+    assert st["peak_unit_nav"] == 0.82
+    assert audit["side"] == "SYNC_AUDIT"

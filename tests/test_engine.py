@@ -555,3 +555,96 @@ def test_verification_dual_gate_trimming_6_slots_and_no_ai_cliches(tmp_path: Pat
 
     with pytest.raises(ValueError, match="禁用AI腔"):
         assert_no_ai_cliches(f"今日市场波动，{BANNED_AI_PHRASES[0]}，建议观望。")
+
+
+def test_stage1_capital_agnostic_and_prepare_public_candidates_top15() -> None:
+    from ashare.engine.screener import prepare_public_candidates
+
+    account_cfg = load_account_config()
+    settings = load_settings()
+
+    attack_boards = [
+        {"board_code": "BK0888", "board_name": "半导体设备", "stage": STAGE_STRENGTHENING, "strength_score": 88.0},
+    ]
+    constituents = {
+        "BK0888": [
+            {
+                "code": "600519",
+                "name": "高价白马",
+                "price": 1500.0,
+                "prev_close": 1460.0,
+                "pct_chg": 2.74,
+                "amount_yuan": 2.5e9,
+                "turnover_rate_pct": 2.5,
+                "list_date": "2001-08-27",
+                "main_net_inflow_yuan": 1.2e8,
+                "suspended": False,
+            },
+            {
+                "code": "600501",
+                "name": "中价龙头",
+                "price": 12.0,
+                "prev_close": 11.5,
+                "pct_chg": 4.35,
+                "amount_yuan": 4.0e8,
+                "turnover_rate_pct": 6.0,
+                "list_date": "2018-01-10",
+                "main_net_inflow_yuan": 4.0e7,
+                "suspended": False,
+            },
+        ]
+    }
+    # Capital-agnostic Stage 1 (total_equity=None) MUST retain the 1500 RMB stock!
+    s1 = stage1_filter_candidates(
+        attack_boards=attack_boards,
+        constituents_by_board=constituents,
+        total_equity=None,
+        account_cfg=account_cfg,
+        filters_cfg=settings["filters"],
+        quote_time_bj="14:30:00",
+        is_closed=False,
+        top_n=20,
+    )
+    assert {c["code"] for c in s1} == {"600519", "600501"}
+
+    # prepare_public_candidates enriches up to Top 15 with levels, reason & public rule flags
+    scored_18 = [
+        {
+            "code": f"600{100 + i:03d}",
+            "name": f"测试主板{i}",
+            "board_code": f"BK{i % 3}",
+            "board_name": f"板块{i % 3}",
+            "board_stage": STAGE_STRENGTHENING,
+            "board_main_rank": 1,
+            "price": 10.0 + i,
+            "prev_close": 9.8 + i,
+            "pct_chg": 2.0,
+            "ma5": 9.9 + i,
+            "ma10": 9.6 + i,
+            "ma20": 9.3 + i,
+            "est_turnover_yuan": 3.0e8,
+            "est_turnover_rate_pct": 6.0,
+            "vol_ratio_5d": 1.4,
+            "score": 90.0 - i * 1.5,
+            "ma_tag": "均线多头",
+            "pattern_tag": "放量突破",
+            "main_net_inflow_yuan": 3.0e7,
+            "lhb_net_buy_yi": 0.2,
+        }
+        for i in range(18)
+    ]
+    pub = prepare_public_candidates(
+        scored_candidates=scored_18,
+        strategy_cfg=settings["strategy"],
+        target_trade_date="2026-12-25",
+        limit=15,
+    )
+    assert len(pub) == 15
+    assert pub[0]["code"] == "600100"
+    assert pub[0]["stop_loss"] < pub[0]["ref_price"] < pub[0]["take_profit"]
+    assert pub[0]["max_buy_price"] > pub[0]["ref_price"]
+    assert pub[0]["abandon_rule"] and pub[0]["reason"]
+    assert pub[0]["qualifies_public_rules"] is True
+    # Lower-scoring candidate below 72 is flagged as not qualifying
+    low_cands = [c for c in pub if c["score"] < 72.0]
+    assert low_cands and all(not c["qualifies_public_rules"] for c in low_cands)
