@@ -35,11 +35,11 @@ def classify_mail_error(message: str) -> str:
     """Provide concrete remediation advice for common cloud QQ SMTP errors."""
     low = message.lower()
     if "缺少邮箱环境变量" in message:
-        return "请在 Antigravity 云端 Project Settings -> Environment -> Environment variables 填入 MAIL_FROM、MAIL_CODE、MAIL_TO。"
+        return "请在 GitHub 仓库 Settings -> Secrets and variables -> Actions 填入 MAIL_FROM、MAIL_CODE、MAIL_TO。"
     if "535" in low or "auth" in low or "login" in low or "authentication" in low:
         return "QQ 邮箱拒绝登录：请确认 MAIL_CODE 是 16 位 SMTP 授权码（不是 QQ 密码），且 QQ 邮箱设置中已开启 POP3/SMTP 服务。"
     if any(k in low for k in ("timed out", "timeout", "connection refused", "network is unreachable", "errno 101", "errno 110")):
-        return "云端容器无法直连 smtp.qq.com:465（可能被云沙箱防火墙拦截或超时）：请停下来改用 HTTPS 发信通道或绑定的 Gmail 转发方案。"
+        return "云端容器无法直连 smtp.qq.com:465（可能被防火墙拦截或超时）：请停下来改用 HTTPS 发信通道或备用邮件方案。"
     return "请核对网络连通性、MAIL_FROM/MAIL_TO 格式以及 QQ 邮箱安全策略。"
 
 
@@ -249,6 +249,15 @@ def main() -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"门禁报告已保存: {args.output}")
+
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if step_summary:
+        sub, body = build_summary_mail(summary)
+        try:
+            with Path(step_summary).open("a", encoding="utf-8") as sfh:
+                sfh.write(f"## {sub}\n\n```\n{body}\n```\n")
+        except OSError:
+            pass
 
     return 0 if all_ok else 1
 

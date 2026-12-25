@@ -1,0 +1,42 @@
+name: Phase 0 云端门禁体检
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "触发方式标签 (manual / automation)"
+        required: false
+        default: "manual"
+        type: choice
+        options:
+          - manual
+          - automation
+
+permissions:
+  contents: write
+
+jobs:
+  phase0-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 拉取私有仓库代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: 安装轻量依赖
+        run: python3 -m pip install --quiet -r requirements.txt
+
+      - name: 执行 Phase 0 云端门禁（QQ邮箱 + 9类国内数据源 + git push）
+        env:
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_CODE: ${{ secrets.MAIL_CODE }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: |
+          TRIGGER_SOURCE="${{ github.event_name == 'schedule' && 'automation' || inputs.source || 'manual' }}"
+          python3 scripts/run_phase0_gate.py --source "$TRIGGER_SOURCE" --send-summary-mail --no-save

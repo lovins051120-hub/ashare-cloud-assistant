@@ -136,7 +136,7 @@ def test_phase0_gate_error_classification() -> None:
     sys.modules["run_phase0_gate"] = mod
     spec.loader.exec_module(mod)
 
-    assert "Environment variables" in mod.classify_mail_error("缺少邮箱环境变量: MAIL_FROM")
+    assert "Secrets" in mod.classify_mail_error("缺少邮箱环境变量: MAIL_FROM")
     assert "16 位 SMTP 授权码" in mod.classify_mail_error("SMTPAuthenticationError: 535 Login fail")
     assert "465" in mod.classify_mail_error("TimeoutError: timed out")
 
