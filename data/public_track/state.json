@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "as_of_date": "2026-12-28",
+  "last_slot": "init",
+  "last_run_id": "2026-12-28:init",
+  "cash_weight": 1.0,
+  "unit_nav": 1.0,
+  "peak_unit_nav": 1.0,
+  "current_drawdown_pct": 0.0,
+  "buy_paused": false,
+  "pause_reason": "",
+  "unlocked_at": null,
+  "benchmark_base_closes": {},
+  "positions": [],
+  "pending_orders": []
+}
