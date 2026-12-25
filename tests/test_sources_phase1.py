@@ -223,6 +223,43 @@ def test_hot_boards_meta_filter_normalization_and_static_pagination() -> None:
     assert members[0]["list_date"] == "1998-09-11"
     assert members[0]["main_net_inflow_yuan"] == 2e8
 
+    # Fallback to Tencent proxy.finance.qq.com when Eastmoney push2/clist fails (e.g. 502/RemoteDisconnected)
+    tx_con = {
+        "data": {
+            "rank_list": [
+                {"code": "pt02GN2458", "name": "后量子密码", "zxj": "1247.98", "zdf": "3.89", "turnover": "1001068", "hsl": "20.10", "zljlr": "51027.12", "zgb": "3/5", "lb": "1.65", "lzg": {"name": "格尔软件", "zdf": "10.01"}}
+            ]
+        }
+    }
+    tx_ind = {
+        "data": {
+            "rank_list": [
+                {"code": "pt01801790", "name": "非银金融", "zxj": "1607.49", "zdf": "0.82", "turnover": "2631291", "hsl": "0.62", "zljlr": "54595.90", "zgb": "46/78", "lb": "1.39", "lzg": {"name": "浙江东方", "zdf": "9.91"}}
+            ]
+        }
+    }
+    tx_members = {
+        "data": {
+            "total": 1,
+            "rank_list": [
+                {"code": "sh603232", "name": "格尔软件", "zxj": "24.62", "zd": "2.24", "zdf": "10.01", "turnover": "165856", "hsl": "30.74", "state": ""}
+            ],
+        }
+    }
+    with (
+        patch("ashare.sources.hot_boards._em_push2_json", side_effect=HttpFetchError("502")),
+        patch("ashare.sources.hot_boards.fetch_json", side_effect=[(tx_con, HttpResult("u", 200, "{}", 10)), (tx_ind, HttpResult("u", 200, "{}", 10))]),
+    ):
+        tx_ranks = fetch_em_board_rankings(concept_top_n=5, industry_top_n=5)
+    assert tx_ranks["concept"][0]["source"] == "tencent"
+    assert tx_ranks["concept"][0]["board_code"] == "pt02GN2458"
+    assert tx_ranks["concept"][0]["volume_ratio"] == 1.65
+    assert tx_ranks["industry"][0]["up_count"] == 46 and tx_ranks["industry"][0]["down_count"] == 32
+
+    with patch("ashare.sources.hot_boards.fetch_json", return_value=(tx_members, HttpResult("u", 200, "{}", 10))):
+        tx_m = fetch_em_board_constituents("pt02GN2458")
+    assert len(tx_m) == 1 and tx_m[0]["code"] == "603232" and tx_m[0]["prev_close"] == 22.38 and tx_m[0]["amount_yuan"] == 1658560000.0
+
 
 def test_risk_screening_whitelist_decimal_unlock_latest_preloss_and_dividends() -> None:
     # Whitelist exemptions vs hard risk keywords

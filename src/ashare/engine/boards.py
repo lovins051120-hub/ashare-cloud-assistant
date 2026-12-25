@@ -277,14 +277,19 @@ def compute_board_vol_ratio_5d(
     target_trade_date: str,
     quote_time_bj: str | datetime | None = None,
     is_closed: bool = False,
+    fallback_vol_ratio: float | None = None,
 ) -> float:
     """Compute U-shape extrapolated board turnover ratio vs prior 5 trading days average."""
     prior_bars = [b for b in kline_bars if str(b.get("date", "")) < target_trade_date and float(b.get("amount_yuan", 0)) > 0]
     recent_5 = prior_bars[-5:]
     if not recent_5:
+        if fallback_vol_ratio is not None and fallback_vol_ratio > 0:
+            return round(float(fallback_vol_ratio), 2)
         return 1.0
     avg_5d = sum(float(b["amount_yuan"]) for b in recent_5) / len(recent_5)
     if avg_5d <= 0:
+        if fallback_vol_ratio is not None and fallback_vol_ratio > 0:
+            return round(float(fallback_vol_ratio), 2)
         return 1.0
     est_today = estimate_full_day_value(today_turnover_yuan, quote_time_bj, is_closed=is_closed)
     return round(est_today / avg_5d, 2)
@@ -350,6 +355,7 @@ def evaluate_boards(
                     target_trade_date=target_trade_date,
                     quote_time_bj=quote_time_bj,
                     is_closed=is_closed,
+                    fallback_vol_ratio=float(b["volume_ratio"]) if b.get("volume_ratio") is not None else None,
                 )
                 stage = classify_board_stage(
                     pct_chg=pct_chg,

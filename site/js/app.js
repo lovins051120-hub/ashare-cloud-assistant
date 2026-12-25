@@ -336,8 +336,24 @@ function renderTodayTab() {
     userSettings: state.settings,
   });
 
+  const guideHtml = !state.guideDismissed
+    ? `<div class="card guide-card">
+        <div class="card-header">
+          <span class="card-title">新手 3 步怎么用？</span>
+          <button class="btn btn-ghost btn-sm" id="btn-dismiss-guide" type="button">知道了，收起</button>
+        </div>
+        <div class="guide-step"><strong>1. 先在顶部填本金</strong>：只保存在你自己手机，填完自动去掉买不起一手的高价股并算好买几百股。</div>
+        <div class="guide-step"><strong>2. 按节点看盘，不用盯盘</strong>：每天只在 <strong>08:30 / 09:26 / 11:35 / 14:30 / 20:30</strong>（及周日 20:00）自动更新，顶部时间是“上次云端抓取时间”，不是秒表。</div>
+        <div class="guide-step"><strong>3. 14:30 尾盘最关键</strong>：写“今天不买”就管住手；出买点就按股数/参考价/止损/止盈去你自己的券商 App 挂条件单，晚上 20:30 自动结算模拟账。</div>
+        <div class="signal-actions">
+          <button class="btn btn-accent btn-sm" id="btn-open-full-guide" type="button">查看完整使用说明</button>
+        </div>
+      </div>`
+    : "";
+
   if (card.status === "error") {
     return `
+      ${guideHtml}
       <div class="card">
         <div class="card-header">
           <span class="badge badge-red">数据异常中止</span>
@@ -549,22 +565,6 @@ function renderTodayTab() {
                 .join("")
         }
         <div class="signal-foot">仅用于观察科技线大势强弱（含科创半导体588170），不想看可在右上角“设置”关闭。</div>
-      </div>`
-    : "";
-
-  // First-time onboarding quick guide card
-  const guideHtml = !state.guideDismissed
-    ? `<div class="card guide-card">
-        <div class="card-header">
-          <span class="card-title">新手 3 步怎么用？</span>
-          <button class="btn btn-ghost btn-sm" id="btn-dismiss-guide" type="button">知道了，收起</button>
-        </div>
-        <div class="guide-step"><strong>1. 先在顶部填本金</strong>：只保存在你自己手机，填完自动去掉买不起一手的高价股并算好买几百股。</div>
-        <div class="guide-step"><strong>2. 按节点看盘，不用盯盘</strong>：每天只在 <strong>08:30 / 09:26 / 11:35 / 14:30 / 20:30</strong>（及周日 20:00）自动更新，顶部时间是“上次云端抓取时间”，不是秒表。</div>
-        <div class="guide-step"><strong>3. 14:30 尾盘最关键</strong>：写“今天不买”就管住手；出买点就按股数/参考价/止损/止盈去你自己的券商 App 挂条件单，晚上 20:30 自动结算模拟账。</div>
-        <div class="signal-actions">
-          <button class="btn btn-accent btn-sm" id="btn-open-full-guide" type="button">查看完整使用说明</button>
-        </div>
       </div>`
     : "";
 

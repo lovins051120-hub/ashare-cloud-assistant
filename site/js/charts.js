@@ -31,7 +31,7 @@ export function renderNavComparisonSvg(navHistory, benchmarkCode = "000001", ben
 
   const points = Array.isArray(navHistory) ? navHistory : [];
   if (points.length === 0) {
-    return `<svg viewBox="0 0 ${width} ${height}" width="100%" height="auto" role="img" aria-label="净值对比图">
+    return `<svg viewBox="0 0 ${width} ${height}" style="width:100%;height:auto;display:block;" role="img" aria-label="净值对比图">
       <rect x="1" y="1" width="${width - 2}" height="${height - 2}" rx="12" fill="${bg}" stroke="${grid}" stroke-width="1"/>
       <text x="${width / 2}" y="${height / 2 - 8}" text-anchor="middle" fill="${textStrong}" font-size="13" font-weight="600">暂无收盘净值曲线</text>
       <text x="${width / 2}" y="${height / 2 + 14}" text-anchor="middle" fill="${text}" font-size="11">首个交易日 20:30 自动结算后，将绘制策略与${safeBenchName}对比曲线</text>
@@ -81,7 +81,7 @@ export function renderNavComparisonSvg(navHistory, benchmarkCode = "000001", ben
       ? `<circle cx="${xAt(0).toFixed(1)}" cy="${yAt(lastBench).toFixed(1)}" r="3.5" fill="${lineBench}"/>`
       : `<path d="${toPath(benchVals)}" fill="none" stroke="${lineBench}" stroke-width="1.6" stroke-dasharray="4 3" stroke-linecap="round" stroke-linejoin="round"/>`;
 
-  return `<svg viewBox="0 0 ${width} ${height}" width="100%" height="auto" role="img" aria-label="策略净值与${safeBenchName}对比图">
+  return `<svg viewBox="0 0 ${width} ${height}" style="width:100%;height:auto;display:block;" role="img" aria-label="策略净值与${safeBenchName}对比图">
     <rect x="0" y="0" width="${width}" height="${height}" rx="12" fill="${bg}"/>
     <line x1="${padL}" y1="${padT}" x2="${width - padR}" y2="${padT}" stroke="${grid}" stroke-width="0.7"/>
     <line x1="${padL}" y1="${y1.toFixed(1)}" x2="${width - padR}" y2="${y1.toFixed(1)}" stroke="${grid}" stroke-dasharray="3 3" stroke-width="1"/>

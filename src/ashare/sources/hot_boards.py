@@ -7,9 +7,10 @@ import json
 import re
 from typing import Any, Iterable
 
-from ashare.sources.http_client import DEFAULT_MOBILE_UA, HttpFetchError, fetch_json
+from ashare.sources.http_client import DEFAULT_MOBILE_UA, HttpFetchError, fetch_json, fetch_text
 from ashare.sources.market import (
     _em_push2_json,
+    _format_tx_ts,
     _safe_float,
     _safe_int,
     _unix_ts_to_bj,
@@ -109,68 +110,167 @@ def compute_hot_list_hash(items: Iterable[dict[str, Any]], *, top_n: int = 20) -
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def fetch_em_board_rankings(
+def _fetch_tencent_board_rankings(
     *,
     concept_top_n: int = 20,
     industry_top_n: int = 20,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Fetch Eastmoney concept (t:3) and industry (t:2) rankings in 2 requests, excluding meta-boards."""
+    """Fallback board rankings via Tencent Finance proxy.finance.qq.com (hy=industry, gn=concept)."""
     result: dict[str, list[dict[str, Any]]] = {"concept": [], "industry": []}
     specs = (
-        ("concept", "m:90+t:3+f:!50", max(concept_top_n * 3, 60), concept_top_n),
-        ("industry", "m:90+t:2+f:!50", max(industry_top_n + 15, 35), industry_top_n),
+        ("concept", "gn", max(concept_top_n * 3, 60), concept_top_n),
+        ("industry", "hy", max(industry_top_n + 20, 40), industry_top_n),
     )
-    for board_type, fs_expr, fetch_pz, keep_n in specs:
-        payload = _em_push2_json(
-            "/api/qt/clist/get",
-            {
-                "pn": 1,
-                "pz": fetch_pz,
-                "po": 1,
-                "np": 1,
-                "fltt": 2,
-                "invt": 2,
-                "fid": "f3",
-                "fs": fs_expr,
-                "fields": "f2,f3,f6,f8,f12,f14,f62,f104,f105,f128,f136",
+    for board_type, tx_btype, fetch_cnt, keep_n in specs:
+        payload, _ = fetch_json(
+            "https://proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank",
+            params={
+                "board_type": tx_btype,
+                "sort_type": "priceRatio",
+                "direct": "down",
+                "offset": 0,
+                "count": fetch_cnt,
             },
+            headers={"Referer": "https://gu.qq.com/"},
         )
-        diff = (payload.get("data") or {}).get("diff") or []
+        rank_list = (payload.get("data") or {}).get("rank_list") or []
         cleaned: list[dict[str, Any]] = []
-        for row in diff:
-            b_name = str(row.get("f14", "")).strip()
-            b_code = str(row.get("f12", "")).strip()
+        for row in rank_list:
+            b_name = str(row.get("name", "")).strip()
+            b_code = str(row.get("code", "")).strip()
             if not b_code or is_meta_board(b_name):
                 continue
+            zgb_parts = str(row.get("zgb", "")).split("/")
+            up_cnt = _safe_int(zgb_parts[0]) if len(zgb_parts) >= 1 else 0
+            tot_cnt = _safe_int(zgb_parts[1]) if len(zgb_parts) >= 2 else 0
+            down_cnt = max(tot_cnt - up_cnt, 0)
+            lzg = row.get("lzg") if isinstance(row.get("lzg"), dict) else {}
             cleaned.append(
                 {
                     "board_type": board_type,
                     "board_code": b_code,
                     "board_name": b_name,
                     "rank": len(cleaned) + 1,
-                    "price": _safe_float(row.get("f2")),
-                    "pct_chg": round(_safe_float(row.get("f3")), 2),
-                    "turnover_yuan": _safe_float(row.get("f6")),
-                    "turnover_rate_pct": round(_safe_float(row.get("f8")), 2),
-                    "main_net_inflow_yuan": _safe_float(row.get("f62")),
-                    "up_count": _safe_int(row.get("f104")),
-                    "down_count": _safe_int(row.get("f105")),
-                    "leader_name": str(row.get("f128", "")).strip(),
-                    "leader_pct": round(_safe_float(row.get("f136")), 2),
-                    "source": "eastmoney",
+                    "price": _safe_float(row.get("zxj")),
+                    "pct_chg": round(_safe_float(row.get("zdf")), 2),
+                    "turnover_yuan": round(_safe_float(row.get("turnover")) * 10000.0, 2),
+                    "turnover_rate_pct": round(_safe_float(row.get("hsl")), 2),
+                    "main_net_inflow_yuan": round(_safe_float(row.get("zljlr")) * 10000.0, 2),
+                    "up_count": up_cnt,
+                    "down_count": down_cnt,
+                    "leader_name": str(lzg.get("name", "")).strip(),
+                    "leader_pct": round(_safe_float(lzg.get("zdf")), 2),
+                    "volume_ratio": round(_safe_float(row.get("lb"), 1.0), 2),
+                    "source": "tencent",
                 }
             )
             if len(cleaned) >= keep_n:
                 break
         if not cleaned:
-            raise HttpFetchError(f"东财{board_type}板块排行为空")
+            raise HttpFetchError(f"腾讯{board_type}板块排行为空")
         result[board_type] = cleaned
     return result
 
 
+def fetch_em_board_rankings(
+    *,
+    concept_top_n: int = 20,
+    industry_top_n: int = 20,
+) -> dict[str, list[dict[str, Any]]]:
+    """Fetch concept & industry rankings (Eastmoney push2 primary, Tencent proxy.finance.qq.com fallback)."""
+    result: dict[str, list[dict[str, Any]]] = {"concept": [], "industry": []}
+    specs = (
+        ("concept", "m:90+t:3+f:!50", max(concept_top_n * 3, 60), concept_top_n),
+        ("industry", "m:90+t:2+f:!50", max(industry_top_n + 15, 35), industry_top_n),
+    )
+    try:
+        for board_type, fs_expr, fetch_pz, keep_n in specs:
+            payload = _em_push2_json(
+                "/api/qt/clist/get",
+                {
+                    "pn": 1,
+                    "pz": fetch_pz,
+                    "po": 1,
+                    "np": 1,
+                    "fltt": 2,
+                    "invt": 2,
+                    "fid": "f3",
+                    "fs": fs_expr,
+                    "fields": "f2,f3,f6,f8,f12,f14,f62,f104,f105,f128,f136",
+                },
+            )
+            diff = (payload.get("data") or {}).get("diff") or []
+            cleaned: list[dict[str, Any]] = []
+            for row in diff:
+                b_name = str(row.get("f14", "")).strip()
+                b_code = str(row.get("f12", "")).strip()
+                if not b_code or is_meta_board(b_name):
+                    continue
+                cleaned.append(
+                    {
+                        "board_type": board_type,
+                        "board_code": b_code,
+                        "board_name": b_name,
+                        "rank": len(cleaned) + 1,
+                        "price": _safe_float(row.get("f2")),
+                        "pct_chg": round(_safe_float(row.get("f3")), 2),
+                        "turnover_yuan": _safe_float(row.get("f6")),
+                        "turnover_rate_pct": round(_safe_float(row.get("f8")), 2),
+                        "main_net_inflow_yuan": _safe_float(row.get("f62")),
+                        "up_count": _safe_int(row.get("f104")),
+                        "down_count": _safe_int(row.get("f105")),
+                        "leader_name": str(row.get("f128", "")).strip(),
+                        "leader_pct": round(_safe_float(row.get("f136")), 2),
+                        "source": "eastmoney",
+                    }
+                )
+                if len(cleaned) >= keep_n:
+                    break
+            if not cleaned:
+                raise HttpFetchError(f"东财{board_type}板块排行为空")
+            result[board_type] = cleaned
+        return result
+    except HttpFetchError as em_exc:
+        try:
+            return _fetch_tencent_board_rankings(
+                concept_top_n=concept_top_n,
+                industry_top_n=industry_top_n,
+            )
+        except Exception as tx_exc:  # noqa: BLE001
+            raise HttpFetchError(f"板块排行获取失败: em={em_exc}; tencent={tx_exc}") from None
+
+
 def fetch_em_single_board_quote(board_code: str) -> dict[str, Any]:
-    """Fetch a single Eastmoney BKxxxx board quote (used when a held position's board falls out of Top 20)."""
+    """Fetch a single board quote (Eastmoney BKxxxx or Tencent ptxxxx)."""
     bk = str(board_code).strip()
+    if bk.startswith("pt"):
+        res = fetch_text(
+            f"https://qt.gtimg.cn/q={bk}",
+            encoding="gbk",
+            headers={"Referer": "https://gu.qq.com/"},
+        )
+        line = res.text.strip().splitlines()[0] if res.text.strip() else ""
+        if '"' not in line:
+            raise HttpFetchError(f"腾讯板块行情为空: {bk}")
+        parts = line.split('"')[1].split("~")
+        if len(parts) < 38:
+            raise HttpFetchError(f"腾讯板块行情字段不足: {bk}")
+        trade_date, data_time = _format_tx_ts(parts[30] if len(parts) > 30 else "")
+        return {
+            "board_code": bk,
+            "board_name": parts[1].strip(),
+            "price": _safe_float(parts[3]),
+            "pct_chg": round(_safe_float(parts[32]), 2),
+            "turnover_yuan": round(_safe_float(parts[37]) * 10000.0, 2),
+            "turnover_rate_pct": round(_safe_float(parts[38]) if len(parts) > 38 else 0.0, 2),
+            "main_net_inflow_yuan": 0.0,
+            "up_count": 0,
+            "down_count": 0,
+            "trade_date": trade_date,
+            "data_time": data_time,
+            "source": "tencent",
+        }
+
     payload = _em_push2_json(
         "/api/qt/ulist.np/get",
         {
@@ -208,14 +308,77 @@ def _norm_f26_date(raw: Any) -> str:
     return ""
 
 
+def _fetch_tencent_board_constituents(
+    board_code: str,
+    *,
+    page_size: int = 100,
+    max_pages: int = 5,
+) -> list[dict[str, Any]]:
+    """Fetch board constituents via Tencent Finance getBoardRankList for ptxxxx boards."""
+    bk = str(board_code).strip()
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for page_idx in range(max_pages):
+        payload, _ = fetch_json(
+            "https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/getBoardRankList",
+            params={
+                "board_code": bk,
+                "sort_type": "priceRatio",
+                "direct": "down",
+                "offset": page_idx * page_size,
+                "count": page_size,
+            },
+            headers={"Referer": "https://gu.qq.com/"},
+        )
+        data = payload.get("data") or {}
+        items = data.get("rank_list") or []
+        total = _safe_int(data.get("total"), len(items))
+        for item in items:
+            raw_code = str(item.get("code", "")).strip()
+            code = raw_code[-6:] if len(raw_code) >= 6 else raw_code
+            if not code or not code.isdigit() or code in seen:
+                continue
+            seen.add(code)
+            price = _safe_float(item.get("zxj"))
+            zd = _safe_float(item.get("zd"))
+            prev_close = round(price - zd, 2) if price > 0 else 0.0
+            amount_yuan = round(_safe_float(item.get("turnover")) * 10000.0, 2)
+            rows.append(
+                {
+                    "code": code,
+                    "name": str(item.get("name", "")).strip(),
+                    "board_code": bk,
+                    "price": price,
+                    "pct_chg": round(_safe_float(item.get("zdf")), 2),
+                    "amount_yuan": amount_yuan,
+                    "turnover_rate_pct": round(_safe_float(item.get("hsl")), 2),
+                    "high": price,
+                    "low": price,
+                    "open": prev_close or price,
+                    "prev_close": prev_close,
+                    "list_date": "",
+                    "main_net_inflow_yuan": None,
+                    "trade_date": "",
+                    "data_time": "",
+                    "suspended": price <= 0 or amount_yuan <= 0 or str(item.get("state", "")).upper() == "S",
+                }
+            )
+        if not items or len(seen) >= total or len(items) < page_size:
+            break
+    return rows
+
+
 def fetch_em_board_constituents(
     board_code: str,
     *,
     page_size: int = 100,
     max_pages: int = 6,
 ) -> list[dict[str, Any]]:
-    """Fetch Eastmoney BKxxxx board constituents with static sort fid=f12 (no intraday drift)."""
+    """Fetch board constituents (Eastmoney BKxxxx with fid=f12, or Tencent ptxxxx via getBoardRankList)."""
     bk = str(board_code).strip()
+    if bk.startswith("pt"):
+        return _fetch_tencent_board_constituents(bk, page_size=page_size, max_pages=max_pages)
+
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
 
@@ -272,8 +435,10 @@ def fetch_em_board_constituents(
 
 
 def fetch_em_board_kline(board_code: str, *, limit: int = 10) -> list[dict[str, Any]]:
-    """Fetch Eastmoney BKxxxx board daily K-lines via push2his."""
+    """Fetch board daily K-lines (Eastmoney BKxxxx via push2his; Tencent ptxxxx uses live lb ratio)."""
     bk = str(board_code).strip()
+    if bk.startswith("pt"):
+        return []
     return fetch_daily_kline(f"90.{bk}", limit=limit, fqt=1)
 
 

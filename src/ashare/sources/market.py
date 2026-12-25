@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Iterable
@@ -15,6 +16,7 @@ EASTMONEY_PUSH2_HOSTS = (
     "https://push2delay.eastmoney.com",
 )
 EASTMONEY_POOL_UT = "7eea3edcaed734bea9cbfc24409ed989"
+_PUSH2HIS_SKIP_UNTIL = 0.0
 
 
 def round_half_up(value: float | Decimal | str, ndigits: int = 2) -> float:
@@ -123,7 +125,7 @@ def _format_tx_ts(ts_raw: str) -> tuple[str, str]:
     return "", ""
 
 
-def _em_push2_json(path: str, params: dict[str, Any], *, timeout: float = 12.0) -> Any:
+def _em_push2_json(path: str, params: dict[str, Any], *, timeout: float = 6.0) -> Any:
     """Call Eastmoney push2 JSON endpoint with automatic mirror host fallback."""
     last_err: Exception | None = None
     for host in EASTMONEY_PUSH2_HOSTS:
@@ -131,8 +133,9 @@ def _em_push2_json(path: str, params: dict[str, Any], *, timeout: float = 12.0) 
             payload, _ = fetch_json(
                 f"{host}{path}",
                 params=params,
-                headers={"Connection": "close"},
+                headers={"Connection": "close", "Referer": "https://quote.eastmoney.com/"},
                 timeout=timeout,
+                retries=1,
             )
             if isinstance(payload, dict) and payload.get("data") is not None:
                 return payload
@@ -482,58 +485,65 @@ def fetch_daily_kline(
     - Primary: Eastmoney push2his /api/qt/stock/kline/get (fqt=1 forward-adjusted, fqt=0 unadjusted).
     - Backup: Tencent fqkline/get (qfq when fqt=1, raw day when fqt=0; estimates amount_yuan).
     """
+    global _PUSH2HIS_SKIP_UNTIL
     secid = code_or_secid if "." in code_or_secid else stock_to_em_secid(code_or_secid)
     code = secid.split(".")[-1]
     errors: list[str] = []
 
-    try:
-        payload, _ = fetch_json(
-            "https://push2his.eastmoney.com/api/qt/stock/kline/get",
-            params={
-                "secid": secid,
-                "fields1": "f1,f2,f3,f4,f5,f6",
-                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
-                "klt": 101,
-                "fqt": fqt,
-                "lmt": limit,
-                "end": "20500101",
-            },
-            headers={"Referer": "https://quote.eastmoney.com/"},
-        )
-        klines = (payload.get("data") or {}).get("klines") or []
-        bars: list[dict[str, Any]] = []
-        for raw in klines:
-            p = str(raw).split(",")
-            if len(p) < 11:
-                continue
-            bars.append(
-                {
-                    "date": p[0][:10],
-                    "open": _safe_float(p[1]),
-                    "close": _safe_float(p[2]),
-                    "high": _safe_float(p[3]),
-                    "low": _safe_float(p[4]),
-                    "volume_lots": _safe_float(p[5]),
-                    "amount_yuan": _safe_float(p[6]),
-                    "amplitude_pct": _safe_float(p[7]),
-                    "pct_chg": _safe_float(p[8]),
-                    "chg": _safe_float(p[9]),
-                    "turnover_rate_pct": _safe_float(p[10]),
-                    "source": "eastmoney",
-                }
+    skip_push2his = (not is_index) and (not secid.startswith("90.")) and (time.monotonic() < _PUSH2HIS_SKIP_UNTIL)
+    if not skip_push2his:
+        try:
+            payload, _ = fetch_json(
+                "https://push2his.eastmoney.com/api/qt/stock/kline/get",
+                params={
+                    "secid": secid,
+                    "fields1": "f1,f2,f3,f4,f5,f6",
+                    "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
+                    "klt": 101,
+                    "fqt": fqt,
+                    "lmt": limit,
+                    "end": "20500101",
+                },
+                headers={"Referer": "https://quote.eastmoney.com/"},
+                timeout=6.0,
+                retries=1,
             )
-        if bars:
-            if expected_latest_date:
-                assert_fresh_trade_date(
-                    bars[-1]["date"],
-                    expected_latest_date,
-                    f"em_kline:{secid}",
-                    allow_previous_trading_day=allow_previous_trading_day,
-                    cal=cal,
+            klines = (payload.get("data") or {}).get("klines") or []
+            bars: list[dict[str, Any]] = []
+            for raw in klines:
+                p = str(raw).split(",")
+                if len(p) < 11:
+                    continue
+                bars.append(
+                    {
+                        "date": p[0][:10],
+                        "open": _safe_float(p[1]),
+                        "close": _safe_float(p[2]),
+                        "high": _safe_float(p[3]),
+                        "low": _safe_float(p[4]),
+                        "volume_lots": _safe_float(p[5]),
+                        "amount_yuan": _safe_float(p[6]),
+                        "amplitude_pct": _safe_float(p[7]),
+                        "pct_chg": _safe_float(p[8]),
+                        "chg": _safe_float(p[9]),
+                        "turnover_rate_pct": _safe_float(p[10]),
+                        "source": "eastmoney",
+                    }
                 )
-            return bars
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"eastmoney:{exc}")
+            if bars:
+                if expected_latest_date:
+                    assert_fresh_trade_date(
+                        bars[-1]["date"],
+                        expected_latest_date,
+                        f"em_kline:{secid}",
+                        allow_previous_trading_day=allow_previous_trading_day,
+                        cal=cal,
+                    )
+                return bars
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"eastmoney:{exc}")
+            if isinstance(exc, HttpFetchError) and not is_index and not secid.startswith("90."):
+                _PUSH2HIS_SKIP_UNTIL = time.monotonic() + 180.0
 
     # Backup: Tencent fqkline (not applicable to Eastmoney 90.BKxxxx boards)
     if not secid.startswith("90."):
