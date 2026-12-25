@@ -1,6 +1,9 @@
 name: Phase 0 云端门禁体检
 
 on:
+  # Phase 0 一次性定时触发验证：UTC 07:38 = 北京时间 2026-12-25 15:38（仅此一天触发一次，测完即替换）
+  schedule:
+    - cron: "38 7 25 12 *"
   workflow_dispatch:
     inputs:
       source:
