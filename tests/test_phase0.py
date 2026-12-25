@@ -140,3 +140,25 @@ def test_phase0_gate_error_classification() -> None:
     assert "16 位 SMTP 授权码" in mod.classify_mail_error("SMTPAuthenticationError: 535 Login fail")
     assert "465" in mod.classify_mail_error("TimeoutError: timed out")
 
+    sub, body = mod.build_summary_mail(
+        {
+            "checked_at_bj": "2026-12-25 14:45:00+08:00",
+            "platform": "Linux / Python 3.12",
+            "source": "automation",
+            "gate_passed": True,
+            "checks": {
+                "mail": {"ok": True},
+                "git_push": {"ok": True},
+                "probes": {
+                    "ok": True,
+                    "passed_categories": 9,
+                    "total_categories": 9,
+                    "categories": {"1_同花顺个股热榜": {"ok": True, "working_sources": ["同花顺个股热榜"]}},
+                },
+            },
+        }
+    )
+    assert "Phase0云端体检通过" in sub
+    assert "9/9" in sub
+    assert "同花顺个股热榜" in body
+

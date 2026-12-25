@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +26,7 @@ from ashare.config import DATA_DIR, now_beijing  # noqa: E402
 from ashare.mailer import (  # noqa: E402
     MailConfigError,
     MailSendError,
+    redact_secrets,
     send_email,
 )
 
@@ -60,8 +64,42 @@ def check_mail(source: str, dry_run: bool = False) -> dict[str, Any]:
         return {"ok": False, "error": msg, "advice": classify_mail_error(msg)}
 
 
+def _build_git_env_with_askpass(gh_token: str) -> tuple[dict[str, str], Path | None]:
+    """Return subprocess env using an ephemeral GIT_ASKPASS script so GH_TOKEN never hits .git/config."""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if not gh_token:
+        return env, None
+
+    is_win = platform.system().lower().startswith("win")
+    suffix = ".bat" if is_win else ".sh"
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=suffix, encoding="utf-8") as fh:
+        if is_win:
+            fh.write(
+                "@echo off\r\n"
+                "echo %~1 | findstr /I \"Username\" >nul && (echo x-access-token & exit /b 0)\r\n"
+                "echo %GH_TOKEN%\r\n"
+            )
+        else:
+            fh.write(
+                "#!/bin/sh\n"
+                "case \"$1\" in\n"
+                "  *Username*) printf '%s\\n' 'x-access-token' ;;\n"
+                "  *) printf '%s\\n' \"$GH_TOKEN\" ;;\n"
+                "esac\n"
+            )
+        helper_path = Path(fh.name)
+    if not is_win:
+        helper_path.chmod(stat.S_IRWXU)
+    env["GIT_ASKPASS"] = str(helper_path)
+    return env, helper_path
+
+
 def check_git_push(remote: str = "origin", branch: str = "main") -> dict[str, Any]:
     """Verify remote exists and unattended `git push --dry-run` is authorized."""
+    gh_token = os.environ.get("GH_TOKEN", "").strip()
+    secrets = [gh_token] if gh_token else []
+    helper_path: Path | None = None
     try:
         r_remote = subprocess.run(
             ["git", "remote", "get-url", remote],
@@ -75,26 +113,65 @@ def check_git_push(remote: str = "origin", branch: str = "main") -> dict[str, An
             return {
                 "ok": False,
                 "error": f"未配置远程仓库 `{remote}`。",
-                "advice": "先关联你的 GitHub 私有仓库（git remote add origin <私库URL>）并在云端 Remote 项目挂载该私库。",
+                "advice": "先关联私有仓库（git remote add origin https://github.com/lovins051120-hub/ashare-cloud-assistant.git）。",
             }
+        git_env, helper_path = _build_git_env_with_askpass(gh_token)
         r_push = subprocess.run(
             ["git", "push", "--dry-run", remote, f"HEAD:{branch}"],
             cwd=REPO_ROOT,
+            env=git_env,
             capture_output=True,
             text=True,
             timeout=25,
             check=False,
         )
         if r_push.returncode != 0:
-            err = (r_push.stderr or r_push.stdout).strip()[:240]
+            raw_err = (r_push.stderr or r_push.stdout).strip()[:240]
+            err = redact_secrets(raw_err, secrets)
             return {
                 "ok": False,
                 "error": f"git push --dry-run 失败: {err}",
-                "advice": "确认云端项目已通过 GitHub OAuth 授权写权限，或给该私有仓库配置最小权限 Fine-grained PAT。",
+                "advice": "请在云端环境变量配置 GH_TOKEN（仅授予 ashare-cloud-assistant 私有仓库 Contents 读写权限）。",
             }
-        return {"ok": True, "remote": remote, "branch": branch, "advice": ""}
+        return {"ok": True, "remote": remote, "branch": branch, "used_gh_token": bool(gh_token), "advice": ""}
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "advice": "检查 git 是否安装及网络连通性。"}
+        err = redact_secrets(f"{type(exc).__name__}: {exc}", secrets)
+        return {"ok": False, "error": err, "advice": "检查 git 是否安装及网络连通性。"}
+    finally:
+        if helper_path and helper_path.exists():
+            try:
+                helper_path.unlink()
+            except OSError:
+                pass
+
+
+def build_summary_mail(summary: dict[str, Any]) -> tuple[str, str]:
+    """Format a concise mobile-friendly Phase 0 cloud verification summary email."""
+    gate_ok = summary["gate_passed"]
+    checks = summary["checks"]
+    probes = checks.get("probes") or {}
+    passed_c = probes.get("passed_categories", 0)
+    total_c = probes.get("total_categories", 0)
+    tag = "通过" if gate_ok else "存在阻塞项"
+    subject = f"Phase0云端体检{tag}｜数据源{passed_c}/{total_c}"
+
+    lines = [
+        f"结论：Phase 0 云端门禁{'全部通过，可继续开发 Phase 1-5' if gate_ok else '未全部通过，请先看下面阻塞项'}。",
+        f"体检时间：{summary['checked_at_bj']}（北京时间）",
+        f"运行环境：{summary['platform']}（触发方式：{summary['source']}）",
+        "",
+        "【核心通道】",
+        f"- QQ邮箱(465 SSL)：{'通过' if (checks.get('mail') or {}).get('ok') else '失败'}",
+        f"- 私库回写(git push)：{'通过' if (checks.get('git_push') or {}).get('ok') else '失败 - ' + str((checks.get('git_push') or {}).get('error', ''))[:80]}",
+    ]
+    if probes:
+        lines.append("")
+        lines.append(f"【9类国内数据源体检（{passed_c}/{total_c}）】")
+        for cat, info in (probes.get("categories") or {}).items():
+            ok_flag = "通过" if info.get("ok") else "失败"
+            sources = " / ".join(info.get("working_sources") or []) or "主备均不可达"
+            lines.append(f"- {cat}：{ok_flag}（{sources}）")
+    return subject, "\n".join(lines)
 
 
 def parse_args() -> argparse.Namespace:
@@ -104,6 +181,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-mail", action="store_true", help="跳过发信检查")
     parser.add_argument("--skip-probes", action="store_true", help="跳过 9 类数据源探针")
     parser.add_argument("--skip-git", action="store_true", help="跳过 git push --dry-run 检查")
+    parser.add_argument(
+        "--send-summary-mail",
+        action="store_true",
+        help="体检全部结束后，再把完整体检结果汇总发一封邮件到手机",
+    )
     parser.add_argument(
         "--output",
         type=Path,
@@ -141,6 +223,14 @@ def main() -> int:
         "gate_passed": all_ok,
         "checks": checks,
     }
+
+    if args.send_summary_mail and not args.skip_mail and (checks.get("mail") or {}).get("ok"):
+        sub, body = build_summary_mail(summary)
+        try:
+            send_email(sub, body, dry_run=args.dry_run_mail)
+            summary["summary_mail_sent"] = not args.dry_run_mail
+        except (MailConfigError, MailSendError, ValueError) as exc:
+            summary["summary_mail_error"] = str(exc)
 
     print("\n" + "=" * 88)
     print(f"PHASE 0 门禁总判定: {'PASS (全部通过，可进入 Phase 1)' if all_ok else 'BLOCKED (未通过，请先处理下列阻塞项)'}")
