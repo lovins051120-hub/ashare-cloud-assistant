@@ -1,31 +1,23 @@
-"""Unit tests for Phase 0/1: QQ mailer redaction, custom capital config validation, and probe gating."""
+"""Unit tests for open-source config validation, license/cleanup invariants, and source probe gating."""
 
 from __future__ import annotations
 
 import importlib.util
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pytest
 
 from ashare.config import (
+    REPO_ROOT,
+    SITE_DATA_DIR,
+    SITE_DIR,
     AccountConfigError,
     load_account_config,
     load_etf_watchlist,
     load_settings,
     resolve_initial_capital,
     validate_account_config,
-)
-from ashare.mailer import (
-    REDACTED,
-    MailConfig,
-    MailConfigError,
-    MailSendError,
-    load_mail_config,
-    redact_secrets,
-    send_email,
-    send_error_alert,
 )
 
 
@@ -39,13 +31,14 @@ def _load_probe_module():
     return mod
 
 
-def test_config_defaults_match_user_constraints() -> None:
+def test_config_defaults_match_open_source_constraints() -> None:
     settings = load_settings()
     account = load_account_config()
     etfs = load_etf_watchlist()
 
-    # Zero hardcoded default capital (user supplies custom capital)
-    assert account["initial_capital"] is None
+    # Zero hardcoded personal capital & zero QQ mail config
+    assert "initial_capital" not in account
+    assert "mail" not in settings
     assert account["max_positions"] == 2
     assert account["lot_size"] == 100
     assert account["fees"]["commission_rate"] == 0.0005
@@ -64,8 +57,13 @@ def test_config_defaults_match_user_constraints() -> None:
     assert settings["benchmark"]["default"] == "000001"
     assert settings["validation"]["min_verified_days"] == 180
     assert settings["validation"]["min_verified_trading_snapshots"] == 120
-    assert settings["mail"]["smtp_host"] == "smtp.qq.com"
-    assert settings["mail"]["smtp_port"] == 465
+    assert settings["site"]["history_keep_days"] == 60
+    assert settings["site"]["tracked_quotes_lookback_days"] == 15
+    assert settings["site"]["public_track_max_positions"] == 2
+    assert settings["site"]["public_track_slot_weight"] == 0.50
+    assert SITE_DIR == REPO_ROOT / "site"
+    assert SITE_DATA_DIR == SITE_DIR / "data"
+
     assert set(settings["slots"].keys()) == {
         "premarket",
         "auction",
@@ -79,11 +77,21 @@ def test_config_defaults_match_user_constraints() -> None:
     assert "588000" in etf_codes
     assert "588170" in etf_codes  # 科创半导体ETF
 
+    # Open-source cleanup invariants: MIT license exists, legacy mail & single-user sync removed
+    assert (REPO_ROOT / "LICENSE").exists()
+    assert "MIT License" in (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+    assert not (REPO_ROOT / "src" / "ashare" / "mailer.py").exists()
+    assert not (REPO_ROOT / "scripts" / "test_mail.py").exists()
+    assert not (REPO_ROOT / "scripts" / "sync_account.py").exists()
+    assert not (REPO_ROOT / "scripts" / "run_phase0_gate.py").exists()
+    assert not (REPO_ROOT / ".github" / "workflows" / "sync_account.yml").exists()
+    assert not (REPO_ROOT / ".github" / "workflows" / "phase0_gate.yml").exists()
+
 
 def test_custom_capital_resolution_and_fee_validation() -> None:
     account = load_account_config()
 
-    # Empty everywhere -> AccountConfigError (no hardcoded 6400 fallback)
+    # Empty everywhere -> AccountConfigError (no hardcoded fallback)
     with pytest.raises(AccountConfigError):
         resolve_initial_capital(account, env={})
 
@@ -95,7 +103,7 @@ def test_custom_capital_resolution_and_fee_validation() -> None:
     with pytest.raises(AccountConfigError):
         resolve_initial_capital(account, env={"INITIAL_CAPITAL": "abc"})
 
-    # Priority: cli > state > env > account.json
+    # Priority: cli > state > env > account_cfg
     cfg_with_cap = dict(account, initial_capital=8000.0)
     assert resolve_initial_capital(cfg_with_cap, env={}) == 8000.0
     assert resolve_initial_capital(cfg_with_cap, env={"INITIAL_CAPITAL": "12000"}) == 12000.0
@@ -124,85 +132,6 @@ def test_custom_capital_resolution_and_fee_validation() -> None:
         validate_account_config(bad_cfg)
 
 
-def test_load_mail_config_missing_vars_raises_without_secrets() -> None:
-    with pytest.raises(MailConfigError) as exc_info:
-        load_mail_config({"MAIL_FROM": "a@qq.com"})
-    msg = str(exc_info.value)
-    assert "MAIL_CODE" in msg
-    assert "MAIL_TO" in msg
-    assert "GitHub" in msg
-    assert "a@qq.com" not in msg
-
-
-def test_send_email_uses_qq_ssl_465_and_redacts_all_secrets() -> None:
-    cfg = MailConfig(
-        mail_from="sender@qq.com",
-        mail_code="SUPER_SECRET_QQ_AUTH_999",
-        mail_to=("recv@qq.com",),
-    )
-
-    mock_server = MagicMock()
-    mock_cm = MagicMock()
-    mock_cm.__enter__.return_value = mock_server
-
-    with patch("smtplib.SMTP_SSL", return_value=mock_cm) as smtp_cls:
-        res = send_email("14:30 不买｜大盘情绪42", "今天不买，先观望。", config=cfg)
-        assert res["sent"] is True
-        assert res["from"] == REDACTED
-        assert res["to"] == [REDACTED]
-        assert "sender@qq.com" not in str(res)
-        assert "recv@qq.com" not in str(res)
-        smtp_cls.assert_called_once()
-        args, kwargs = smtp_cls.call_args
-        assert args[:2] == ("smtp.qq.com", 465)
-        assert kwargs["timeout"] == 20
-        mock_server.login.assert_called_once_with("sender@qq.com", "SUPER_SECRET_QQ_AUTH_999")
-        mock_server.send_message.assert_called_once()
-
-    err_text = "auth failed for sender@qq.com / recv@qq.com / SUPER_SECRET_QQ_AUTH_999"
-    with patch("smtplib.SMTP_SSL", side_effect=OSError(err_text)):
-        with pytest.raises(MailSendError) as err:
-            send_email("测试", "正文", config=cfg)
-        msg = str(err.value)
-        assert "SUPER_SECRET_QQ_AUTH_999" not in msg
-        assert "sender@qq.com" not in msg
-        assert "recv@qq.com" not in msg
-        assert REDACTED in msg
-
-
-def test_send_error_alert_format_and_body_redaction() -> None:
-    cfg = MailConfig(
-        mail_from="sender@qq.com",
-        mail_code="AUTH_SECRET_777",
-        mail_to=("recv@qq.com",),
-    )
-    captured: list[str] = []
-
-    def _capture_send(subject: str, body: str, **kwargs):
-        captured.extend([subject, body])
-        return {"sent": False, "dry_run": True, "subject": subject, "from": REDACTED, "to": [REDACTED]}
-
-    with patch("ashare.mailer.send_email", side_effect=_capture_send):
-        res = send_error_alert(
-            "14:30 尾盘",
-            "接口错误 AUTH_SECRET_777",
-            "details sender@qq.com recv@qq.com",
-            config=cfg,
-            dry_run=True,
-        )
-    assert res["dry_run"] is True
-    assert res["subject"].startswith("[异常] 14:30 尾盘 运行失败｜")
-    assert "AUTH_SECRET_777" not in captured[0]
-    assert "AUTH_SECRET_777" not in captured[1]
-    assert "sender@qq.com" not in captured[1]
-    assert "recv@qq.com" not in captured[1]
-    assert REDACTED in captured[1]
-
-
-def test_redact_secrets() -> None:
-    assert redact_secrets("token=abc123 ok", ["abc123", ""]) == f"token={REDACTED} ok"
-
-
 def test_probe_gate_logic() -> None:
     mod = _load_probe_module()
     results = [
@@ -217,38 +146,3 @@ def test_probe_gate_logic() -> None:
     assert summary["total_categories"] == 2
     assert summary["failed_categories"] == ["2_公告"]
     assert summary["categories"]["1_热榜"]["ok"] is True
-
-
-def test_phase0_gate_error_classification() -> None:
-    gate_path = Path(__file__).resolve().parents[1] / "scripts" / "run_phase0_gate.py"
-    spec = importlib.util.spec_from_file_location("run_phase0_gate", gate_path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["run_phase0_gate"] = mod
-    spec.loader.exec_module(mod)
-
-    assert "Secrets" in mod.classify_mail_error("缺少邮箱环境变量: MAIL_FROM")
-    assert "16 位 SMTP 授权码" in mod.classify_mail_error("SMTPAuthenticationError: 535 Login fail")
-    assert "465" in mod.classify_mail_error("TimeoutError: timed out")
-
-    sub, body = mod.build_summary_mail(
-        {
-            "checked_at_bj": "2026-12-25 14:45:00+08:00",
-            "platform": "Linux / Python 3.12",
-            "source": "automation",
-            "gate_passed": True,
-            "checks": {
-                "mail": {"ok": True},
-                "git_push": {"ok": True},
-                "probes": {
-                    "ok": True,
-                    "passed_categories": 9,
-                    "total_categories": 9,
-                    "categories": {"1_同花顺个股热榜": {"ok": True, "working_sources": ["同花顺个股热榜"]}},
-                },
-            },
-        }
-    )
-    assert "Phase0云端体检通过" in sub
-    assert "9/9" in sub
-    assert "同花顺个股热榜" in body

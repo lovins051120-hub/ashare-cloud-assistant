@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 
 import pytest
@@ -21,20 +19,11 @@ from ashare.account.paper import (
     load_nav_csv,
     load_or_init_account,
     load_trades_csv,
+    save_account_state,
     set_pending_orders,
     settle_afterhours,
 )
 from ashare.config import AccountConfigError, load_account_config, load_settings
-
-
-def _load_sync_cli():
-    p = Path(__file__).resolve().parents[1] / "scripts" / "sync_account.py"
-    spec = importlib.util.spec_from_file_location("sync_account", p)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["sync_account"] = mod
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def test_load_or_init_ssot_and_t_plus_one_unlock(tmp_path: Path) -> None:
@@ -352,39 +341,27 @@ def test_eod_matching_stop_priority_limit_down_clamp_rollover_and_buy_rules(tmp_
     assert res_d3["trades_today"][0]["exec_price"] == 7.29  # Clamped at limit_down, NOT 7.28!
 
 
-def test_drawdown_pause_unlock_unitized_deposit_withdraw_and_sync_cli(tmp_path: Path) -> None:
+def test_drawdown_pause_unlock_unitized_deposit_withdraw_and_manual_ops(tmp_path: Path) -> None:
     cfg = load_account_config()
     settings = load_settings()
-    cli = _load_sync_cli()
     acct_dir = tmp_path / "acct"
 
-    # 1. CLI init with custom capital 20000
-    assert cli.main(["--action", "init", "--capital", "20000", "--date", "2026-12-22", "--account-dir", str(acct_dir)]) == 0
+    # 1. Init with custom capital 20000
+    st = init_account_state(20000.0, as_of_date="2026-12-22")
+    save_account_state(st, acct_dir)
     st = load_account_state(acct_dir)
     assert st is not None and st["initial_capital"] == 20000.0
 
-    # 2. CLI set-position (omitted stop_loss/take_profit/board_code -> defaults -5%/+8%, empty board_code)
-    assert (
-        cli.main(
-            [
-                "--action",
-                "set-position",
-                "--code",
-                "600500",
-                "--shares",
-                "1000",
-                "--cost",
-                "15.00",
-                "--buy-date",
-                "2026-12-22",
-                "--date",
-                "2026-12-22",
-                "--adjust-cash",
-                "--account-dir",
-                str(acct_dir),
-            ]
-        )
-        == 0
+    # 2. Manual set-position (omitted stop_loss/take_profit/board_code -> defaults -5%/+8%, empty board_code)
+    apply_set_position(
+        st,
+        code="600500",
+        shares=1000,
+        cost=15.00,
+        buy_date="2026-12-22",
+        as_of_date="2026-12-22",
+        adjust_cash=True,
+        account_dir=acct_dir,
     )
     st = load_account_state(acct_dir)
     assert st["cash"] == 5000.0
@@ -420,21 +397,15 @@ def test_drawdown_pause_unlock_unitized_deposit_withdraw_and_sync_cli(tmp_path: 
     with pytest.raises(PaperAccountError):
         apply_withdraw(st, amount=99999.0, as_of_date="2026-12-24")
 
-    # 5. CLI unlock-drawdown resets buy_paused=False & peak_unit_nav = current unit_nav
-    assert (
-        cli.main(["--action", "unlock-drawdown", "--reason", "复盘完成，市场企稳恢复", "--date", "2026-12-24", "--account-dir", str(acct_dir)])
-        == 0
-    )
+    # 5. Manual unlock-drawdown resets buy_paused=False & peak_unit_nav = current unit_nav
+    apply_unlock_drawdown(st, reason="复盘完成，市场企稳恢复", as_of_date="2026-12-24", account_dir=acct_dir)
     st = load_account_state(acct_dir)
     assert st["buy_paused"] is False
     assert st["peak_unit_nav"] == pytest.approx(st["unit_nav"], abs=1e-5)
     assert st["current_drawdown_pct"] == 0.0
 
-    # 6. CLI remove-position closes holding with real sell-side fees
-    assert (
-        cli.main(["--action", "remove-position", "--code", "600500", "--sell-price", "12.00", "--date", "2026-12-25", "--account-dir", str(acct_dir)])
-        == 0
-    )
+    # 6. Manual remove-position closes holding with real sell-side fees
+    apply_remove_position(st, code="600500", sell_price=12.00, as_of_date="2026-12-25", account_cfg=cfg, account_dir=acct_dir)
     st = load_account_state(acct_dir)
     assert st["positions"] == []
     trades = load_trades_csv(acct_dir)

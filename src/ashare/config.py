@@ -13,6 +13,8 @@ BEIJING_TZ = timezone(timedelta(hours=8))
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = REPO_ROOT / "config"
 DATA_DIR = REPO_ROOT / "data"
+SITE_DIR = REPO_ROOT / "site"
+SITE_DATA_DIR = SITE_DIR / "data"
 
 
 class AccountConfigError(ValueError):
@@ -121,9 +123,7 @@ def resolve_initial_capital(
         return _parse_positive_capital(cfg["initial_capital"], "config/account.json.initial_capital")
 
     raise AccountConfigError(
-        "未设置自定义本金：请通过 sync_account.yml（action=init）、"
-        "GitHub Actions Repository Variable INITIAL_CAPITAL 或 config/account.json.initial_capital "
-        "设置大于 0 的自定义金额。"
+        "未设置自定义本金：请通过命令行参数 --capital（本机离线回测）或在手机 PWA 界面顶部填写大于 0 的自定义金额。"
     )
 
 

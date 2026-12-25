@@ -67,10 +67,10 @@
     "min_verified_trading_snapshots": 120,
     "unverified_tag": "【未验证】"
   },
-  "mail": {
-    "smtp_host": "smtp.qq.com",
-    "smtp_port": 465,
-    "timeout_sec": 20,
-    "max_body_chars": 1200
+  "site": {
+    "history_keep_days": 60,
+    "tracked_quotes_lookback_days": 15,
+    "public_track_max_positions": 2,
+    "public_track_slot_weight": 0.50
   }
 }

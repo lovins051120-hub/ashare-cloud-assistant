@@ -1,5 +1,4 @@
 {
-  "initial_capital": null,
   "max_positions": 2,
   "lot_size": 100,
   "fees": {
