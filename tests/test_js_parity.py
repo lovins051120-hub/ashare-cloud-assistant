@@ -1,0 +1,283 @@
+"""Cross-language Python <-> JavaScript parity tests for site/js/engine.js and site/js/storage.js."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from ashare.config import load_account_config
+from ashare.engine.screener import (
+    calc_buy_fee,
+    calc_min_economic_amount,
+    calc_sell_fee,
+    calc_single_order_size,
+    roundtrip_fee_pct,
+)
+from ashare.sources.market import round_half_up
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+ENGINE_JS_URL = (REPO_ROOT / "site" / "js" / "engine.js").resolve().as_uri()
+STORAGE_JS_URL = (REPO_ROOT / "site" / "js" / "storage.js").resolve().as_uri()
+
+
+def _run_node(script: str, payload: dict[str, Any]) -> Any:
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        input=json.dumps(payload, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"Node execution failed (rc={proc.returncode}):\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
+    return json.loads(proc.stdout.strip())
+
+
+def test_rounding_fees_and_min_economic_amount_parity_including_free5() -> None:
+    account_cfg = load_account_config()
+    fees_default = account_cfg["fees"]
+    fees_free5 = dict(fees_default, commission_min=0.0)
+
+    round_samples = [10.005, 2.675, 10.125, 9.995, 100.004, 15.555]
+    gross_samples = [1000.0, 2874.0, 2875.0, 5000.0, 10000.0, 50000.0]
+
+    js_out = _run_node(
+        f"""
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        const input = JSON.parse(await new Response(process.stdin).text());
+        const out = {{
+          rounded: input.round_samples.map(v => eng.roundHalfUp(v, 2)),
+          a_min_default: eng.calcMinEconomicAmount(input.fees_default),
+          a_min_free5: eng.calcMinEconomicAmount(input.fees_free5),
+          buy_fees: input.gross_samples.map(g => eng.calcBuyFee(g, input.fees_default)),
+          sell_fees: input.gross_samples.map(g => eng.calcSellFee(g, input.fees_default)),
+          rt_pcts: input.gross_samples.map(g => eng.roundtripFeePct(g, input.fees_default)),
+        }};
+        console.log(JSON.stringify(out));
+        """,
+        {
+            "round_samples": round_samples,
+            "gross_samples": gross_samples,
+            "fees_default": fees_default,
+            "fees_free5": fees_free5,
+        },
+    )
+
+    assert js_out["rounded"] == [round_half_up(v, 2) for v in round_samples]
+    assert js_out["a_min_default"] == calc_min_economic_amount(fees_default) == 2875
+    # Review Focus #2: commission_min=0 must return 1 cleanly (never infinite loop)
+    assert js_out["a_min_free5"] == 1
+
+    for idx, g in enumerate(gross_samples):
+        assert js_out["buy_fees"][idx] == calc_buy_fee(g, fees_default)
+        assert js_out["sell_fees"][idx] == calc_sell_fee(g, fees_default)
+        assert js_out["rt_pcts"][idx] == pytest.approx(roundtrip_fee_pct(g, fees_default), abs=1e-12)
+
+
+@pytest.mark.parametrize("capital", [2000.0, 5000.0, 10000.0, 50000.0, 100000.0])
+def test_dynamic_sizing_parity_across_capitals_and_affordability_first_top5(capital: float) -> None:
+    account_cfg = load_account_config()
+    prices = [8.50, 12.35, 25.60, 48.90, 150.00]
+    py_results = [
+        calc_single_order_size(
+            p,
+            remaining_cash=capital,
+            remaining_slots=2,
+            total_equity=capital,
+            account_cfg=account_cfg,
+        )
+        for p in prices
+    ]
+
+    # Build 15 candidates: #1-#3 expensive (80元/股 -> 8000+/手), #4-#9 affordable (10元/股)
+    cands_15 = []
+    for i in range(15):
+        px = 80.0 if i < 3 else 10.0
+        cands_15.append(
+            {
+                "code": f"600{100 + i:03d}",
+                "name": f"标的{i + 1}",
+                "board_code": f"BK{i}",
+                "board_name": f"板块{i}",
+                "board_stage": "走强",
+                "score": 95.0 - i,
+                "ma5": px * 0.98,
+                "price": px,
+                "ref_price": px,
+                "prev_close": px * 0.97,
+                "limit_down": round_half_up(px * 0.97 * 0.9, 2),
+                "limit_up": round_half_up(px * 0.97 * 1.1, 2),
+                "headroom_to_limit": 0.06,
+                "max_buy_price": round_half_up(px * 1.015, 2),
+                "stop_loss": round_half_up(px * 0.95, 2),
+                "take_profit": round_half_up(px * 1.08, 2),
+                "abandon_rule": "破5日线放弃",
+                "reason": "走强板块",
+                "qualifies_public_rules": i >= 8,  # Only ranks #9+ qualify under rules to prove Top-5 affordable cap!
+                "rule_block_reasons": [] if i >= 8 else ["测试屏蔽"],
+            }
+        )
+
+    js_out = _run_node(
+        f"""
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        const input = JSON.parse(await new Response(process.stdin).text());
+        const sizing = input.prices.map(p => eng.calcSingleOrderSize(p, {{
+          remainingCash: input.capital,
+          remainingSlots: 2,
+          totalEquity: input.capital,
+          accountCfg: input.account_cfg,
+        }}));
+        const acct = eng.initLocalAccount(input.capital, "2026-12-25");
+        const ev = eng.evaluateUserSignals({{
+          slot: "close_decision",
+          latestData: {{
+            slot: "close_decision",
+            target_trade_date: "2026-12-25",
+            sentiment: {{ score: 68 }},
+            candidates: input.cands_15,
+            decision_gates: {{ sentiment_ok: true, buy_cutoff_hit: false, sell_cutoff_hit: false, blocked_reasons: [] }},
+          }},
+          trackedQuotes: {{ quotes_by_code: {{}}, boards_by_code: {{}} }},
+          localAccount: acct,
+          userSettings: {{
+            benchmark: "000001",
+            commissionRate: 0.0005,
+            commissionMin: 5.0,
+            maxPositions: 2,
+          }},
+          accountDefaults: input.account_cfg,
+        }});
+        console.log(JSON.stringify({{ sizing, ev }}));
+        """,
+        {"capital": capital, "prices": prices, "account_cfg": account_cfg, "cands_15": cands_15},
+    )
+
+    for py_r, js_r in zip(py_results, js_out["sizing"]):
+        assert js_r["eligible"] == py_r["eligible"]
+        assert js_r["shares"] == py_r["shares"]
+        assert js_r["cash_needed"] == pytest.approx(py_r.get("cash_needed", 0.0), abs=1e-6)
+        assert js_r["consolidated"] == py_r.get("consolidated", False)
+        assert js_r["high_fee_warning"] == py_r.get("high_fee_warning", False)
+
+    # For capital=5000: #1-#3 (80元) are unaffordable & stripped first -> affordable Top 5 are indices 3..7 (#4..#8),
+    # so index 8 (#9, 600108) is OUTSIDE the Top 5 affordable pool -> 0 BUY signals!
+    if capital == 5000.0:
+        assert js_out["ev"]["buySignals"] == []
+        assert len(js_out["ev"]["affordableTop5"]) == 5
+        assert js_out["ev"]["affordableTop5"][0]["code"] == "600103"
+
+
+def test_multiday_replay_error_gap_day_untracked_vs_suspended_and_validation() -> None:
+    account_cfg = load_account_config()
+
+    js_out = _run_node(
+        f"""
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        import * as st from {json.dumps(STORAGE_JS_URL)};
+        const input = JSON.parse(await new Response(process.stdin).text());
+
+        // 1. Review Focus #5: invalid capital inputs rejected cleanly
+        const invalidChecks = ["", "0", "-100", "NaN", "abc", "Infinity", null].map(v => eng.validateCapitalInput(v).ok);
+        const validCheck = eng.validateCapitalInput("10000");
+
+        // 2. Review Focus #1: malformed JSON backup rejected without mutating existing storage
+        const mem = new Map();
+        const mockStorage = {{
+          getItem: k => mem.has(k) ? mem.get(k) : null,
+          setItem: (k, v) => mem.set(k, String(v)),
+          removeItem: k => mem.delete(k),
+        }};
+        const initAcct = eng.initLocalAccount(20000, "2026-12-22");
+        st.saveLocalAccount(mockStorage, initAcct);
+        const badBackup = st.parseAndValidateBackupJson("{{not-valid-json");
+        const badSchema = st.parseAndValidateBackupJson(JSON.stringify({{ foo: "bar" }}));
+        const stillIntact = st.loadLocalAccount(mockStorage);
+
+        // 3. Multi-day replay across T+1 (ex-div + stop-loss), T+2 (error gap day: eod_settlement=null), T+3 (confirmed buy + suspended vs untracked)
+        let acct = eng.initLocalAccount(30000, "2026-12-22");
+        acct = eng.applyManualBuy(acct, {{
+          code: "600100", name: "止损分红股", boardCode: "BK1", boardName: "半导体",
+          shares: 500, price: 10.00, buyDate: "2026-12-22", stopLoss: 9.50, takeProfit: 10.80
+        }}, input.fees);
+        acct = eng.applyManualBuy(acct, {{
+          code: "600777", name: "停牌股", boardCode: "BK2", boardName: "电力",
+          shares: 500, price: 10.00, buyDate: "2026-12-22", stopLoss: 9.50, takeProfit: 10.80
+        }}, input.fees);
+        acct = eng.applyManualBuy(acct, {{
+          code: "600999", name: "自选外部股", boardCode: "", boardName: "",
+          shares: 200, price: 10.00, buyDate: "2026-12-22", stopLoss: 9.50, takeProfit: 10.80
+        }}, input.fees);
+        acct.lastSettledDate = "2026-12-22";
+
+        const historyDays = [
+          {{
+            trade_date: "2026-12-23",
+            eod_settlement: {{
+              trade_date: "2026-12-23",
+              quotes_by_code: {{
+                "600100": {{ open: 9.60, high: 9.70, low: 9.40, close: 9.55, prev_close: 10.00, limit_down: 9.00, limit_up: 11.00, suspended: false, corporate_actions: [] }},
+                "600777": {{ open: 0, high: 0, low: 0, close: 10.00, prev_close: 10.00, limit_down: 0, limit_up: 0, suspended: true, corporate_actions: [] }},
+              }},
+              zt_codes: [],
+              boards_by_code: {{}},
+              benchmark_closes: {{ "000001": 3400, "000300": 4000, "399001": 11000, "399006": 2200, "000688": 1000 }},
+              benchmark_prev_closes: {{ "000001": 3390, "000300": 3990, "399001": 10950, "399006": 2190, "000688": 995 }},
+            }},
+          }},
+          {{
+            // Review Focus #4: error day with null eod_settlement MUST be skipped cleanly!
+            trade_date: "2026-12-24",
+            eod_settlement: null,
+          }},
+          {{
+            trade_date: "2026-12-25",
+            eod_settlement: {{
+              trade_date: "2026-12-25",
+              quotes_by_code: {{
+                "600777": {{ open: 0, high: 0, low: 0, close: 10.00, prev_close: 10.00, limit_down: 0, limit_up: 0, suspended: true, corporate_actions: [] }},
+              }},
+              zt_codes: [],
+              boards_by_code: {{}},
+              benchmark_closes: {{ "000001": 3420, "000300": 4020, "399001": 11050, "399006": 2210, "000688": 1010 }},
+              benchmark_prev_closes: {{ "000001": 3400, "000300": 4000, "399001": 11000, "399006": 2200, "000688": 1000 }},
+            }},
+          }},
+        ];
+
+        const replayed = eng.replayMissedEodDays(acct, historyDays, {{
+          feesCfg: input.fees,
+          maxPositions: 2,
+          maxDrawdownPausePct: 0.15,
+        }});
+        console.log(JSON.stringify({{
+          invalidChecks,
+          validCheck,
+          badBackupOk: badBackup.ok,
+          badSchemaOk: badSchema.ok,
+          stillIntactCash: stillIntact.cash,
+          settledDates: replayed.settledDates,
+          positions: replayed.account.positions,
+          tradesCount: replayed.account.trades.length,
+        }}));
+        """,
+        {"fees": account_cfg["fees"]},
+    )
+
+    assert js_out["invalidChecks"] == [False] * 7
+    assert js_out["validCheck"]["ok"] is True and js_out["validCheck"]["value"] == 10000.0
+    assert js_out["badBackupOk"] is False
+    assert js_out["badSchemaOk"] is False
+    assert js_out["stillIntactCash"] == 20000.0
+    # T+2 (12-24 error gap) skipped cleanly; T+1 (12-23) and T+3 (12-25) settled in order!
+    assert js_out["settledDates"] == ["2026-12-23", "2026-12-25"]
+    pos_by_code = {p["code"]: p for p in js_out["positions"]}
+    assert "600100" not in pos_by_code  # Auto stop-loss sold on 12-23
+    assert pos_by_code["600777"]["trackingStatus"] == "suspended"
+    assert pos_by_code["600999"]["trackingStatus"] == "manual_required"
