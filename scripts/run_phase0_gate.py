@@ -39,7 +39,7 @@ def classify_mail_error(message: str) -> str:
     if "535" in low or "auth" in low or "login" in low or "authentication" in low:
         return "QQ 邮箱拒绝登录：请确认 MAIL_CODE 是 16 位 SMTP 授权码（不是 QQ 密码），且 QQ 邮箱设置中已开启 POP3/SMTP 服务。"
     if any(k in low for k in ("timed out", "timeout", "connection refused", "network is unreachable", "errno 101", "errno 110")):
-        return "云端容器无法直连 smtp.qq.com:465（可能被防火墙拦截或超时）：请停下来改用 HTTPS 发信通道或备用邮件方案。"
+        return "GitHub Actions 运行环境无法直连 smtp.qq.com:465（可能被防火墙拦截或超时）：请检查网络或 QQ 邮箱端口 465 连通性。"
     return "请核对网络连通性、MAIL_FROM/MAIL_TO 格式以及 QQ 邮箱安全策略。"
 
 
@@ -131,7 +131,7 @@ def check_git_push(remote: str = "origin", branch: str = "main") -> dict[str, An
             return {
                 "ok": False,
                 "error": f"git push --dry-run 失败: {err}",
-                "advice": "请在云端环境变量配置 GH_TOKEN（仅授予 ashare-cloud-assistant 私有仓库 Contents 读写权限）。",
+                "advice": "请检查 GitHub Actions 工作流是否声明 permissions: contents: write，或本地 git 凭据是否已登录。",
             }
         return {"ok": True, "remote": remote, "branch": branch, "used_gh_token": bool(gh_token), "advice": ""}
     except Exception as exc:  # noqa: BLE001

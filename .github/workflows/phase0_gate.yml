@@ -1,9 +1,6 @@
-name: Phase 0 云端门禁体检
+name: 云端连通性手动体检（Phase 0/1 诊断）
 
 on:
-  # Phase 0 一次性定时触发验证：UTC 07:38 = 北京时间 2026-12-25 15:38（仅此一天触发一次，测完即替换）
-  schedule:
-    - cron: "38 7 25 12 *"
   workflow_dispatch:
     inputs:
       source:
@@ -32,14 +29,15 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: 安装轻量依赖
+      - name: 安装运行期最小依赖
         run: python3 -m pip install --quiet -r requirements.txt
 
-      - name: 执行 Phase 0 云端门禁（QQ邮箱 + 9类国内数据源 + git push）
+      - name: 执行云端通道与 9 类国内数据源体检
         env:
           MAIL_FROM: ${{ secrets.MAIL_FROM }}
           MAIL_CODE: ${{ secrets.MAIL_CODE }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
+          INITIAL_CAPITAL: ${{ vars.INITIAL_CAPITAL }}
         run: |
-          TRIGGER_SOURCE="${{ github.event_name == 'schedule' && 'automation' || inputs.source || 'manual' }}"
+          TRIGGER_SOURCE="${{ inputs.source || 'manual' }}"
           python3 scripts/run_phase0_gate.py --source "$TRIGGER_SOURCE" --send-summary-mail --no-save

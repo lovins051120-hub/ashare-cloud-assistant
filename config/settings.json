@@ -15,14 +15,56 @@
     "exclude_st": true,
     "min_listed_trading_days": 60,
     "min_avg_turnover_5d_yuan": 100000000,
+    "min_turnover_rate_pct": 1.5,
     "exclude_suspended": true,
     "risk_lookback_days": 30,
     "unlock_lookahead_days": 30,
+    "unlock_min_free_ratio": 0.02,
+    "preloss_lookback_days": 180,
     "pick_count_min": 3,
     "pick_count_max": 5
   },
+  "strategy": {
+    "sentiment_buy_min": 45,
+    "sentiment_buy_max": 82,
+    "min_stock_score": 72,
+    "stop_loss_min_pct": 0.03,
+    "stop_loss_max_pct": 0.07,
+    "take_profit_pct": 0.08
+  },
+  "slots": {
+    "premarket": {
+      "enabled": true,
+      "delay_after_bj": "09:20:00"
+    },
+    "auction": {
+      "enabled": true,
+      "wait_target_bj": "09:25:40",
+      "wait_window_min": 10,
+      "forbid_before_bj": "09:25:15",
+      "delay_after_bj": "09:29:00"
+    },
+    "midday": {
+      "enabled": true,
+      "delay_after_bj": "12:55:00"
+    },
+    "close_decision": {
+      "enabled": true,
+      "wait_target_bj": "14:28:30",
+      "wait_window_min": 10,
+      "buy_cutoff_bj": "14:45:00",
+      "sell_cutoff_bj": "14:54:00"
+    },
+    "afterhours": {
+      "enabled": true
+    },
+    "weekend": {
+      "enabled": true
+    }
+  },
   "validation": {
     "min_verified_days": 180,
+    "min_verified_trading_snapshots": 120,
     "unverified_tag": "【未验证】"
   },
   "mail": {

@@ -1,12 +1,14 @@
 {
-  "initial_capital": 6400.0,
+  "initial_capital": null,
   "max_positions": 2,
   "lot_size": 100,
   "fees": {
     "commission_rate": 0.0005,
     "commission_min": 5.0,
     "transfer_fee_rate": 0.00001,
-    "sell_stamp_duty_rate": 0.0005
+    "sell_stamp_duty_rate": 0.0005,
+    "max_roundtrip_fee_pct": 0.0040,
+    "slippage_one_way_pct": 0.0010
   },
   "rules": {
     "t_plus_one": true,
