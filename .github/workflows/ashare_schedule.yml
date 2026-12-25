@@ -1,0 +1,121 @@
+name: A股全自动看盘选股调度（北京时间6节点）
+
+on:
+  schedule:
+    # 08:25 北京时间（交易日盘前 08:30）
+    - cron: "25 0 * * 1-5"
+    # 09:25 北京时间（交易日竞价 09:26，短等至 09:25:40）
+    - cron: "25 1 * * 1-5"
+    # 11:35 北京时间（交易日午间复盘）
+    - cron: "35 3 * * 1-5"
+    # 14:25 北京时间（交易日尾盘决策 14:30，短等至 14:28:30）
+    - cron: "25 6 * * 1-5"
+    # 20:30 北京时间（交易日收盘总结与模拟账结算）
+    - cron: "30 12 * * 1-5"
+    # 周日 20:00 北京时间（周末重磅要闻与下周关注）
+    - cron: "0 12 * * 0"
+
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "手动运行的时段槽位"
+        required: true
+        default: "close_decision"
+        type: choice
+        options:
+          - premarket
+          - auction
+          - midday
+          - close_decision
+          - afterhours
+          - weekend
+      date:
+        description: "可选：指定日期 YYYY-MM-DD（留空按北京时间今日）"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "演练模式（不发真实邮件、不落盘、不推送）"
+        required: false
+        default: false
+        type: boolean
+      force:
+        description: "强制重跑（忽略当日同槽位快照幂等跳过、槽位开关与截止时间守卫）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ashare-state-write
+  cancel-in-progress: false
+
+jobs:
+  run-slot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 拉取私有仓库代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: 安装运行期最小依赖
+        run: python3 -m pip install --quiet -r requirements.txt
+
+      - name: 配置 Git 自动提交身份
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 执行对应时段看盘选股与推送
+        env:
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_CODE: ${{ secrets.MAIL_CODE }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          INITIAL_CAPITAL: ${{ vars.INITIAL_CAPITAL }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          INPUT_SLOT: ${{ inputs.slot }}
+          INPUT_DATE: ${{ inputs.date }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            SLOT="$INPUT_SLOT"
+          else
+            case "$EVENT_SCHEDULE" in
+              "25 0 * * 1-5")   SLOT="premarket" ;;
+              "25 1 * * 1-5")   SLOT="auction" ;;
+              "35 3 * * 1-5")   SLOT="midday" ;;
+              "25 6 * * 1-5")   SLOT="close_decision" ;;
+              "30 12 * * 1-5")  SLOT="afterhours" ;;
+              "0 12 * * 0")     SLOT="weekend" ;;
+              *)
+                echo "未识别的定时表达式: $EVENT_SCHEDULE" >&2
+                exit 2
+                ;;
+            esac
+          fi
+
+          ARGS=(--slot "$SLOT" --git-push)
+          if [ -n "$INPUT_DATE" ]; then
+            ARGS+=(--date "$INPUT_DATE")
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ "$INPUT_FORCE" = "true" ]; then
+            ARGS+=(--force)
+          fi
+
+          python3 scripts/run_slot.py "${ARGS[@]}"

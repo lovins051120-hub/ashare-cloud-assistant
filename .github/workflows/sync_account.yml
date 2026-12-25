@@ -1,0 +1,177 @@
+name: 模拟账户人工同步（建账/出入金/调持仓/解熔断）
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "同步动作"
+        required: true
+        default: "init"
+        type: choice
+        options:
+          - init
+          - deposit
+          - withdraw
+          - set-position
+          - remove-position
+          - unlock-drawdown
+      code:
+        description: "6位股票代码（仅 set-position / remove-position）"
+        required: false
+        default: ""
+        type: string
+      shares:
+        description: "持仓股数，100整数倍（仅 set-position）"
+        required: false
+        default: ""
+        type: string
+      price_or_amount:
+        description: "金额或价格（init=初始本金 / deposit&withdraw=金额 / set-position=含费成本 / remove-position=卖出价）"
+        required: false
+        default: ""
+        type: string
+      buy_date:
+        description: "买入日期 YYYY-MM-DD（仅 set-position）"
+        required: false
+        default: ""
+        type: string
+      stop_loss:
+        description: "止损价，留空默认-5%（仅 set-position）"
+        required: false
+        default: ""
+        type: string
+      take_profit:
+        description: "止盈价，留空默认+8%（仅 set-position）"
+        required: false
+        default: ""
+        type: string
+      adjust_cash:
+        description: "set-position 是否同步扣减可用现金（默认否，按份额重锚）"
+        required: false
+        default: false
+        type: boolean
+      note_or_reason:
+        description: "备注说明（unlock-drawdown 必须填写复盘说明）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ashare-state-write
+  cancel-in-progress: false
+
+jobs:
+  sync-account:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 拉取私有仓库代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: 安装运行期最小依赖
+        run: python3 -m pip install --quiet -r requirements.txt
+
+      - name: 配置 Git 自动提交身份
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 执行模拟账户同步并推送回仓库
+        env:
+          INITIAL_CAPITAL: ${{ vars.INITIAL_CAPITAL }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_CODE: ${{ inputs.code }}
+          INPUT_SHARES: ${{ inputs.shares }}
+          INPUT_PRICE_OR_AMOUNT: ${{ inputs.price_or_amount }}
+          INPUT_BUY_DATE: ${{ inputs.buy_date }}
+          INPUT_STOP_LOSS: ${{ inputs.stop_loss }}
+          INPUT_TAKE_PROFIT: ${{ inputs.take_profit }}
+          INPUT_ADJUST_CASH: ${{ inputs.adjust_cash }}
+          INPUT_NOTE_OR_REASON: ${{ inputs.note_or_reason }}
+        run: |
+          set -euo pipefail
+          ARGS=(--action "$INPUT_ACTION")
+
+          case "$INPUT_ACTION" in
+            init)
+              CAP="${INPUT_PRICE_OR_AMOUNT:-$INITIAL_CAPITAL}"
+              if [ -z "$CAP" ]; then
+                echo "init 必须在 price_or_amount 或 Repository Variable INITIAL_CAPITAL 中指定自定义本金" >&2
+                exit 1
+              fi
+              ARGS+=(--capital "$CAP")
+              ;;
+            deposit|withdraw)
+              ARGS+=(--amount "$INPUT_PRICE_OR_AMOUNT")
+              if [ -n "$INPUT_NOTE_OR_REASON" ]; then
+                ARGS+=(--note "$INPUT_NOTE_OR_REASON")
+              fi
+              ;;
+            set-position)
+              ARGS+=(--code "$INPUT_CODE" --shares "$INPUT_SHARES" --cost "$INPUT_PRICE_OR_AMOUNT" --buy-date "$INPUT_BUY_DATE")
+              if [ -n "$INPUT_STOP_LOSS" ]; then
+                ARGS+=(--stop-loss "$INPUT_STOP_LOSS")
+              fi
+              if [ -n "$INPUT_TAKE_PROFIT" ]; then
+                ARGS+=(--take-profit "$INPUT_TAKE_PROFIT")
+              fi
+              if [ "$INPUT_ADJUST_CASH" = "true" ]; then
+                ARGS+=(--adjust-cash)
+              fi
+              if [ -n "$INPUT_NOTE_OR_REASON" ]; then
+                ARGS+=(--note "$INPUT_NOTE_OR_REASON")
+              fi
+              ;;
+            remove-position)
+              ARGS+=(--code "$INPUT_CODE" --sell-price "$INPUT_PRICE_OR_AMOUNT")
+              if [ -n "$INPUT_NOTE_OR_REASON" ]; then
+                ARGS+=(--note "$INPUT_NOTE_OR_REASON")
+              fi
+              ;;
+            unlock-drawdown)
+              ARGS+=(--reason "$INPUT_NOTE_OR_REASON")
+              ;;
+            *)
+              echo "不支持的同步动作: $INPUT_ACTION" >&2
+              exit 1
+              ;;
+          esac
+
+          python3 scripts/sync_account.py "${ARGS[@]}"
+
+          git add data/paper_account/
+          if git diff --cached --quiet; then
+            echo "账本无变更，跳过提交。"
+            exit 0
+          fi
+          git commit -m "chore(account): sync ${INPUT_ACTION}"
+
+          PUSHED=false
+          for ATTEMPT in 1 2 3; do
+            if ! git pull --rebase origin main; then
+              git rebase --abort || true
+              sleep $((ATTEMPT * 2))
+              continue
+            fi
+            if git push origin main; then
+              PUSHED=true
+              break
+            fi
+            sleep $((ATTEMPT * 2))
+          done
+
+          if [ "$PUSHED" != "true" ]; then
+            echo "同步账本后推送仓库失败（已重试3次）" >&2
+            exit 3
+          fi
