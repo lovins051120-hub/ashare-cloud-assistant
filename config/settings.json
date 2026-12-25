@@ -1,0 +1,34 @@
+{
+  "timezone": "Asia/Shanghai",
+  "benchmark": {
+    "default": "000001",
+    "supported": {
+      "000001": {"name": "上证指数", "secid": "1.000001", "tx_code": "sh000001"},
+      "000300": {"name": "沪深300", "secid": "1.000300", "tx_code": "sh000300"},
+      "399001": {"name": "深证成指", "secid": "0.399001", "tx_code": "sz399001"},
+      "399006": {"name": "创业板指", "secid": "0.399006", "tx_code": "sz399006"},
+      "000688": {"name": "科创50", "secid": "1.000688", "tx_code": "sh000688"}
+    }
+  },
+  "filters": {
+    "allowed_prefixes": ["60", "00"],
+    "exclude_st": true,
+    "min_listed_trading_days": 60,
+    "min_avg_turnover_5d_yuan": 100000000,
+    "exclude_suspended": true,
+    "risk_lookback_days": 30,
+    "unlock_lookahead_days": 30,
+    "pick_count_min": 3,
+    "pick_count_max": 5
+  },
+  "validation": {
+    "min_verified_days": 180,
+    "unverified_tag": "【未验证】"
+  },
+  "mail": {
+    "smtp_host": "smtp.qq.com",
+    "smtp_port": 465,
+    "timeout_sec": 20,
+    "max_body_chars": 1200
+  }
+}

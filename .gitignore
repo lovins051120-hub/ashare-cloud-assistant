@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Secrets & local env (NEVER commit)
+.env
+.env.*
+*.secret
+*.key
+*.pem
+
+# Local logs & caches
+*.log
+data/backtest_cache/
+.DS_Store
+Thumbs.db

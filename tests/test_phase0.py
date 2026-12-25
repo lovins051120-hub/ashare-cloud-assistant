@@ -1,0 +1,126 @@
+"""Unit tests for Phase 0: QQ mailer, secret redaction, config, and probe gating."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from ashare.config import load_account_config, load_etf_watchlist, load_settings
+from ashare.mailer import (
+    MailConfig,
+    MailConfigError,
+    MailSendError,
+    load_mail_config,
+    redact_secrets,
+    send_email,
+    send_error_alert,
+)
+
+
+def _load_probe_module():
+    probe_path = Path(__file__).resolve().parents[1] / "scripts" / "probe_sources.py"
+    spec = importlib.util.spec_from_file_location("probe_sources", probe_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys_modules_key = "probe_sources"
+    import sys
+
+    sys.modules[sys_modules_key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_config_defaults_match_user_constraints() -> None:
+    settings = load_settings()
+    account = load_account_config()
+    etfs = load_etf_watchlist()
+
+    assert account["initial_capital"] == 6400.0
+    assert account["max_positions"] == 2
+    assert account["fees"]["commission_rate"] == 0.0005
+    assert account["fees"]["commission_min"] == 5.0
+    assert account["fees"]["transfer_fee_rate"] == 0.00001
+    assert account["fees"]["sell_stamp_duty_rate"] == 0.0005
+    assert account["rules"]["st_limit_change_date"] == "2026-07-06"
+    assert account["risk"]["max_drawdown_pause_pct"] == 0.15
+
+    assert settings["filters"]["allowed_prefixes"] == ["60", "00"]
+    assert settings["benchmark"]["default"] == "000001"
+    assert settings["mail"]["smtp_host"] == "smtp.qq.com"
+    assert settings["mail"]["smtp_port"] == 465
+
+    etf_codes = {item["code"] for item in etfs["etfs"]}
+    assert "588000" in etf_codes
+    assert "588170" in etf_codes  # 科创半导体ETF
+
+
+def test_load_mail_config_missing_vars_raises_without_secrets() -> None:
+    with pytest.raises(MailConfigError) as exc_info:
+        load_mail_config({"MAIL_FROM": "a@qq.com"})
+    msg = str(exc_info.value)
+    assert "MAIL_CODE" in msg
+    assert "MAIL_TO" in msg
+    assert "a@qq.com" not in msg
+
+
+def test_send_email_uses_qq_ssl_465_and_redacts_auth_code_on_error() -> None:
+    cfg = MailConfig(
+        mail_from="sender@qq.com",
+        mail_code="SUPER_SECRET_QQ_AUTH_999",
+        mail_to=("recv@qq.com",),
+    )
+
+    mock_server = MagicMock()
+    mock_cm = MagicMock()
+    mock_cm.__enter__.return_value = mock_server
+
+    with patch("smtplib.SMTP_SSL", return_value=mock_cm) as smtp_cls:
+        res = send_email("14:30 不买｜大盘情绪42", "今天不买，先观望。", config=cfg)
+        assert res["sent"] is True
+        smtp_cls.assert_called_once()
+        args, kwargs = smtp_cls.call_args
+        assert args[:2] == ("smtp.qq.com", 465)
+        assert kwargs["timeout"] == 20
+        mock_server.login.assert_called_once_with("sender@qq.com", "SUPER_SECRET_QQ_AUTH_999")
+        mock_server.send_message.assert_called_once()
+
+    with patch("smtplib.SMTP_SSL", side_effect=OSError("auth failed for SUPER_SECRET_QQ_AUTH_999")):
+        with pytest.raises(MailSendError) as err:
+            send_email("测试", "正文", config=cfg)
+        assert "SUPER_SECRET_QQ_AUTH_999" not in str(err.value)
+        assert "***REDACTED***" in str(err.value)
+
+
+def test_send_error_alert_format_and_dry_run() -> None:
+    cfg = MailConfig(
+        mail_from="sender@qq.com",
+        mail_code="AUTH",
+        mail_to=("recv@qq.com",),
+    )
+    res = send_error_alert("14:30 尾盘", "行情接口超时", "eastmoney timeout", config=cfg, dry_run=True)
+    assert res["dry_run"] is True
+    assert res["sent"] is False
+    assert res["subject"].startswith("[异常] 14:30 尾盘 运行失败｜")
+
+
+def test_redact_secrets() -> None:
+    assert redact_secrets("token=abc123 ok", ["abc123", ""]) == "token=***REDACTED*** ok"
+
+
+def test_probe_gate_logic() -> None:
+    mod = _load_probe_module()
+    results = [
+        mod.ProbeResult("1_热榜", "主源", "primary", False, 100, error="timeout"),
+        mod.ProbeResult("1_热榜", "备源", "backup", True, 120, count=30, data_date="2026-12-25"),
+        mod.ProbeResult("2_公告", "主源", "primary", False, 100, error="403"),
+        mod.ProbeResult("2_公告", "备源", "backup", False, 110, error="500"),
+    ]
+    summary = mod.evaluate_probes(results)
+    assert summary["all_categories_passed"] is False
+    assert summary["passed_categories"] == 1
+    assert summary["total_categories"] == 2
+    assert summary["failed_categories"] == ["2_公告"]
+    assert summary["categories"]["1_热榜"]["ok"] is True

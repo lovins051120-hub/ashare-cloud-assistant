@@ -1,0 +1,21 @@
+{
+  "initial_capital": 6400.0,
+  "max_positions": 2,
+  "lot_size": 100,
+  "fees": {
+    "commission_rate": 0.0005,
+    "commission_min": 5.0,
+    "transfer_fee_rate": 0.00001,
+    "sell_stamp_duty_rate": 0.0005
+  },
+  "rules": {
+    "t_plus_one": true,
+    "main_board_limit_pct": 0.10,
+    "st_limit_before_change_pct": 0.05,
+    "st_limit_after_change_pct": 0.10,
+    "st_limit_change_date": "2026-07-06"
+  },
+  "risk": {
+    "max_drawdown_pause_pct": 0.15
+  }
+}
