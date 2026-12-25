@@ -280,7 +280,7 @@ export function buildEffectiveAccountCfg(userSettings = {}, accountDefaults = DE
   };
 }
 
-export function initLocalAccount(capital, asOfDate) {
+export function initLocalAccount(capital, asOfDate, lastSettledDate = "") {
   const valid = validateCapitalInput(capital);
   if (!valid.ok) {
     throw new Error(valid.error);
@@ -290,7 +290,7 @@ export function initLocalAccount(capital, asOfDate) {
     schemaVersion: 1,
     createdDate: asOfDate,
     asOfDate,
-    lastSettledDate: asOfDate,
+    lastSettledDate: String(lastSettledDate || ""),
     initialCapital: cap,
     cash: cap,
     totalSharesUnits: cap,
@@ -520,7 +520,11 @@ export function evaluateUserSignals({
     }
   }
 
-  const postCutoffMode = Boolean(gates.buy_cutoff_hit || slot === "afterhours");
+  const postCutoffMode = Boolean(
+    gates.buy_cutoff_hit ||
+      slot === "afterhours" ||
+      (trackedQuotes?.is_closed && targetDate && String(trackedQuotes?.latest_eod_date || "") >= targetDate)
+  );
   return {
     hasAccount,
     affordableTop5,
@@ -673,6 +677,7 @@ export function applyDeposit(account, amount, asOfDate, note = "") {
   const next = structuredClone(account);
   const navBefore = Number(next.unitNav || 1.0);
   const deltaUnits = valid.value / navBefore;
+  next.initialCapital = roundHalfUp(Number(next.initialCapital || 0) + valid.value, 2);
   next.cash = roundHalfUp(Number(next.cash) + valid.value, 2);
   next.totalSharesUnits = Number((Number(next.totalSharesUnits) + deltaUnits).toFixed(6));
   next.asOfDate = asOfDate;
@@ -708,6 +713,7 @@ export function applyWithdraw(account, amount, asOfDate, note = "") {
   if (Number(next.totalSharesUnits) - deltaUnits <= 1e-6) {
     throw new Error("不能把全部份额清零，如需重设空仓请直接重置本金");
   }
+  next.initialCapital = roundHalfUp(Math.max(0.01, Number(next.initialCapital || 0) - valid.value), 2);
   next.cash = roundHalfUp(Number(next.cash) - valid.value, 2);
   next.totalSharesUnits = Number((Number(next.totalSharesUnits) - deltaUnits).toFixed(6));
   next.asOfDate = asOfDate;

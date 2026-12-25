@@ -281,3 +281,100 @@ def test_multiday_replay_error_gap_day_untracked_vs_suspended_and_validation() -
     assert "600100" not in pos_by_code  # Auto stop-loss sold on 12-23
     assert pos_by_code["600777"]["trackingStatus"] == "suspended"
     assert pos_by_code["600999"]["trackingStatus"] == "manual_required"
+
+
+def test_review_fixes_day1_same_day_settlement_capital_edit_storage_and_post_close() -> None:
+    account_cfg = load_account_config()
+    js_out = _run_node(
+        f"""
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        import * as st from {json.dumps(STORAGE_JS_URL)};
+        const input = JSON.parse(await new Response(process.stdin).text());
+
+        // Fix #1: Day-1 init before 20:30 uses lastSettledDate="" (latest already-settled date) so same-day 20:30 settles pendingOrder!
+        let day1 = eng.initLocalAccount(20000, "2026-12-25", "");
+        day1 = eng.queuePendingOrder(day1, {{
+          tradeDate: "2026-12-25", side: "BUY", code: "600501", name: "首日股",
+          boardCode: "BK1", boardName: "半导体", score: 85, ma5: 10.0,
+          shares: 500, refPrice: 10.50, maxBuyPrice: 10.70, stopLoss: 9.98, takeProfit: 11.34, reason: "测试"
+        }});
+        const repDay1 = eng.replayMissedEodDays(day1, [{{
+          trade_date: "2026-12-25",
+          eod_settlement: {{
+            trade_date: "2026-12-25",
+            quotes_by_code: {{ "600501": {{ open: 10.4, high: 10.6, low: 10.3, close: 10.55, prev_close: 10.2, limit_down: 9.18, limit_up: 11.22, suspended: false, corporate_actions: [] }} }},
+            zt_codes: [], boards_by_code: {{}},
+            benchmark_closes: {{ "000001": 3400, "000300": 4000, "399001": 11000, "399006": 2200, "000688": 1000 }},
+            benchmark_prev_closes: {{ "000001": 3390, "000300": 3990, "399001": 10950, "399006": 2190, "000688": 995 }},
+          }},
+        }}], {{ feesCfg: input.fees, maxPositions: 2, maxDrawdownPausePct: 0.15 }});
+
+        // Fix #2: applyDeposit / applyWithdraw keep netContributedCapital synced so repeated capital edits never double-deposit
+        let capAcct = eng.initLocalAccount(10000, "2026-12-25", "");
+        capAcct = eng.applyDeposit(capAcct, 10000, "2026-12-25", "追加");
+        const capAfterDeposit = capAcct.initialCapital;
+        capAcct = eng.applyWithdraw(capAcct, 3000, "2026-12-25", "转出");
+        const capAfterWithdraw = capAcct.initialCapital;
+
+        // Fix #3: strict storage validation rejects boolean/empty/null numerics, incomplete positions, and normalizes missing fields & bad settings
+        const boolReject = st.isValidLocalAccount({{ initialCapital: true, cash: "", totalSharesUnits: 100, positions: [] }});
+        const nullReject = st.isValidLocalAccount({{ initialCapital: 10000, cash: null, totalSharesUnits: 10000, positions: [] }});
+        const badPosReject = st.isValidLocalAccount({{ initialCapital: 10000, cash: 5000, totalSharesUnits: 10000, positions: [{{ code: "600501", shares: 100 }}] }});
+        const normBackup = st.parseAndValidateBackupJson(JSON.stringify({{
+          app: "ashare-open-source-pwa",
+          settings: {{ benchmark: "BAD", commissionRate: -1, commissionMin: -5, maxPositions: 99 }},
+          account: {{
+            initialCapital: 10000, cash: 10000, totalSharesUnits: 10000,
+            positions: []
+          }}
+        }}));
+
+        // Fix #7: viewing 14:30 card AFTER 20:30 settled (trackedQuotes.is_closed && latest_eod_date >= target_trade_date) MUST force postCutoffMode=true
+        const evPostClose = eng.evaluateUserSignals({{
+          slot: "close_decision",
+          latestData: {{
+            slot: "close_decision",
+            target_trade_date: "2026-12-25",
+            sentiment: {{ score: 68 }},
+            candidates: [],
+            decision_gates: {{ sentiment_ok: true, buy_cutoff_hit: false, sell_cutoff_hit: false, blocked_reasons: [] }},
+          }},
+          trackedQuotes: {{ is_closed: true, latest_eod_date: "2026-12-25", quotes_by_code: {{}}, boards_by_code: {{}} }},
+          localAccount: repDay1.account,
+          userSettings: {{ benchmark: "000001", commissionRate: 0.0005, commissionMin: 5.0, maxPositions: 2 }},
+        }});
+
+        console.log(JSON.stringify({{
+          day1SettledDates: repDay1.settledDates,
+          day1PosCount: repDay1.account.positions.length,
+          capAfterDeposit,
+          capAfterWithdraw,
+          boolReject,
+          nullReject,
+          badPosReject,
+          normBackupOk: normBackup.ok,
+          normBackupBench: normBackup.settings?.benchmark,
+          normBackupRate: normBackup.settings?.commissionRate,
+          normBackupMin: normBackup.settings?.commissionMin,
+          normBackupMaxPos: normBackup.settings?.maxPositions,
+          normBackupHasBase: Boolean(normBackup.account && typeof normBackup.account.benchmarkBaseCloses === "object"),
+          evPostCloseMode: evPostClose.postCutoffMode,
+        }}));
+        """,
+        {"fees": account_cfg["fees"]},
+    )
+
+    assert js_out["day1SettledDates"] == ["2026-12-25"]
+    assert js_out["day1PosCount"] == 1
+    assert js_out["capAfterDeposit"] == 20000.0
+    assert js_out["capAfterWithdraw"] == 17000.0
+    assert js_out["boolReject"] is False
+    assert js_out["nullReject"] is False
+    assert js_out["badPosReject"] is False
+    assert js_out["normBackupOk"] is True
+    assert js_out["normBackupBench"] == "000001"
+    assert js_out["normBackupRate"] == 0.0005
+    assert js_out["normBackupMin"] == 5.0
+    assert js_out["normBackupMaxPos"] == 2
+    assert js_out["normBackupHasBase"] is True
+    assert js_out["evPostCloseMode"] is True

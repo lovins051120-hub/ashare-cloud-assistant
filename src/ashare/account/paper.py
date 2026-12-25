@@ -1673,11 +1673,24 @@ def settle_public_verification_track(
     state["positions"] = remaining_positions
 
     # 2. Settle BUY orders sorted by score descending (equal proportional weight, zero min-5 distortion)
+    # Void any stale BUY orders from earlier trade dates (e.g., if previous day's afterhours failed)
+    voided_orders: list[dict[str, Any]] = []
+    same_day_buys: list[dict[str, Any]] = []
+    for o in pending_orders:
+        if str(o.get("side", "")).upper() != "BUY":
+            continue
+        o_date = str(o.get("trade_date", "") or "")
+        if o_date and o_date != target_trade_date:
+            voided_orders.append(
+                {"order_id": o.get("order_id"), "code": str(o.get("code", "")), "reason": f"前日({o_date})未结算挂单已过期作废"}
+            )
+        else:
+            same_day_buys.append(o)
+
     buy_orders = sorted(
-        [o for o in pending_orders if str(o.get("side", "")).upper() == "BUY"],
+        same_day_buys,
         key=lambda o: (-float(o.get("score", 0.0)), str(o.get("code", ""))),
     )
-    voided_orders: list[dict[str, Any]] = []
     pre_buy_nav = float(state["cash_weight"]) + sum(
         float(p["weight_shares"]) * float(p["last_close"]) for p in state["positions"]
     )

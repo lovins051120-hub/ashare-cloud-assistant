@@ -386,6 +386,48 @@ def test_all_six_slots_run_capital_agnostic_and_publish_site_json(tmp_path: Path
     assert hist["eod_settlement"] is not None
     assert "600501" in hist["eod_settlement"]["quotes_by_code"]
 
+    # Fix #6: extra_tracked_codes with ex-dividend prev_close gap vs prior day's history close MUST fetch corporate_actions!
+    prev_hist = site_data / "history" / "2026-12-24.json"
+    prev_hist.write_text(
+        json.dumps({"trade_date": "2026-12-24", "eod_settlement": {"quotes_by_code": {"600888": {"close": 20.00}}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        rs.risk_src,
+        "fetch_share_bonus_events",
+        lambda code, **kw: [{"code": code, "ex_dividend_date": "2026-12-25", "cash_div_per_share": 0.50, "stock_div_per_share": 1.0, "plan_profile": "10送10派5"}]
+        if code == "600888"
+        else [],
+    )
+    monkeypatch.setattr(
+        rs.market_src,
+        "fetch_realtime_quotes",
+        lambda syms, **kw: [
+            {
+                "code": "600888",
+                "name": "除权跟踪股",
+                "price": 9.80,
+                "open": 9.75,
+                "high": 9.90,
+                "low": 9.70,
+                "prev_close": 9.75,
+                "pct_chg": 0.51,
+                "amount_yuan": 2.0e8,
+                "volume_lots": 200000.0,
+                "trade_date": "2026-12-25",
+                "suspended": False,
+            }
+        ],
+    )
+    _, extra_quotes = rs._fetch_afterhours_settlement_bars(
+        [],
+        ["600888"],
+        target_date="2026-12-25",
+        prior_close_by_code={"600888": 20.00},
+    )
+    assert len(extra_quotes["600888"]["corporate_actions"]) == 1
+    assert extra_quotes["600888"]["corporate_actions"][0]["stock_div_per_share"] == 1.0
+
     r_wk = rs.run_slot(
         "weekend",
         data_dir=data_dir,

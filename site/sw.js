@@ -32,14 +32,17 @@ self.addEventListener("fetch", event => {
 
   // Network-first for live JSON feeds so users never get stuck on stale market data
   if (url.pathname.includes("/data/") && url.pathname.endsWith(".json")) {
+    const cacheKey = new Request(url.origin + url.pathname);
     event.respondWith(
       fetch(req)
         .then(res => {
-          const clone = res.clone();
-          caches.open(SHELL_CACHE).then(c => c.put(req, clone));
+          if (res.ok) {
+            const clone = res.clone();
+            caches.open(SHELL_CACHE).then(c => c.put(cacheKey, clone));
+          }
           return res;
         })
-        .catch(() => caches.match(req))
+        .catch(() => caches.match(cacheKey))
     );
     return;
   }

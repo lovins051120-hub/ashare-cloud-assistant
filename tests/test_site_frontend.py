@@ -94,3 +94,20 @@ def test_svg_charts_handles_zero_one_and_many_points_and_js_syntax() -> None:
         assert "<svg" in svg and "</svg>" in svg
         assert "NaN" not in svg
         assert "undefined" not in svg
+
+
+def test_review_fixes_capital_input_step_and_sw_cache_key_hygiene() -> None:
+    app_js = (SITE_DIR / "js" / "app.js").read_text(encoding="utf-8")
+    sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
+
+    # Fix #4: capital form must use novalidate and step="any" (not step="100" min="100") so 2875 / 12345.67 work
+    assert 'step="100" min="100"' not in app_js or 'id="capital-input"' not in app_js.split('step="100" min="100"')[0].splitlines()[-1]
+    assert 'id="capital-form" novalidate' in app_js
+    assert 'id="capital-input"' in app_js and 'step="any"' in app_js
+
+    # Fix #2: capital-form must NOT silently wipe history/drawdown lock via initLocalAccount when account already exists
+    assert "reset-account" in app_js
+
+    # Fix #5: sw.js must check res.ok and strip query params when caching /data/*.json
+    assert "res.ok" in sw_js
+    assert "url.origin + url.pathname" in sw_js

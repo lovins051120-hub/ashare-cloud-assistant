@@ -271,12 +271,41 @@ def _fetch_ths_boards_with_cache_guard(
     return list(ths_res.get("items") or []), curr_hash
 
 
+def _load_prior_eod_closes(site_data_dir: Path, target_date: str) -> dict[str, float]:
+    """Load previous settled trading day's close prices from site/data/history/*.json for ex-div gap detection."""
+    history_dir = site_data_dir / "history"
+    if not history_dir.exists():
+        return {}
+    prior_files = sorted(
+        (p for p in history_dir.glob("*.json") if p.stem < target_date and len(p.stem) == 10),
+        key=lambda p: p.stem,
+        reverse=True,
+    )
+    for fp in prior_files:
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        eod = doc.get("eod_settlement")
+        if isinstance(eod, dict) and isinstance(eod.get("quotes_by_code"), dict) and eod["quotes_by_code"]:
+            out: dict[str, float] = {}
+            for code, q in eod["quotes_by_code"].items():
+                if isinstance(q, Mapping):
+                    c_val = float(q.get("close") or 0.0)
+                    if c_val > 0:
+                        out[str(code)] = c_val
+            if out:
+                return out
+    return {}
+
+
 def _fetch_afterhours_settlement_bars(
     required_codes: list[str],
     extra_tracked_codes: list[str],
     *,
     target_date: str,
     st_change_date: str = "2026-07-06",
+    prior_close_by_code: Mapping[str, float] | None = None,
 ) -> tuple[dict[str, dict[str, Any] | None], dict[str, dict[str, Any]]]:
     """Fetch unadjusted fqt=0 OHLC for required public_track codes (Fatal) and extra 15-day tracked codes (best-effort)."""
     all_codes = sorted(set(required_codes) | set(extra_tracked_codes))
@@ -388,6 +417,17 @@ def _fetch_afterhours_settlement_bars(
                 }
             elif str(q.get("trade_date", "")) == target_date and float(q.get("price") or 0.0) > 0:
                 ld, lu = market_src.calc_limit_prices(prev_c, code, is_st=False, trade_date=target_date, st_change_date=st_change_date)
+                corps: list[dict[str, Any]] = []
+                prior_c = float((prior_close_by_code or {}).get(code) or 0.0)
+                if prior_c > 0 and prev_c > 0 and abs(prev_c - prior_c) > 0.005:
+                    try:
+                        corps = [
+                            ev
+                            for ev in risk_src.fetch_share_bonus_events(code, limit=3)
+                            if str(ev.get("ex_dividend_date", "")) == target_date
+                        ]
+                    except Exception:  # noqa: BLE001
+                        corps = []
                 public_quotes_by_code[code] = {
                     "open": float(q.get("open") or q["price"]),
                     "high": float(q.get("high") or q["price"]),
@@ -397,7 +437,7 @@ def _fetch_afterhours_settlement_bars(
                     "limit_down": ld,
                     "limit_up": lu,
                     "suspended": False,
-                    "corporate_actions": [],
+                    "corporate_actions": corps,
                 }
 
     return bars_by_code, public_quotes_by_code
@@ -872,11 +912,13 @@ def run_slot(
                 | {str(o["code"]) for o in working_pt.get("pending_orders") or []}
             )
             extra_tracked = collect_tracked_codes(snapshots_dir, working_pt, target_date=target_date, cal=cal, lookback_trading_days=tracked_lookback)
+            prior_close_by_code = _load_prior_eod_closes(site_data_dir, target_date)
             daily_bars_by_code, public_eod_quotes = _fetch_afterhours_settlement_bars(
                 required_codes,
                 extra_tracked,
                 target_date=target_date,
                 st_change_date=st_change_date,
+                prior_close_by_code=prior_close_by_code,
             )
 
             zb_pool = _safe_degradable(lambda: market_src.fetch_broken_limit_pool(target_date), {"ok": False, "count": None, "zb_codes": []}, "炸板池", degraded_notes)

@@ -26,6 +26,34 @@ function getStore(storage) {
   return null;
 }
 
+function isFiniteNum(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+export function sanitizeSettings(parsed) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ...DEFAULT_USER_SETTINGS };
+  }
+  const rate =
+    isFiniteNum(parsed.commissionRate) && parsed.commissionRate >= 0 && parsed.commissionRate <= 0.01
+      ? parsed.commissionRate
+      : 0.0005;
+  const minFee =
+    isFiniteNum(parsed.commissionMin) && parsed.commissionMin >= 0 && parsed.commissionMin <= 100
+      ? parsed.commissionMin
+      : 5.0;
+  return {
+    schemaVersion: 1,
+    theme: parsed.theme === "dark" ? "dark" : "light",
+    benchmark: ["000001", "000300", "399001", "399006", "000688"].includes(parsed.benchmark)
+      ? parsed.benchmark
+      : "000001",
+    commissionRate: rate,
+    commissionMin: minFee,
+    maxPositions: parsed.maxPositions === 1 ? 1 : 2,
+  };
+}
+
 export function loadUserSettings(storage) {
   const store = getStore(storage);
   if (!store) return { ...DEFAULT_USER_SETTINGS };
@@ -33,23 +61,7 @@ export function loadUserSettings(storage) {
     const raw = store.getItem(STORAGE_KEYS.SETTINGS);
     if (!raw) return { ...DEFAULT_USER_SETTINGS };
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return { ...DEFAULT_USER_SETTINGS };
-    return {
-      schemaVersion: 1,
-      theme: parsed.theme === "dark" ? "dark" : "light",
-      benchmark: ["000001", "000300", "399001", "399006", "000688"].includes(parsed.benchmark)
-        ? parsed.benchmark
-        : "000001",
-      commissionRate:
-        Number.isFinite(Number(parsed.commissionRate)) && Number(parsed.commissionRate) >= 0
-          ? Number(parsed.commissionRate)
-          : 0.0005,
-      commissionMin:
-        Number.isFinite(Number(parsed.commissionMin)) && Number(parsed.commissionMin) >= 0
-          ? Number(parsed.commissionMin)
-          : 5.0,
-      maxPositions: Number(parsed.maxPositions) === 1 ? 1 : 2,
-    };
+    return sanitizeSettings(parsed);
   } catch {
     return { ...DEFAULT_USER_SETTINGS };
   }
@@ -58,20 +70,64 @@ export function loadUserSettings(storage) {
 export function saveUserSettings(storage, settings) {
   const store = getStore(storage);
   if (!store) return;
-  store.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify({ ...DEFAULT_USER_SETTINGS, ...settings, schemaVersion: 1 }));
+  store.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(sanitizeSettings(settings)));
 }
 
 export function isValidLocalAccount(obj) {
-  if (!obj || typeof obj !== "object") return false;
-  if (!Number.isFinite(Number(obj.initialCapital)) || Number(obj.initialCapital) <= 0) return false;
-  if (!Number.isFinite(Number(obj.cash)) || Number(obj.cash) < 0) return false;
-  if (!Number.isFinite(Number(obj.totalSharesUnits)) || Number(obj.totalSharesUnits) <= 0) return false;
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  if (!isFiniteNum(obj.initialCapital) || obj.initialCapital <= 0) return false;
+  if (!isFiniteNum(obj.cash) || obj.cash < 0) return false;
+  if (!isFiniteNum(obj.totalSharesUnits) || obj.totalSharesUnits <= 0) return false;
   if (!Array.isArray(obj.positions)) return false;
   for (const p of obj.positions) {
     if (!p || typeof p !== "object" || !/^\d{6}$/.test(String(p.code || ""))) return false;
-    if (!Number.isFinite(Number(p.shares)) || Number(p.shares) <= 0) return false;
+    if (!isFiniteNum(p.shares) || p.shares <= 0) return false;
+    if (!isFiniteNum(p.avgCost) || p.avgCost <= 0) return false;
+    if (!isFiniteNum(p.lastClose) || p.lastClose <= 0) return false;
   }
   return true;
+}
+
+export function normalizeLocalAccount(parsed) {
+  return {
+    schemaVersion: 1,
+    createdDate: String(parsed.createdDate || parsed.asOfDate || ""),
+    asOfDate: String(parsed.asOfDate || ""),
+    lastSettledDate: typeof parsed.lastSettledDate === "string" ? parsed.lastSettledDate : "",
+    initialCapital: Number(parsed.initialCapital),
+    cash: Number(parsed.cash),
+    totalSharesUnits: Number(parsed.totalSharesUnits),
+    unitNav: isFiniteNum(parsed.unitNav) && parsed.unitNav > 0 ? parsed.unitNav : 1.0,
+    peakUnitNav: isFiniteNum(parsed.peakUnitNav) && parsed.peakUnitNav > 0 ? parsed.peakUnitNav : 1.0,
+    currentDrawdownPct:
+      isFiniteNum(parsed.currentDrawdownPct) && parsed.currentDrawdownPct >= 0 ? parsed.currentDrawdownPct : 0.0,
+    buyPaused: Boolean(parsed.buyPaused),
+    pauseReason: String(parsed.pauseReason || ""),
+    unlockedAt: parsed.unlockedAt || null,
+    benchmarkBaseCloses:
+      parsed.benchmarkBaseCloses && typeof parsed.benchmarkBaseCloses === "object" && !Array.isArray(parsed.benchmarkBaseCloses)
+        ? parsed.benchmarkBaseCloses
+        : {},
+    positions: parsed.positions.map(p => ({
+      code: String(p.code),
+      name: String(p.name || p.code),
+      boardCode: String(p.boardCode || ""),
+      boardName: String(p.boardName || ""),
+      shares: Number(p.shares),
+      sellableShares: isFiniteNum(p.sellableShares) && p.sellableShares >= 0 ? p.sellableShares : 0,
+      avgCost: Number(p.avgCost),
+      buyDate: String(p.buyDate || parsed.asOfDate || ""),
+      lastClose: Number(p.lastClose),
+      stopLoss: isFiniteNum(p.stopLoss) && p.stopLoss >= 0 ? p.stopLoss : 0,
+      takeProfit: isFiniteNum(p.takeProfit) && p.takeProfit >= 0 ? p.takeProfit : 0,
+      pendingSellRollover: Boolean(p.pendingSellRollover),
+      rolloverReason: String(p.rolloverReason || ""),
+      trackingStatus: String(p.trackingStatus || "tracked"),
+    })),
+    pendingOrders: Array.isArray(parsed.pendingOrders) ? parsed.pendingOrders : [],
+    trades: Array.isArray(parsed.trades) ? parsed.trades : [],
+    navHistory: Array.isArray(parsed.navHistory) ? parsed.navHistory : [],
+  };
 }
 
 export function loadLocalAccount(storage) {
@@ -82,26 +138,7 @@ export function loadLocalAccount(storage) {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!isValidLocalAccount(parsed)) return null;
-    return {
-      schemaVersion: 1,
-      createdDate: String(parsed.createdDate || parsed.asOfDate || ""),
-      asOfDate: String(parsed.asOfDate || ""),
-      lastSettledDate: String(parsed.lastSettledDate || parsed.asOfDate || ""),
-      initialCapital: Number(parsed.initialCapital),
-      cash: Number(parsed.cash),
-      totalSharesUnits: Number(parsed.totalSharesUnits),
-      unitNav: Number(parsed.unitNav || 1.0),
-      peakUnitNav: Number(parsed.peakUnitNav || 1.0),
-      currentDrawdownPct: Number(parsed.currentDrawdownPct || 0.0),
-      buyPaused: Boolean(parsed.buyPaused),
-      pauseReason: String(parsed.pauseReason || ""),
-      unlockedAt: parsed.unlockedAt || null,
-      benchmarkBaseCloses: parsed.benchmarkBaseCloses && typeof parsed.benchmarkBaseCloses === "object" ? parsed.benchmarkBaseCloses : {},
-      positions: parsed.positions,
-      pendingOrders: Array.isArray(parsed.pendingOrders) ? parsed.pendingOrders : [],
-      trades: Array.isArray(parsed.trades) ? parsed.trades : [],
-      navHistory: Array.isArray(parsed.navHistory) ? parsed.navHistory : [],
-    };
+    return normalizeLocalAccount(parsed);
   } catch {
     return null;
   }
@@ -145,8 +182,8 @@ export function parseAndValidateBackupJson(rawText) {
     }
     return {
       ok: true,
-      settings: parsed.settings && typeof parsed.settings === "object" ? { ...DEFAULT_USER_SETTINGS, ...parsed.settings } : { ...DEFAULT_USER_SETTINGS },
-      account: parsed.account || null,
+      settings: sanitizeSettings(parsed.settings),
+      account: parsed.account ? normalizeLocalAccount(parsed.account) : null,
       error: "",
     };
   } catch {

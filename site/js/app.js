@@ -219,9 +219,9 @@ function renderTopBars() {
   if (!state.account || state.editingCapital) {
     const preVal = state.account ? state.account.initialCapital : "";
     capBar.innerHTML = `
-      <form class="capital-form" id="capital-form">
+      <form class="capital-form" id="capital-form" novalidate>
         <span style="font-weight:700;white-space:nowrap;">我的本金</span>
-        <input id="capital-input" type="number" inputmode="decimal" step="100" min="100" placeholder="输入自定义本金(元)" value="${esc(preVal)}" />
+        <input id="capital-input" type="number" inputmode="decimal" step="any" placeholder="输入自定义本金(元)" value="${esc(preVal)}" />
         <button class="btn btn-primary btn-sm" type="submit">确认重算</button>
         ${state.account ? `<button class="btn btn-ghost btn-sm" id="btn-cancel-cap" type="button">取消</button>` : ""}
       </form>`;
@@ -652,6 +652,7 @@ function renderAccountTab() {
         ${acct.buyPaused ? `<button class="btn btn-primary btn-sm" id="btn-unlock-dd" type="button">复盘解除熔断</button>` : ""}
         <button class="btn btn-ghost btn-sm" id="btn-export-backup" type="button">导出备份</button>
         <button class="btn btn-ghost btn-sm" id="btn-import-backup" type="button">导入备份</button>
+        <button class="btn btn-ghost btn-sm" id="btn-reset-account" data-action="reset-account" type="button">重置账本</button>
       </div>
     </div>
     ${pendingHtml}
@@ -925,6 +926,29 @@ function wireEvents() {
       return;
     }
 
+    if (action === "reset-account") {
+      if (!state.account) return;
+      const warn =
+        state.account.positions.length > 0
+          ? "当前仍有持仓！重置账本将清空全部持仓、交易流水、历史净值与熔断状态，确定要重新开始吗？"
+          : "重置账本将清空交易流水、历史净值与熔断状态，确定要重新填写初始本金吗？";
+      if (!confirm(warn)) return;
+      const val = prompt("请输入新的初始本金（元）：", String(state.account.initialCapital || ""));
+      if (val === null) return;
+      const valid = eng.validateCapitalInput(val);
+      if (!valid.ok) {
+        alert(valid.error);
+        return;
+      }
+      const asOf = state.manifest?.latest_trade_date || new Date().toISOString().slice(0, 10);
+      const latestSettled = [...(state.manifest?.settled_dates || [])].sort().pop() || "";
+      state.account = eng.initLocalAccount(valid.value, asOf, latestSettled);
+      st.saveLocalAccount(null, state.account);
+      state.editingCapital = false;
+      renderAll();
+      return;
+    }
+
     if (action === "cancel-pending") {
       state.account.pendingOrders = (state.account.pendingOrders || []).filter(o => o.code !== target.dataset.code);
       st.saveLocalAccount(null, state.account);
@@ -1045,7 +1069,7 @@ function wireEvents() {
     }
   });
 
-  document.body.addEventListener("submit", e => {
+  document.body.addEventListener("submit", async e => {
     if (e.target.id === "capital-form") {
       e.preventDefault();
       const raw = document.getElementById("capital-input")?.value;
@@ -1055,8 +1079,9 @@ function wireEvents() {
         return;
       }
       const asOf = state.manifest?.latest_trade_date || new Date().toISOString().slice(0, 10);
-      if (!state.account || (state.account.positions || []).length === 0) {
-        state.account = eng.initLocalAccount(valid.value, asOf);
+      const latestSettled = [...(state.manifest?.settled_dates || [])].sort().pop() || "";
+      if (!state.account) {
+        state.account = eng.initLocalAccount(valid.value, asOf, latestSettled);
       } else {
         const diff = eng.roundHalfUp(valid.value - state.account.initialCapital, 2);
         if (diff > 0) state.account = eng.applyDeposit(state.account, diff, asOf, "修改本金追加");
@@ -1127,11 +1152,17 @@ function wireEvents() {
         alert(res.error);
         return;
       }
+      if (res.account === null && state.account) {
+        if (!confirm("该备份文件不含模拟账本，导入后将清空当前本地账本，确定继续吗？")) {
+          return;
+        }
+      }
       state.settings = res.settings;
       state.account = res.account;
       st.saveUserSettings(null, state.settings);
       st.saveLocalAccount(null, state.account);
       closeModal();
+      await runMultiDayCatchup();
       renderAll();
     }
   });

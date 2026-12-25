@@ -593,3 +593,43 @@ def test_public_verification_track_unit_nav_5_benchmarks_and_unlock(tmp_path: Pa
     assert st["buy_paused"] is False
     assert st["peak_unit_nav"] == 0.82
     assert audit["side"] == "SYNC_AUDIT"
+
+    # Fix #12: stale Day T pending BUY order must NOT execute on Day T+1 if Day T afterhours was skipped
+    st_stale = init_public_track_state(as_of_date="2026-12-23")
+    set_public_pending_orders(
+        st_stale,
+        [
+            {
+                "order_id": "2026-12-24:BUY:600101",
+                "trade_date": "2026-12-24",
+                "side": "BUY",
+                "code": "600101",
+                "name": "过期挂单股",
+                "board_code": "BK1",
+                "board_name": "半导体",
+                "slot_weight": 0.50,
+                "score": 88.0,
+                "ma5": 9.80,
+                "ref_price": 10.00,
+                "max_buy_price": 10.50,
+                "stop_loss": 9.50,
+                "take_profit": 10.80,
+                "reason": "昨日未结算挂单",
+            }
+        ],
+        target_trade_date="2026-12-24",
+    )
+    res_stale = settle_public_verification_track(
+        st_stale,
+        target_trade_date="2026-12-25",
+        daily_bars_by_code={
+            "600101": {"open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1, "prev_close": 10.0, "volume_lots": 50000, "amount_yuan": 5e8}
+        },
+        benchmark_closes={"000001": 3400.0},
+        benchmark_prev_closes={"000001": 3400.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+    )
+    assert st_stale["positions"] == []
+    assert st_stale["pending_orders"] == []
+    assert any(v["code"] == "600101" and "过期" in v["reason"] for v in res_stale["voided_orders"])
