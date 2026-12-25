@@ -1,0 +1,507 @@
+"""Comprehensive offline unit tests for Phase 3 paper account, corporate actions, suspension, EOD matching, and CLI."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+from ashare.account.paper import (
+    PaperAccountError,
+    apply_deposit,
+    apply_remove_position,
+    apply_set_position,
+    apply_t_plus_one_unlock,
+    apply_unlock_drawdown,
+    apply_withdraw,
+    init_account_state,
+    load_account_state,
+    load_nav_csv,
+    load_or_init_account,
+    load_trades_csv,
+    set_pending_orders,
+    settle_afterhours,
+)
+from ashare.config import AccountConfigError, load_account_config, load_settings
+
+
+def _load_sync_cli():
+    p = Path(__file__).resolve().parents[1] / "scripts" / "sync_account.py"
+    spec = importlib.util.spec_from_file_location("sync_account", p)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["sync_account"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_load_or_init_ssot_and_t_plus_one_unlock(tmp_path: Path) -> None:
+    cfg = load_account_config()
+
+    # No state.json and no capital -> AccountConfigError (no hardcoded 6400)
+    with pytest.raises(AccountConfigError):
+        load_or_init_account(tmp_path, cfg, env={})
+
+    # Initialize via CLI capital
+    state, created = load_or_init_account(tmp_path, cfg, as_of_date="2026-12-24", cli_capital=15000.0)
+    assert created is True
+    assert state["initial_capital"] == 15000.0
+    assert state["benchmark_base_closes"] == {}
+
+    # Add a position bought on 2026-12-24 with sellable_shares=0
+    state["positions"].append(
+        {
+            "code": "600100",
+            "name": "龙头A",
+            "board_code": "BK1",
+            "board_name": "半导体",
+            "shares": 400,
+            "sellable_shares": 0,
+            "avg_cost": 10.02,
+            "buy_date": "2026-12-24",
+            "last_close": 10.00,
+            "stop_loss": 9.50,
+            "take_profit": 10.80,
+            "abandon_rule": "",
+            "pending_sell_rollover": False,
+            "rollover_reason": "",
+        }
+    )
+    # Same-day: stays locked (T+1)
+    apply_t_plus_one_unlock(state, "2026-12-24")
+    assert state["positions"][0]["sellable_shares"] == 0
+    # Next trading day: automatically unlocked upon loading
+    apply_t_plus_one_unlock(state, "2026-12-25")
+    assert state["positions"][0]["sellable_shares"] == 400
+
+
+def test_corporate_actions_cash_dividend_and_10_for_10_split_no_false_stop_or_pause(tmp_path: Path) -> None:
+    cfg = load_account_config()
+    settings = load_settings()
+
+    # Case A: 4% cash dividend (10派4.0元 -> 0.40/share). Stock closes 10.00 -> ex-div prev_close=9.60.
+    # Without corporate-action adjustment, open=9.60 <= stop_loss=9.70 would trigger false stop-loss!
+    state = init_account_state(10000.0, as_of_date="2026-12-24")
+    state["cash"] = 6000.0
+    state["positions"].append(
+        {
+            "code": "600100",
+            "name": "红利股",
+            "board_code": "BK1",
+            "board_name": "电力",
+            "shares": 400,
+            "sellable_shares": 400,
+            "avg_cost": 10.00,
+            "buy_date": "2026-12-20",
+            "last_close": 10.00,
+            "stop_loss": 9.70,
+            "take_profit": 10.80,
+            "abandon_rule": "",
+            "pending_sell_rollover": False,
+            "rollover_reason": "",
+        }
+    )
+    res_div = settle_afterhours(
+        state,
+        target_trade_date="2026-12-25",
+        daily_bars_by_code={
+            "600100": {"open": 9.60, "high": 9.72, "low": 9.55, "close": 9.65, "prev_close": 9.60, "volume_lots": 10000, "amount_yuan": 1e8}
+        },
+        benchmark_closes={"000001": 3500.0},
+        benchmark_prev_closes={"000001": 3500.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        dividend_events_by_code={
+            "600100": [{"ex_dividend_date": "2026-12-25", "cash_div_per_share": 0.40, "stock_div_per_share": 0.0, "plan_profile": "10派4元"}]
+        },
+        account_dir=tmp_path / "div_case",
+    )
+    # Position MUST still be held (adjusted stop_loss = 9.70 * 0.96 = 9.31 < low 9.55!), cash credited +160 RMB
+    assert len(state["positions"]) == 1
+    assert state["positions"][0]["stop_loss"] == 9.31
+    assert state["cash"] == 6160.0
+    assert state["buy_paused"] is False
+    assert state["unit_nav"] > 1.0  # 6160 + 400*9.65 = 10020 -> nav=1.002
+    assert any(t["side"] == "DIVIDEND" for t in res_div["trades_today"])
+
+    # Case B: 10送10 stock split (20.00 -> prev_close=10.00). Must double shares & halve stops with ZERO false drawdown!
+    state2 = init_account_state(10000.0, as_of_date="2026-12-24")
+    state2["cash"] = 2000.0
+    state2["positions"].append(
+        {
+            "code": "600200",
+            "name": "高送转股",
+            "board_code": "BK2",
+            "board_name": "科技",
+            "shares": 400,
+            "sellable_shares": 400,
+            "avg_cost": 20.00,
+            "buy_date": "2026-12-20",
+            "last_close": 20.00,
+            "stop_loss": 19.00,
+            "take_profit": 21.60,
+            "abandon_rule": "",
+            "pending_sell_rollover": False,
+            "rollover_reason": "",
+        }
+    )
+    settle_afterhours(
+        state2,
+        target_trade_date="2026-12-25",
+        daily_bars_by_code={
+            "600200": {"open": 10.05, "high": 10.20, "low": 9.95, "close": 10.10, "prev_close": 10.00, "volume_lots": 20000, "amount_yuan": 2e8}
+        },
+        benchmark_closes={"000001": 3500.0},
+        benchmark_prev_closes={"000001": 3500.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        dividend_events_by_code={
+            "600200": [{"ex_dividend_date": "2026-12-25", "cash_div_per_share": 0.0, "stock_div_per_share": 1.0, "plan_profile": "10转10股"}]
+        },
+        account_dir=tmp_path / "split_case",
+    )
+    assert len(state2["positions"]) == 1
+    assert state2["positions"][0]["shares"] == 800
+    assert state2["positions"][0]["stop_loss"] == 9.50
+    assert state2["positions"][0]["take_profit"] == 10.80
+    assert state2["buy_paused"] is False
+    assert state2["unit_nav"] == pytest.approx(1.008, abs=1e-4)  # 2000 + 800*10.10 = 10080
+
+
+def test_suspended_holding_does_not_fail_and_preserves_last_close(tmp_path: Path) -> None:
+    cfg = load_account_config()
+    settings = load_settings()
+    state = init_account_state(10000.0, as_of_date="2026-12-24")
+    state["cash"] = 5000.0
+    state["positions"].append(
+        {
+            "code": "600300",
+            "name": "停牌股",
+            "board_code": "BK1",
+            "board_name": "半导体",
+            "shares": 500,
+            "sellable_shares": 500,
+            "avg_cost": 10.00,
+            "buy_date": "2026-12-20",
+            "last_close": 10.50,
+            "stop_loss": 9.50,
+            "take_profit": 10.80,
+            "abandon_rule": "",
+            "pending_sell_rollover": False,
+            "rollover_reason": "",
+        }
+    )
+    res = settle_afterhours(
+        state,
+        target_trade_date="2026-12-25",
+        daily_bars_by_code={"600300": None},  # Suspended: no bar on target_trade_date
+        benchmark_closes={"000001": 3500.0},
+        benchmark_prev_closes={"000001": 3500.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        account_dir=tmp_path,
+    )
+    assert res["suspended_codes"] == ["600300"]
+    assert len(state["positions"]) == 1
+    assert state["positions"][0]["last_close"] == 10.50
+    assert res["nav_row"]["total_equity"] == 10250.0  # 5000 + 500*10.50
+
+
+def test_eod_matching_stop_priority_limit_down_clamp_rollover_and_buy_rules(tmp_path: Path) -> None:
+    cfg = load_account_config()
+    settings = load_settings()
+
+    # 1. Both stop_loss & take_profit touched intraday -> conservative STOP-LOSS wins; also verify no slippage double-deduction
+    state = init_account_state(10000.0, as_of_date="2026-12-24")
+    state["cash"] = 5000.0
+    state["positions"].append(
+        {
+            "code": "600100",
+            "name": "双触股",
+            "board_code": "BK1",
+            "board_name": "半导体",
+            "shares": 500,
+            "sellable_shares": 500,
+            "avg_cost": 10.02,
+            "buy_date": "2026-12-20",
+            "last_close": 10.00,
+            "stop_loss": 9.50,
+            "take_profit": 10.80,
+            "abandon_rule": "",
+            "pending_sell_rollover": False,
+            "rollover_reason": "",
+        }
+    )
+    # Also test 14:30 BUY order voided on close < ma5 AND another BUY filled after SELL frees cash!
+    set_pending_orders(
+        state,
+        [
+            {"order_id": "2026-12-25:BUY:600200", "trade_date": "2026-12-25", "side": "BUY", "code": "600200", "name": "破五日线股", "board_code": "BK2", "board_name": "稀土", "score": 90.0, "ma5": 10.00, "shares": 400, "ref_price": 10.10, "max_buy_price": 10.25, "stop_loss": 9.60, "take_profit": 10.91, "abandon_rule": "", "reason": "测试"},
+            {"order_id": "2026-12-25:BUY:600201", "trade_date": "2026-12-25", "side": "BUY", "code": "600201", "name": "合规买股", "board_code": "BK3", "board_name": "电力", "score": 80.0, "ma5": 10.00, "shares": 400, "ref_price": 10.10, "max_buy_price": 10.25, "stop_loss": 9.60, "take_profit": 10.91, "abandon_rule": "", "reason": "测试"},
+        ],
+        target_trade_date="2026-12-25",
+    )
+    res = settle_afterhours(
+        state,
+        target_trade_date="2026-12-25",
+        daily_bars_by_code={
+            "600100": {"open": 10.00, "high": 10.90, "low": 9.40, "close": 10.20, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
+            "600200": {"open": 10.10, "high": 10.20, "low": 9.85, "close": 9.90, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},  # close < ma5 (10.00) -> VOID!
+            "600201": {"open": 10.00, "high": 10.20, "low": 9.95, "close": 10.15, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
+        },
+        benchmark_closes={"000001": 3500.0},
+        benchmark_prev_closes={"000001": 3500.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        account_dir=tmp_path / "case1",
+    )
+    sell_tr = next(t for t in res["trades_today"] if t["side"] == "SELL")
+    buy_tr = next(t for t in res["trades_today"] if t["side"] == "BUY")
+    assert sell_tr["trigger_source"] == "stop_loss"
+    assert sell_tr["exec_price"] == 9.49  # round_half_up(9.50 * 0.999, 2)
+    # Verify slippage_cost is NOT double-deducted from net_amount
+    assert sell_tr["net_amount"] == pytest.approx(
+        sell_tr["gross_amount"] - sell_tr["commission"] - sell_tr["transfer_fee"] - sell_tr["stamp_duty"],
+        abs=1e-6,
+    )
+    assert buy_tr["code"] == "600201"
+    assert buy_tr["net_amount"] == pytest.approx(
+        buy_tr["gross_amount"] + buy_tr["commission"] + buy_tr["transfer_fee"],
+        abs=1e-6,
+    )
+    assert any(v["code"] == "600200" and "5日线" in v["reason"] for v in res["voided_orders"])
+
+    # Same-day idempotent rerun must NOT duplicate trades or mutate cash
+    cash_after = state["cash"]
+    res_dup = settle_afterhours(
+        state,
+        target_trade_date="2026-12-25",
+        daily_bars_by_code={},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        account_dir=tmp_path / "case1",
+    )
+    assert res_dup["skipped_idempotent"] is True
+    assert state["cash"] == cash_after
+    assert len(load_trades_csv(tmp_path / "case1")) == 2
+
+    # 2. 14:30 SELL sealed at limit-down persists rollover even after pending_orders cleared, then sells on Day 3 after Day 2 one-word limit-down
+    st_ro = init_account_state(10000.0, as_of_date="2026-12-22")
+    st_ro["cash"] = 5000.0
+    st_ro["positions"].append(
+        {
+            "code": "600400",
+            "name": "跌停股",
+            "board_code": "BK9",
+            "board_name": "退潮板",
+            "shares": 500,
+            "sellable_shares": 500,
+            "avg_cost": 10.00,
+            "buy_date": "2026-12-20",
+            "last_close": 10.00,
+            "stop_loss": 8.00,  # Far below so only 14:30 SELL triggers
+            "take_profit": 12.00,
+            "abandon_rule": "",
+            "pending_sell_rollover": False,
+            "rollover_reason": "",
+        }
+    )
+    set_pending_orders(
+        st_ro,
+        [{"order_id": "2026-12-23:SELL:600400", "trade_date": "2026-12-23", "side": "SELL", "code": "600400", "name": "跌停股", "ref_price": 9.10, "shares": 500, "reason": "所属板块转退潮"}],
+        target_trade_date="2026-12-23",
+    )
+    # Day 1 (12-23): closes sealed at limit-down 9.00 -> rollover persisted, pending_orders cleared
+    settle_afterhours(
+        st_ro,
+        target_trade_date="2026-12-23",
+        daily_bars_by_code={"600400": {"open": 9.50, "high": 9.60, "low": 9.00, "close": 9.00, "prev_close": 10.00, "volume_lots": 10000, "amount_yuan": 9e7}},
+        benchmark_closes={"000001": 3500.0},
+        benchmark_prev_closes={"000001": 3500.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+    )
+    assert st_ro["pending_orders"] == []
+    assert st_ro["positions"][0]["pending_sell_rollover"] is True
+
+    # Day 2 (12-24): all-day one-word limit-down (high == low == 8.10) -> STILL cannot sell, stays rolled over
+    settle_afterhours(
+        st_ro,
+        target_trade_date="2026-12-24",
+        daily_bars_by_code={"600400": {"open": 8.10, "high": 8.10, "low": 8.10, "close": 8.10, "prev_close": 9.00, "volume_lots": 500, "amount_yuan": 4e6}},
+        benchmark_closes={"000001": 3500.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+    )
+    assert len(st_ro["positions"]) == 1
+    assert st_ro["positions"][0]["pending_sell_rollover"] is True
+
+    # Day 3 (12-25): opens at limit-down 7.29 then bounces (high=7.60 > 7.29) -> sells at open clamped >= limit_down (7.29)!
+    res_d3 = settle_afterhours(
+        st_ro,
+        target_trade_date="2026-12-25",
+        daily_bars_by_code={"600400": {"open": 7.29, "high": 7.60, "low": 7.29, "close": 7.50, "prev_close": 8.10, "volume_lots": 30000, "amount_yuan": 2e8}},
+        benchmark_closes={"000001": 3500.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+    )
+    assert len(st_ro["positions"]) == 0
+    assert res_d3["trades_today"][0]["trigger_source"] == "rollover_sell"
+    assert res_d3["trades_today"][0]["exec_price"] == 7.29  # Clamped at limit_down, NOT 7.28!
+
+
+def test_drawdown_pause_unlock_unitized_deposit_withdraw_and_sync_cli(tmp_path: Path) -> None:
+    cfg = load_account_config()
+    settings = load_settings()
+    cli = _load_sync_cli()
+    acct_dir = tmp_path / "acct"
+
+    # 1. CLI init with custom capital 20000
+    assert cli.main(["--action", "init", "--capital", "20000", "--date", "2026-12-22", "--account-dir", str(acct_dir)]) == 0
+    st = load_account_state(acct_dir)
+    assert st is not None and st["initial_capital"] == 20000.0
+
+    # 2. CLI set-position (omitted stop_loss/take_profit/board_code -> defaults -5%/+8%, empty board_code)
+    assert (
+        cli.main(
+            [
+                "--action",
+                "set-position",
+                "--code",
+                "600500",
+                "--shares",
+                "1000",
+                "--cost",
+                "15.00",
+                "--buy-date",
+                "2026-12-22",
+                "--date",
+                "2026-12-22",
+                "--adjust-cash",
+                "--account-dir",
+                str(acct_dir),
+            ]
+        )
+        == 0
+    )
+    st = load_account_state(acct_dir)
+    assert st["cash"] == 5000.0
+    assert st["positions"][0]["stop_loss"] == 14.25
+    assert st["positions"][0]["take_profit"] == 16.20
+    assert st["positions"][0]["board_code"] == ""
+
+    # 3. Simulate big drop causing >15% drawdown (15.00 -> 11.00, equity=16000, nav=0.80, dd=20% > 15%)
+    st["positions"][0]["stop_loss"] = 10.00  # Avoid stop-loss selling so we test EOD drawdown pause
+    settle_afterhours(
+        st,
+        target_trade_date="2026-12-23",
+        daily_bars_by_code={"600500": {"open": 13.5, "high": 13.5, "low": 11.0, "close": 11.0, "prev_close": 15.0, "volume_lots": 50000, "amount_yuan": 5e8}},
+        benchmark_closes={"000001": 3500.0},
+        benchmark_prev_closes={"000001": 3500.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        account_dir=acct_dir,
+    )
+    assert st["buy_paused"] is True
+    assert st["unit_nav"] == pytest.approx(0.80, abs=1e-4)
+
+    # 4. Unitized deposit & withdraw MUST preserve exact unit_nav == 0.80!
+    nav_before = st["unit_nav"]
+    apply_deposit(st, amount=4000.0, as_of_date="2026-12-24", account_dir=acct_dir)
+    assert st["unit_nav"] == pytest.approx(nav_before, abs=1e-5)
+    assert st["cash"] == 9000.0
+
+    apply_withdraw(st, amount=2000.0, as_of_date="2026-12-24", account_dir=acct_dir)
+    assert st["unit_nav"] == pytest.approx(nav_before, abs=1e-5)
+    assert st["cash"] == 7000.0
+
+    with pytest.raises(PaperAccountError):
+        apply_withdraw(st, amount=99999.0, as_of_date="2026-12-24")
+
+    # 5. CLI unlock-drawdown resets buy_paused=False & peak_unit_nav = current unit_nav
+    assert (
+        cli.main(["--action", "unlock-drawdown", "--reason", "复盘完成，市场企稳恢复", "--date", "2026-12-24", "--account-dir", str(acct_dir)])
+        == 0
+    )
+    st = load_account_state(acct_dir)
+    assert st["buy_paused"] is False
+    assert st["peak_unit_nav"] == pytest.approx(st["unit_nav"], abs=1e-5)
+    assert st["current_drawdown_pct"] == 0.0
+
+    # 6. CLI remove-position closes holding with real sell-side fees
+    assert (
+        cli.main(["--action", "remove-position", "--code", "600500", "--sell-price", "12.00", "--date", "2026-12-25", "--account-dir", str(acct_dir)])
+        == 0
+    )
+    st = load_account_state(acct_dir)
+    assert st["positions"] == []
+    trades = load_trades_csv(acct_dir)
+    manual_sell = next(t for t in trades if t["side"] == "SELL" and t["trigger_source"] == "manual_sync")
+    assert float(manual_sell["stamp_duty"]) == 6.0  # 12000 * 0.0005
+    assert len(load_nav_csv(acct_dir)) == 1
+
+
+def test_buy_void_limit_up_chase_cap_stepdown_and_dividend_fallback() -> None:
+    cfg = load_account_config()
+    settings = load_settings()
+
+    # 1. BUY sealed at limit-up -> voided; BUY > max_buy_price -> voided; BUY slight cash shortfall -> steps down 100 shares
+    st = init_account_state(6000.0, as_of_date="2026-12-24")
+    set_pending_orders(
+        st,
+        [
+            {"order_id": "2026-12-25:BUY:600601", "trade_date": "2026-12-25", "side": "BUY", "code": "600601", "name": "封板股", "board_code": "BK1", "board_name": "半导体", "score": 95.0, "ma5": 10.0, "shares": 400, "ref_price": 10.50, "max_buy_price": 10.90, "stop_loss": 9.98, "take_profit": 11.34, "abandon_rule": "", "reason": "测试"},
+            {"order_id": "2026-12-25:BUY:600602", "trade_date": "2026-12-25", "side": "BUY", "code": "600602", "name": "超上限股", "board_code": "BK2", "board_name": "稀土", "score": 90.0, "ma5": 10.0, "shares": 400, "ref_price": 10.50, "max_buy_price": 10.66, "stop_loss": 9.98, "take_profit": 11.34, "abandon_rule": "", "reason": "测试"},
+            {"order_id": "2026-12-25:BUY:600603", "trade_date": "2026-12-25", "side": "BUY", "code": "600603", "name": "微差降手股", "board_code": "BK3", "board_name": "电力", "score": 85.0, "ma5": 10.0, "shares": 600, "ref_price": 10.00, "max_buy_price": 10.15, "stop_loss": 9.50, "take_profit": 10.80, "abandon_rule": "", "reason": "测试"},
+        ],
+        target_trade_date="2026-12-25",
+    )
+    res = settle_afterhours(
+        st,
+        target_trade_date="2026-12-25",
+        daily_bars_by_code={
+            "600601": {"open": 10.2, "high": 11.0, "low": 10.1, "close": 11.00, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
+            "600602": {"open": 10.2, "high": 10.8, "low": 10.1, "close": 10.75, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
+            "600603": {"open": 10.0, "high": 10.1, "low": 9.95, "close": 10.05, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
+        },
+        zt_codes=["600601"],
+        benchmark_closes={"000001": 3500.0},
+        benchmark_prev_closes={"000001": 3500.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+    )
+    void_map = {v["code"]: v["reason"] for v in res["voided_orders"]}
+    assert "封死涨停" in void_map["600601"]
+    assert "超过追高上限" in void_map["600602"]
+    # 600603 wanted 600 shares @ 10.01 = 6006 + fee > 6000 -> auto stepped down to 500 shares = 5005 + fee <= 6000!
+    assert len(st["positions"]) == 1
+    assert st["positions"][0]["code"] == "600603"
+    assert st["positions"][0]["shares"] == 500
+
+    # 2. Corporate action fallback when dividend API unavailable preserves unit_nav continuity
+    st2 = init_account_state(10000.0, as_of_date="2026-12-24")
+    apply_set_position(
+        st2,
+        code="600700",
+        shares=500,
+        cost=10.00,
+        buy_date="2026-12-20",
+        as_of_date="2026-12-24",
+        adjust_cash=False,  # Re-anchor units -> unit_nav MUST remain 1.0
+    )
+    assert st2["unit_nav"] == pytest.approx(1.0, abs=1e-6)
+    settle_afterhours(
+        st2,
+        target_trade_date="2026-12-25",
+        daily_bars_by_code={"600700": {"open": 9.40, "high": 9.50, "low": 9.35, "close": 9.40, "prev_close": 9.40, "volume_lots": 20000, "amount_yuan": 2e8}},
+        benchmark_closes={"000001": 3500.0},
+        benchmark_prev_closes={"000001": 3500.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        dividend_fetcher=lambda _: (_ for _ in ()).throw(RuntimeError("api down")),
+    )
+    # 6% ex-div gap handled cleanly by fallback -> NOT stopped out, unit_nav stays 1.0000!
+    assert len(st2["positions"]) == 1
+    assert st2["unit_nav"] == pytest.approx(1.0, abs=1e-5)
