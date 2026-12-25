@@ -1,0 +1,2 @@
+trade_date,cash_weight,market_weight,unit_nav,peak_unit_nav,drawdown_pct,positions_count,buy_paused,nav_000001,excess_000001,nav_000300,excess_000300,nav_399001,excess_399001,nav_399006,excess_399006,nav_000688,excess_000688
+2026-12-25,1.0,0,1.0,1.0,0.0,0,False,0.9928,0.72,0.9932,0.68,0.984,1.6,0.9782,2.18,0.9775,2.25

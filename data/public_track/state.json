@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "as_of_date": "2026-12-28",
-  "last_slot": "init",
-  "last_run_id": "2026-12-28:init",
+  "as_of_date": "2026-12-25",
+  "last_slot": "afterhours",
+  "last_run_id": "2026-12-25:afterhours",
   "cash_weight": 1.0,
   "unit_nav": 1.0,
   "peak_unit_nav": 1.0,
@@ -10,7 +10,13 @@
   "buy_paused": false,
   "pause_reason": "",
   "unlocked_at": null,
-  "benchmark_base_closes": {},
+  "benchmark_base_closes": {
+    "000001": 3583.72,
+    "000300": 3929.5,
+    "399001": 10478.06,
+    "399006": 2238.04,
+    "000688": 1263.06
+  },
   "positions": [],
   "pending_orders": []
 }
