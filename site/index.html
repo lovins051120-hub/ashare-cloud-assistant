@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#FFFFFF" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="A股看盘" />
+  <title>A股开源看盘选股助手</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="stylesheet" href="./css/app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div>
+        <div class="topbar-title">A股开源看盘助手</div>
+        <div class="topbar-meta num" id="topbar-meta">正在拉取最新数据...</div>
+      </div>
+      <div class="topbar-actions">
+        <button class="icon-btn" id="btn-refresh" type="button" title="立即刷新">刷新</button>
+        <button class="icon-btn" id="btn-theme" type="button" title="切换亮暗主题">暗色</button>
+        <button class="icon-btn" id="btn-settings" type="button" title="个人参数设置">设置</button>
+      </div>
+    </header>
+
+    <div id="alert-area"></div>
+    <div id="update-toast-area"></div>
+
+    <section class="capital-bar" id="capital-bar"></section>
+
+    <div class="slot-pills" id="slot-pills"></div>
+
+    <main class="main-content" id="main-content">
+      <div class="card">
+        <div class="card-title">正在加载公开行情与选股数据...</div>
+      </div>
+    </main>
+
+    <footer class="disclaimer">
+      MIT 开源项目 · 本工具仅提供公开行情汇总与量化规则演示，不构成任何证券投资建议，股市有风险，决策需谨慎。
+    </footer>
+
+    <nav class="bottom-nav" id="bottom-nav" aria-label="主导航">
+      <button class="nav-btn active" data-tab="today" type="button">
+        <span class="nav-icon">◎</span><span>今日</span>
+      </button>
+      <button class="nav-btn" data-tab="boards" type="button">
+        <span class="nav-icon">▤</span><span>板块</span>
+      </button>
+      <button class="nav-btn" data-tab="account" type="button">
+        <span class="nav-icon">¥</span><span>账本</span>
+      </button>
+      <button class="nav-btn" data-tab="verify" type="button">
+        <span class="nav-icon">✓</span><span>验证</span>
+      </button>
+    </nav>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-sheet" id="modal-sheet"></div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

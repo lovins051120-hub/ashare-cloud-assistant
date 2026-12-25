@@ -1,0 +1,18 @@
+{
+  "name": "A股开源看盘选股助手",
+  "short_name": "A股看盘",
+  "description": "开源零成本 A 股主板看盘选股与本地自定义本金模拟账助手",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F6F7F9",
+  "theme_color": "#FFFFFF",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
