@@ -3,13 +3,23 @@
  * Handles 0, 1, or N data points safely with zero NaN or external CDN dependencies.
  */
 
+function escXml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 export function renderNavComparisonSvg(navHistory, benchmarkCode = "000001", benchmarkName = "上证指数", options = {}) {
   const dark = Boolean(options.darkMode);
   const bg = dark ? "#181F29" : "#FFFFFF";
   const grid = dark ? "#283241" : "#E5E7EB";
   const text = dark ? "#9CA3AF" : "#6B7280";
+  const textStrong = dark ? "#E5E7EB" : "#374151";
   const lineMain = "#E53935";
   const lineBench = dark ? "#60A5FA" : "#2563EB";
+  const safeBenchName = escXml(benchmarkName);
   const width = 360;
   const height = 168;
   const padL = 42;
@@ -22,9 +32,9 @@ export function renderNavComparisonSvg(navHistory, benchmarkCode = "000001", ben
   const points = Array.isArray(navHistory) ? navHistory : [];
   if (points.length === 0) {
     return `<svg viewBox="0 0 ${width} ${height}" width="100%" height="auto" role="img" aria-label="净值对比图">
-      <rect x="0" y="0" width="${width}" height="${height}" rx="12" fill="${bg}"/>
-      <line x1="${padL}" y1="${padT + plotH / 2}" x2="${width - padR}" y2="${padT + plotH / 2}" stroke="${grid}" stroke-dasharray="4 4"/>
-      <text x="${width / 2}" y="${height / 2 + 4}" text-anchor="middle" fill="${text}" font-size="12">暂无收盘净值记录，首个交易日20:30结算后自动绘制曲线</text>
+      <rect x="1" y="1" width="${width - 2}" height="${height - 2}" rx="12" fill="${bg}" stroke="${grid}" stroke-width="1"/>
+      <text x="${width / 2}" y="${height / 2 - 8}" text-anchor="middle" fill="${textStrong}" font-size="13" font-weight="600">暂无收盘净值曲线</text>
+      <text x="${width / 2}" y="${height / 2 + 14}" text-anchor="middle" fill="${text}" font-size="11">首个交易日 20:30 自动结算后，将绘制策略与${safeBenchName}对比曲线</text>
     </svg>`;
   }
 
@@ -71,7 +81,7 @@ export function renderNavComparisonSvg(navHistory, benchmarkCode = "000001", ben
       ? `<circle cx="${xAt(0).toFixed(1)}" cy="${yAt(lastBench).toFixed(1)}" r="3.5" fill="${lineBench}"/>`
       : `<path d="${toPath(benchVals)}" fill="none" stroke="${lineBench}" stroke-width="1.6" stroke-dasharray="4 3" stroke-linecap="round" stroke-linejoin="round"/>`;
 
-  return `<svg viewBox="0 0 ${width} ${height}" width="100%" height="auto" role="img" aria-label="策略净值与${benchmarkName}对比图">
+  return `<svg viewBox="0 0 ${width} ${height}" width="100%" height="auto" role="img" aria-label="策略净值与${safeBenchName}对比图">
     <rect x="0" y="0" width="${width}" height="${height}" rx="12" fill="${bg}"/>
     <line x1="${padL}" y1="${padT}" x2="${width - padR}" y2="${padT}" stroke="${grid}" stroke-width="0.7"/>
     <line x1="${padL}" y1="${y1.toFixed(1)}" x2="${width - padR}" y2="${y1.toFixed(1)}" stroke="${grid}" stroke-dasharray="3 3" stroke-width="1"/>
@@ -84,10 +94,11 @@ export function renderNavComparisonSvg(navHistory, benchmarkCode = "000001", ben
     <text x="${padL}" y="${height - 8}" text-anchor="start" fill="${text}" font-size="10">${firstDate}</text>
     <text x="${width - padR}" y="${height - 8}" text-anchor="end" fill="${text}" font-size="10">${lastDate}</text>
     <g font-size="10">
-      <rect x="${padL}" y="4" width="10" height="3" rx="1.5" fill="${lineMain}"/>
-      <text x="${padL + 14}" y="9" fill="${text}">策略 ${lastStrat.toFixed(3)}</text>
-      <rect x="${padL + 92}" y="4" width="10" height="3" rx="1.5" fill="${lineBench}"/>
-      <text x="${padL + 106}" y="9" fill="${text}">${benchmarkName} ${lastBench.toFixed(3)}</text>
+      <line x1="${padL}" y1="6" x2="${padL + 12}" y2="6" stroke="${lineMain}" stroke-width="2.2"/>
+      <text x="${padL + 16}" y="9" fill="${text}">策略 ${lastStrat.toFixed(3)}</text>
+      <line x1="${padL + 94}" y1="6" x2="${padL + 106}" y2="6" stroke="${lineBench}" stroke-width="1.8" stroke-dasharray="3 2"/>
+      <text x="${padL + 110}" y="9" fill="${text}">${safeBenchName} ${lastBench.toFixed(3)}</text>
+      <text x="${width - padR}" y="9" text-anchor="end" fill="${text}" font-size="9">灰虚线=1.000起点</text>
     </g>
   </svg>`;
 }

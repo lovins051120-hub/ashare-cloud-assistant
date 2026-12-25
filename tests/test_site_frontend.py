@@ -111,3 +111,34 @@ def test_review_fixes_capital_input_step_and_sw_cache_key_hygiene() -> None:
     # Fix #5: sw.js must check res.ok and strip query params when caching /data/*.json
     assert "res.ok" in sw_js
     assert "url.origin + url.pathname" in sw_js
+
+
+def test_ux_polish_empty_chart_no_dashed_line_guide_sync_meta_and_etf_toggle() -> None:
+    index_html = (SITE_DIR / "index.html").read_text(encoding="utf-8")
+    app_js = (SITE_DIR / "js" / "app.js").read_text(encoding="utf-8")
+    charts_js = (SITE_DIR / "js" / "charts.js").read_text(encoding="utf-8")
+    storage_js = (SITE_DIR / "js" / "storage.js").read_text(encoding="utf-8")
+
+    # 1. Empty 0-point chart must NOT render a dashed horizontal line cutting across text
+    empty_svg = subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            f"import {{ renderNavComparisonSvg }} from {json.dumps((SITE_DIR / 'js' / 'charts.js').resolve().as_uri())}; console.log(renderNavComparisonSvg([], '000001', '上证指数'));",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    ).stdout
+    assert "stroke-dasharray" not in empty_svg
+    assert "暂无收盘净值曲线" in empty_svg
+    assert "灰虚线=1.000起点" in charts_js
+
+    # 2. Onboarding guide button + modal + collapsible card + sync-time hint + ETF toggle
+    assert 'id="btn-guide"' in index_html
+    assert "openGuideModal" in app_js
+    assert "getNextScheduledSlotText" in app_js
+    assert "showEtfPanel" in app_js and "showEtfPanel" in storage_js
+    assert "收盘复盘·次日重点观察主板股" in app_js

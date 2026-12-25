@@ -925,7 +925,7 @@ def run_slot(
             yzt_perf = _safe_degradable(lambda: market_src.fetch_yesterday_zt_performance(target_date, prev_zt_codes=prev_zt_codes or None), {"ok": False, "prev_zt_cnt": None, "prev_zt_avg_pct": None}, "昨涨溢价", degraded_notes)
             ths_board_items, hot_list_hash = _fetch_ths_boards_with_cache_guard(prev_hot_list_hash, degraded_notes)
             margin = _safe_degradable(risk_src.fetch_margin_balance, {"ok": False, "rz_5d_pct": None}, "两融", degraded_notes)
-            _safe_degradable(lambda: risk_src.fetch_lhb_recent(as_of_date=target_date), {}, "龙虎榜", degraded_notes)
+            lhb_by_code = _safe_degradable(lambda: risk_src.fetch_lhb_recent(as_of_date=target_date), {}, "龙虎榜", degraded_notes)
             news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=15), {"items": []}, "快讯", degraded_notes)
             top_news = list((news_res or {}).get("items") or [])
             etf_panel = _safe_degradable(lambda: etf_src.fetch_star_etf_panel(expected_trade_date=target_date, cal=cal), {"ok": False, "items": []}, "科创ETF", degraded_notes)
@@ -990,6 +990,57 @@ def run_slot(
                 degraded_notes.append(f"公开持仓停牌按昨收估值: {','.join(pt_settlement['suspended_codes'])}")
             write_hot_history = True
             save_pt = True
+
+            # Build next-day Main Board watch pool from closing data (degradable so EOD settlement never fails)
+            try:
+                filters_cfg = settings.get("filters") or {}
+                strategy_cfg = settings.get("strategy") or {}
+                s1_after = stage1_filter_candidates(
+                    attack_boards=board_eval["attack_boards"],
+                    constituents_by_board=drilled_constituents,
+                    total_equity=None,
+                    account_cfg=account_cfg,
+                    filters_cfg=filters_cfg,
+                    quote_time_bj=data_time,
+                    is_closed=True,
+                    top_n=20,
+                )
+                if s1_after:
+                    klines_after: dict[str, list[dict[str, Any]]] = {}
+                    kline_failed_after: list[str] = []
+                    for cand in s1_after:
+                        c_code = str(cand["code"])
+                        try:
+                            klines_after[c_code] = market_src.fetch_daily_kline(c_code, limit=65, fqt=1)
+                        except Exception:  # noqa: BLE001
+                            kline_failed_after.append(c_code)
+                    risk_after = risk_src.screen_stocks_risk(
+                        sorted({str(c["code"]) for c in s1_after}),
+                        as_of_date=target_date,
+                        ann_lookback_days=int(filters_cfg.get("risk_lookback_days", 30)),
+                        unlock_lookahead_days=int(filters_cfg.get("unlock_lookahead_days", 30)),
+                        unlock_min_free_ratio=float(filters_cfg.get("unlock_min_free_ratio", 0.02)),
+                        preloss_lookback_days=int(filters_cfg.get("preloss_lookback_days", 180)),
+                    )
+                    s2_after = stage2_screen_and_rank(
+                        stage1_candidates=s1_after,
+                        klines_by_code=klines_after,
+                        kline_failed_codes=kline_failed_after,
+                        risk_results=risk_after["results"],
+                        lhb_by_code=lhb_by_code or {},
+                        target_trade_date=target_date,
+                        filters_cfg=filters_cfg,
+                        cal=cal,
+                        max_picks=15,
+                    )
+                    public_candidates = prepare_public_candidates(
+                        scored_candidates=s2_after["all_scored"],
+                        strategy_cfg=strategy_cfg,
+                        target_trade_date=target_date,
+                        limit=15,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                degraded_notes.append(f"盘后次日观察池筛选降级: {type(exc).__name__}")
 
             boards_map = _compact_boards_map(board_eval["board_lookup"])
             eod_settlement_payload = {

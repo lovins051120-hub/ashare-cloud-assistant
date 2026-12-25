@@ -26,9 +26,63 @@ const state = {
   selectedHistoryDoc: null,
   hasUnreadUpdate: false,
   pendingRefreshBanner: false,
+  refreshNotice: "",
   catchupNotice: "",
+  guideDismissed: st.isGuideDismissed(),
   lastSeenUpdatedAt: st.getLastSeenUpdatedAt(),
 };
+
+function getBeijingNowParts(now = new Date()) {
+  const bj = new Date(now.getTime() + 8 * 3600 * 1000);
+  return {
+    dayOfWeek: bj.getUTCDay(), // 0=Sun, 6=Sat
+    hhmm: bj.getUTCHours() * 100 + bj.getUTCMinutes(),
+  };
+}
+
+function getNextScheduledSlotText(now = new Date()) {
+  const { dayOfWeek, hhmm } = getBeijingNowParts(now);
+  if (dayOfWeek === 6) return "周日 20:00";
+  if (dayOfWeek === 0) return hhmm < 2000 ? "今晚 20:00" : "周一 08:30";
+  if (hhmm < 830) return "08:30 盘前";
+  if (hhmm < 926) return "09:26 竞价";
+  if (hhmm < 1135) return "11:35 午间";
+  if (hhmm < 1430) return "14:30 尾盘";
+  if (hhmm < 2030) return "20:30 收盘";
+  return dayOfWeek === 5 ? "周日 20:00" : "次日 08:30";
+}
+
+function formatRelativeAge(updatedAtBj, now = new Date()) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/.exec(String(updatedAtBj || ""));
+  if (!m) return "";
+  const tsMs = Date.UTC(
+    Number(m[1]),
+    Number(m[2]) - 1,
+    Number(m[3]),
+    Number(m[4]) - 8,
+    Number(m[5]),
+    Number(m[6] || 0)
+  );
+  const diffMin = Math.floor((now.getTime() - tsMs) / 60000);
+  if (diffMin < 1) return "刚刚";
+  if (diffMin < 60) return `${diffMin}分钟前`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}小时前`;
+  return `${Math.floor(diffHr / 24)}天前`;
+}
+
+function updateTopbarMetaText() {
+  const metaEl = document.getElementById("topbar-meta");
+  if (!metaEl || !state.manifest) return;
+  const rawTs = String(state.manifest.updated_at_bj || "");
+  const shortTs = rawTs ? rawTs.slice(5, 16) : "--";
+  const age = formatRelativeAge(rawTs);
+  if (state.manifest.latest_status === "error") {
+    metaEl.textContent = `数据异常 · ${shortTs}${age ? `(${age})` : ""}`;
+    return;
+  }
+  metaEl.textContent = `节点更新 ${shortTs}${age ? `(${age})` : ""} · 下次 ${getNextScheduledSlotText()}`;
+}
 
 function esc(raw) {
   return String(raw ?? "")
@@ -180,11 +234,7 @@ function closeModal() {
 }
 
 function renderTopBars() {
-  const metaEl = document.getElementById("topbar-meta");
-  if (state.manifest) {
-    const statusTxt = state.manifest.latest_status === "error" ? "数据异常" : "已同步";
-    metaEl.textContent = `${state.manifest.updated_at_bj || "--"} · ${statusTxt}`;
-  }
+  updateTopbarMetaText();
 
   // Pinned Alert Banner ([异常] error card / personal >15% drawdown pause / calendar renewal)
   const alerts = [];
@@ -207,12 +257,16 @@ function renderTopBars() {
   }
   document.getElementById("alert-area").innerHTML = alerts.join("");
 
-  document.getElementById("update-toast-area").innerHTML = state.pendingRefreshBanner
-    ? `<div class="update-toast">
+  let toastHtml = "";
+  if (state.pendingRefreshBanner) {
+    toastHtml = `<div class="update-toast">
          <span>发现新交易节点推送</span>
          <button class="btn btn-accent btn-sm" id="btn-apply-refresh" type="button">立即刷新</button>
-       </div>`
-    : "";
+       </div>`;
+  } else if (state.refreshNotice) {
+    toastHtml = `<div class="update-toast"><span>${esc(state.refreshNotice)}</span></div>`;
+  }
+  document.getElementById("update-toast-area").innerHTML = toastHtml;
 
   // Sticky Capital Bar
   const capBar = document.getElementById("capital-bar");
@@ -429,26 +483,95 @@ function renderTodayTab() {
     </div>`;
   }
 
-  // Independent STAR ETF reference panel
+  // Watchlist preview on midday / afterhours right on Today tab so users see Main Board picks immediately
+  let watchPreviewHtml = "";
+  if (card.slot === "midday" || card.slot === "afterhours") {
+    const list = evalRes.affordableTop5 || [];
+    const titleLabel =
+      card.slot === "midday"
+        ? "午间主板前排观察池（11:35只看不下单）"
+        : "收盘复盘·次日重点观察主板股";
+    const tipLabel =
+      card.slot === "midday"
+        ? "午间先看最强板块的沪深主板（60/00）前排股，真正买不买等 14:30 尾盘确认。"
+        : "按今日收盘价筛出的下个交易日重点观察池（非盘中买单），明早看竞价、14:30 尾盘再确认是否出手。";
+    watchPreviewHtml = `<div class="card">
+      <div class="card-header">
+        <span class="card-title">${titleLabel}</span>
+        <span class="badge badge-blue">${evalRes.hasAccount ? "已按本金滤除买不起一手" : "仅60/00主板"}</span>
+      </div>
+      ${
+        list.length === 0
+          ? `<div class="muted">${evalRes.hasAccount ? "当前暂无你本金买得起一手且达标的沪深主板前排股，先观望。" : "今日暂无同时达标的沪深主板候选股，先观望。"}</div>`
+          : list
+              .map(
+                (c, idx) => `<div class="signal-item">
+                  <div class="signal-top">
+                    <strong>${idx + 1}. ${esc(c.name)} (${esc(c.code)}) · ${esc(c.board_name)}</strong>
+                    <span class="badge ${c.qualifies_public_rules ? "badge-red" : "badge-warn"}">得分 ${Number(c.score || 0).toFixed(0)}</span>
+                  </div>
+                  <div class="signal-grid num">
+                    <div>参考价：<strong>${Number(c.ref_price || c.price || 0).toFixed(2)}</strong></div>
+                    <div>追高上限：${Number(c.max_buy_price || 0).toFixed(2)}</div>
+                    <div>参考止损：<span class="down">${Number(c.stop_loss || 0).toFixed(2)}</span></div>
+                    <div>参考止盈：<span class="up">${Number(c.take_profit || 0).toFixed(2)}</span></div>
+                  </div>
+                  <div class="signal-foot">${esc(c.reason || "")}</div>
+                </div>`
+              )
+              .join("")
+      }
+      <div class="signal-foot">${tipLabel}${!evalRes.hasAccount ? " 在顶部填好你的本金后，会自动帮你筛掉买不起一手的高价股。" : ""}</div>
+    </div>`;
+  }
+
+  // Independent STAR ETF reference panel (hide empty card on news-only slots or when user disabled in settings)
   const etfs = card.etf_panel?.ok ? card.etf_panel.items || [] : [];
-  const etfHtml = `<div class="card">
-    <div class="card-header">
-      <span class="card-title">科创ETF参考</span>
-      <span class="badge">独立小栏，不顶替个股</span>
-    </div>
-    ${
-      etfs.length === 0
-        ? `<div class="muted">本时段科创ETF行情暂缺</div>`
-        : etfs
-            .map(
-              it => `<div class="list-row num">
-                <div><strong>${esc(it.name)}</strong> <span class="muted">${esc(it.code)}</span></div>
-                <div>${Number(it.price).toFixed(3)} <strong class="${pctClass(it.pct_chg)}">${fmtPct(it.pct_chg)}</strong> <span class="muted">${Number(it.amount_yi).toFixed(1)}亿</span></div>
-              </div>`
-            )
-            .join("")
-    }
-  </div>`;
+  const shouldShowEtf =
+    state.settings.showEtfPanel !== false &&
+    (etfs.length > 0 || (card.slot !== "weekend" && card.slot !== "premarket"));
+  const etfHtml = shouldShowEtf
+    ? `<div class="card">
+        <div class="card-header">
+          <span class="card-title">科创ETF风向参考</span>
+          <span class="badge">独立小栏，不顶替主板个股</span>
+        </div>
+        ${
+          etfs.length === 0
+            ? `<div class="muted">本时段科创ETF行情暂缺</div>`
+            : etfs
+                .map(
+                  it => `<div class="list-row num">
+                    <div><strong>${esc(it.name)}</strong> <span class="muted">${esc(it.code)}</span></div>
+                    <div>${Number(it.price).toFixed(3)} <strong class="${pctClass(it.pct_chg)}">${fmtPct(it.pct_chg)}</strong> <span class="muted">${Number(it.amount_yi).toFixed(1)}亿</span></div>
+                  </div>`
+                )
+                .join("")
+        }
+        <div class="signal-foot">仅用于观察科技线大势强弱（含科创半导体588170），不想看可在右上角“设置”关闭。</div>
+      </div>`
+    : "";
+
+  // First-time onboarding quick guide card
+  const guideHtml = !state.guideDismissed
+    ? `<div class="card guide-card">
+        <div class="card-header">
+          <span class="card-title">新手 3 步怎么用？</span>
+          <button class="btn btn-ghost btn-sm" id="btn-dismiss-guide" type="button">知道了，收起</button>
+        </div>
+        <div class="guide-step"><strong>1. 先在顶部填本金</strong>：只保存在你自己手机，填完自动去掉买不起一手的高价股并算好买几百股。</div>
+        <div class="guide-step"><strong>2. 按节点看盘，不用盯盘</strong>：每天只在 <strong>08:30 / 09:26 / 11:35 / 14:30 / 20:30</strong>（及周日 20:00）自动更新，顶部时间是“上次云端抓取时间”，不是秒表。</div>
+        <div class="guide-step"><strong>3. 14:30 尾盘最关键</strong>：写“今天不买”就管住手；出买点就按股数/参考价/止损/止盈去你自己的券商 App 挂条件单，晚上 20:30 自动结算模拟账。</div>
+        <div class="signal-actions">
+          <button class="btn btn-accent btn-sm" id="btn-open-full-guide" type="button">查看完整使用说明</button>
+        </div>
+      </div>`
+    : "";
+
+  const nonScreeningHint =
+    card.slot === "weekend" || card.slot === "premarket" || card.slot === "auction"
+      ? `<div class="signal-foot">提示：本节点只梳理消息/竞价，沪深主板选股池会在交易日 11:35 午间、14:30 尾盘和 20:30 收盘自动更新。</div>`
+      : "";
 
   // Top 6 news
   const news = card.top_news || [];
@@ -464,6 +587,7 @@ function renderTodayTab() {
   </div>`;
 
   return `
+    ${guideHtml}
     <div class="card">
       <div class="card-header">
         <div>
@@ -475,9 +599,11 @@ function renderTodayTab() {
       <div class="hero-headline">${esc(heroTitle)}</div>
       <div>${esc(heroLine)}</div>
       ${metricsHtml}
+      ${nonScreeningHint}
     </div>
     ${sellHtml}
     ${buyHtml}
+    ${watchPreviewHtml}
     ${auctionHtml}
     ${etfHtml}
     ${newsHtml}
@@ -744,6 +870,24 @@ function renderAll() {
   });
 }
 
+function openGuideModal() {
+  openModal(`
+    <div class="card-header"><span class="card-title">A股开源看盘助手 · 使用说明</span><button class="icon-btn" id="modal-close" type="button">关闭</button></div>
+    <div class="guide-step"><strong>一、这工具是怎么更新的？（为什么时间不是每秒跳）</strong><br/>这不是每秒闪动的行情软件，而是云端机器人每天按 <strong>6 个固定节点</strong>（北京时间 08:30 盘前、09:26 竞价、11:35 午间、14:30 尾盘、20:30 收盘总结，以及周日 20:00 周末要闻）自动拉数据、算规则并推到页面。顶部显示的是“最近一次云端抓取时间”和“下次自动更新时间”。</div>
+    <div class="guide-step"><strong>二、实操 4 步走</strong><br/>
+      1. <strong>顶部填本金</strong>：填你准备拿来炒股的金额（只存在你手机本地浏览器，绝不上传），点“确认重算”。<br/>
+      2. <strong>右上角调参数</strong>：点“设置”可改券商佣金、是否“免5”、最多持仓 1 只还是 2 只、对标哪个大盘指数，以及是否显示科创ETF参考栏。<br/>
+      3. <strong>14:30 尾盘看结论</strong>：若写“今天不买”就空仓别手痒；若出现买入建议，照着给出的<strong>股数、参考价、止损价、止盈价</strong>去你自己的券商 App 挂条件单。<br/>
+      4. <strong>一键模拟记账</strong>：点建议下的“+ 记入我的模拟账”，晚上 20:30 收盘后系统会自动按真实成交规则结算你的模拟盈亏和净值（回撤超 15% 自动熔断停买）。</div>
+    <div class="guide-step"><strong>三、底部 4 个页面分别看什么</strong><br/>
+      · <strong>今日</strong>：当前时段结论、大盘情绪分、尾盘买卖建议 / 盘后观察股与快讯。<br/>
+      · <strong>板块</strong>：当天热门板块处于“刚启动 / 走强 / 过热 / 退潮”哪个阶段，以及差什么条件没入选的主板观察股。<br/>
+      · <strong>账本</strong>：你自己的本地模拟持仓、止损止盈线、交易流水、追加/转出本金与 JSON 导出备份。<br/>
+      · <strong>验证</strong>：公开策略长期单位净值曲线（对比 5 大指数）与近 60 天历史回看。跑满 180 天且 ≥120 个交易日前会始终标注【未验证】。</div>
+    <div class="guide-step"><strong>四、选股硬边界</strong><br/>只选沪深主板（60、00 开头），绝不推创业板(30)、科创板(68)、北交所；自动剔除 ST、次新(&lt;60交易日)、停牌、低成交、近期减持/解禁/立案/预亏股。科创ETF栏仅为观察科技风向参考，绝不顶替个股。</div>
+  `);
+}
+
 function openSettingsModal() {
   const s = state.settings;
   const benchMeta = state.manifest?.benchmarks_meta || {};
@@ -770,6 +914,9 @@ function openSettingsModal() {
           <option value="1" ${s.maxPositions === 1 ? "selected" : ""}>最多 1 只（单仓集中）</option>
         </select>
       </div>
+      <div class="field">
+        <label class="row-inline"><input name="showEtfPanel" type="checkbox" style="width:auto;" ${s.showEtfPanel !== false ? "checked" : ""} /> <span>在“今日”页显示科创ETF风向小栏（不顶替主板个股）</span></label>
+      </div>
       <button class="btn btn-primary" style="width:100%;" type="submit">保存并立刻重算</button>
     </form>
   `);
@@ -795,7 +942,25 @@ function openManualBuyModal(prefill = {}) {
 }
 
 function wireEvents() {
-  document.getElementById("btn-refresh").addEventListener("click", () => loadAllData({ markSeen: true }));
+  document.getElementById("btn-guide")?.addEventListener("click", openGuideModal);
+  document.getElementById("btn-refresh").addEventListener("click", async () => {
+    const btn = document.getElementById("btn-refresh");
+    if (btn) btn.textContent = "同步中";
+    try {
+      await loadAllData({ markSeen: true });
+      const ts = String(state.manifest?.updated_at_bj || "").slice(5, 16) || "--";
+      state.refreshNotice = `已同步最新云端节点（${ts}），页面按每日6个交易节点自动更新`;
+      renderTopBars();
+      setTimeout(() => {
+        state.refreshNotice = "";
+        renderTopBars();
+      }, 4500);
+    } catch (err) {
+      alert(`刷新失败：${err.message}`);
+    } finally {
+      if (btn) btn.textContent = "刷新";
+    }
+  });
   document.getElementById("btn-theme").addEventListener("click", () => {
     state.settings.theme = state.settings.theme === "dark" ? "light" : "dark";
     st.saveUserSettings(null, state.settings);
@@ -821,6 +986,16 @@ function wireEvents() {
     const target = e.target;
     if (target.id === "modal-close" || target.id === "modal-backdrop") {
       closeModal();
+      return;
+    }
+    if (target.id === "btn-dismiss-guide") {
+      state.guideDismissed = true;
+      st.setGuideDismissed(null, true);
+      renderAll();
+      return;
+    }
+    if (target.id === "btn-open-full-guide") {
+      openGuideModal();
       return;
     }
     if (target.id === "btn-apply-refresh") {
@@ -1109,6 +1284,7 @@ function wireEvents() {
         commissionRate: Math.max(0, Number(fd.get("commissionRate") || 0.0005)),
         commissionMin: fd.get("free5") ? 0 : 5.0,
         maxPositions: Number(fd.get("maxPositions")) === 1 ? 1 : 2,
+        showEtfPanel: Boolean(fd.get("showEtfPanel")),
       };
       st.saveUserSettings(null, state.settings);
       closeModal();
@@ -1178,3 +1354,4 @@ loadAllData({ markSeen: true }).catch(err => {
   document.getElementById("main-content").innerHTML = `<div class="card"><div class="card-title up">数据加载失败</div><div class="signal-foot">${esc(err.message)}</div></div>`;
 });
 setInterval(pollForUpdates, 90000);
+setInterval(updateTopbarMetaText, 30000);

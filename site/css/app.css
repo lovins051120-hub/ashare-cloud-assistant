@@ -88,7 +88,8 @@ html, body {
 .topbar-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+  flex-shrink: 0;
 }
 
 .icon-btn {
@@ -96,11 +97,27 @@ html, body {
   background: var(--surface-alt);
   color: var(--text);
   border-radius: 10px;
-  padding: 6px 9px;
+  padding: 5px 8px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  min-height: 34px;
+  min-height: 32px;
+  white-space: nowrap;
+}
+
+.guide-card {
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+}
+
+.guide-step {
+  font-size: 13px;
+  line-height: 1.55;
+  margin-top: 6px;
+}
+
+.guide-step strong {
+  color: var(--text);
 }
 
 .alert-banner {

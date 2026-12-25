@@ -7,6 +7,7 @@ export const STORAGE_KEYS = Object.freeze({
   SETTINGS: "ashare_oss_user_settings_v1",
   ACCOUNT: "ashare_oss_local_account_v1",
   LAST_SEEN: "ashare_oss_last_seen_updated_v1",
+  GUIDE_DISMISSED: "ashare_oss_guide_dismissed_v1",
 });
 
 export const DEFAULT_USER_SETTINGS = Object.freeze({
@@ -16,6 +17,7 @@ export const DEFAULT_USER_SETTINGS = Object.freeze({
   commissionRate: 0.0005,
   commissionMin: 5.0,
   maxPositions: 2,
+  showEtfPanel: true,
 });
 
 function getStore(storage) {
@@ -51,6 +53,7 @@ export function sanitizeSettings(parsed) {
     commissionRate: rate,
     commissionMin: minFee,
     maxPositions: parsed.maxPositions === 1 ? 1 : 2,
+    showEtfPanel: parsed.showEtfPanel !== false,
   };
 }
 
@@ -205,4 +208,20 @@ export function setLastSeenUpdatedAt(storage, ts) {
   const store = getStore(storage);
   if (!store) return;
   store.setItem(STORAGE_KEYS.LAST_SEEN, String(ts || ""));
+}
+
+export function isGuideDismissed(storage) {
+  const store = getStore(storage);
+  if (!store) return false;
+  try {
+    return store.getItem(STORAGE_KEYS.GUIDE_DISMISSED) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function setGuideDismissed(storage, dismissed) {
+  const store = getStore(storage);
+  if (!store) return;
+  store.setItem(STORAGE_KEYS.GUIDE_DISMISSED, dismissed ? "1" : "0");
 }
