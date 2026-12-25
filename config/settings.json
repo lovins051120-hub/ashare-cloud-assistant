@@ -30,7 +30,22 @@
     "min_stock_score": 72,
     "stop_loss_min_pct": 0.03,
     "stop_loss_max_pct": 0.07,
-    "take_profit_pct": 0.08
+    "take_profit_pct": 0.08,
+    "midday": {
+      "enabled": true,
+      "sentiment_buy_min": 58,
+      "sentiment_buy_max": 82,
+      "sentiment_buy_min_if_no_zb": 65,
+      "max_zb_rate": 0.35,
+      "min_vol_ratio_20d": 0.90,
+      "min_stock_score": 76,
+      "min_pct_chg": 1.5,
+      "max_pullback_from_high": 0.025,
+      "min_close_loc": 0.55,
+      "min_vwap_dev": -0.003,
+      "max_open_pct_if_red_candle": 0.04,
+      "min_open_ratio": 0.995
+    }
   },
   "slots": {
     "premarket": {
@@ -46,6 +61,9 @@
     },
     "midday": {
       "enabled": true,
+      "forbid_before_bj": "11:30:10",
+      "buy_cutoff_bj": "12:55:00",
+      "sell_cutoff_bj": "13:05:00",
       "delay_after_bj": "12:55:00"
     },
     "close_decision": {

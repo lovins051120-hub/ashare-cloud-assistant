@@ -12,6 +12,8 @@ from ashare.engine.screener import (
     calc_buy_fee,
     calc_min_economic_amount,
     calc_sell_fee,
+    evaluate_midday_market_gates,
+    is_midday_retreat_sell_confirmed,
     roundtrip_fee_pct,
 )
 from ashare.sources.market import calc_limit_prices, round_half_up
@@ -1251,13 +1253,24 @@ def set_public_pending_orders(
     orders: list[dict[str, Any]],
     *,
     target_trade_date: str,
+    source_slot: str = "close_decision",
 ) -> None:
-    kept = [o for o in (state.get("pending_orders") or []) if str(o.get("trade_date", "")) != target_trade_date]
-    kept.extend(dict(o) for o in orders)
+    kept = [
+        o
+        for o in (state.get("pending_orders") or [])
+        if not (
+            str(o.get("trade_date", "")) == target_trade_date
+            and str(o.get("source_slot") or "close_decision") == source_slot
+        )
+    ]
+    for o in orders:
+        rec = dict(o)
+        rec.setdefault("source_slot", source_slot)
+        kept.append(rec)
     state["pending_orders"] = kept
     state["as_of_date"] = target_trade_date
-    state["last_slot"] = "close_decision"
-    state["last_run_id"] = f"{target_trade_date}:close_decision"
+    state["last_slot"] = source_slot
+    state["last_run_id"] = f"{target_trade_date}:{source_slot}"
 
 
 def _apply_public_corporate_actions(
@@ -1358,14 +1371,16 @@ def select_public_track_orders(
     account_cfg: Mapping[str, Any],
     settings_cfg: Mapping[str, Any],
     force: bool = False,
+    slot: str = "close_decision",
 ) -> dict[str, Any]:
-    """Select 14:30 SELL & BUY orders for capital-agnostic public_track (strictly capped to Top 5)."""
+    """Select 11:35 midday or 14:30 close_decision SELL & BUY orders for capital-agnostic public_track (Top 5 cap)."""
+    is_midday = slot == "midday"
     strategy_cfg = settings_cfg.get("strategy") or {}
     site_cfg = settings_cfg.get("site") or {}
     filters_cfg = settings_cfg.get("filters") or {}
-    slot_cfg = (settings_cfg.get("slots") or {}).get("close_decision") or {}
-    buy_cutoff = str(slot_cfg.get("buy_cutoff_bj") or "14:45:00")
-    sell_cutoff = str(slot_cfg.get("sell_cutoff_bj") or "14:54:00")
+    slot_cfg = (settings_cfg.get("slots") or {}).get(slot) or {}
+    buy_cutoff = str(slot_cfg.get("buy_cutoff_bj") or ("12:55:00" if is_midday else "14:45:00"))
+    sell_cutoff = str(slot_cfg.get("sell_cutoff_bj") or ("13:05:00" if is_midday else "14:54:00"))
     buy_cutoff_hit = (not force) and (str(now_time_bj).strip()[:8] > buy_cutoff)
     sell_cutoff_hit = (not force) and (str(now_time_bj).strip()[:8] > sell_cutoff)
 
@@ -1375,6 +1390,15 @@ def select_public_track_orders(
     max_dd_pct = float((account_cfg.get("risk") or {}).get("max_drawdown_pause_pct", 0.15))
 
     positions = list(state.get("positions") or [])
+    other_pending = [
+        o
+        for o in (state.get("pending_orders") or [])
+        if str(o.get("trade_date", "")) == target_trade_date
+        and str(o.get("source_slot") or "close_decision") != slot
+    ]
+    pending_sell_codes = {str(o["code"]) for o in other_pending if str(o.get("side", "")).upper() == "SELL"}
+    pending_buy_orders = [o for o in other_pending if str(o.get("side", "")).upper() == "BUY"]
+
     cash_w = float(state.get("cash_weight", 1.0))
     peak_nav = float(state.get("peak_unit_nav", 1.0))
 
@@ -1387,7 +1411,7 @@ def select_public_track_orders(
         live_px = float(pos.get("last_close") or pos["avg_cost"]) if suspended else float(q.get("price") or pos.get("last_close") or pos["avg_cost"])
         live_mv_w += float(pos.get("weight_shares") or 0.0) * live_px
 
-        if not pos.get("sellable") or suspended or sell_cutoff_hit:
+        if not pos.get("sellable") or suspended or sell_cutoff_hit or code in pending_sell_codes:
             continue
         stop_loss = float(pos.get("stop_loss") or 0.0)
         take_profit = float(pos.get("take_profit") or 0.0)
@@ -1403,16 +1427,21 @@ def select_public_track_orders(
             bk = str(pos.get("board_code") or "").strip()
             if bk and bk in board_lookup:
                 binfo = board_lookup[bk]
-                if binfo.get("stage") == "退潮":
-                    sell_reason = f"所属板块{binfo['board_name']}转入退潮"
-                elif not binfo.get("in_top20", True) and float(binfo.get("excess_pct", 0.0)) < -0.5:
-                    sell_reason = f"所属板块{binfo['board_name']}跌出前20且跑输大盘{binfo['excess_pct']:.1f}%"
+                board_weak = binfo.get("stage") == "退潮" or (
+                    not binfo.get("in_top20", True) and float(binfo.get("excess_pct", 0.0)) < -0.5
+                )
+                if board_weak and (not is_midday or is_midday_retreat_sell_confirmed(q)):
+                    if binfo.get("stage") == "退潮":
+                        sell_reason = f"所属板块{binfo['board_name']}转入退潮" + ("且个股走弱" if is_midday else "")
+                    else:
+                        sell_reason = f"所属板块{binfo['board_name']}跌出前20且跑输大盘{binfo['excess_pct']:.1f}%"
 
         if sell_reason:
             sell_signals.append(
                 {
                     "order_id": f"{target_trade_date}:SELL:{code}",
                     "trade_date": target_trade_date,
+                    "source_slot": slot,
                     "signal_time_bj": now_time_bj,
                     "side": "SELL",
                     "action_label": action_label,
@@ -1436,29 +1465,41 @@ def select_public_track_orders(
     live_dd = max(0.0, (eff_peak - live_nav) / eff_peak) if eff_peak > 0 else 0.0
     live_buy_paused = bool(state.get("buy_paused", False)) or (live_dd > max_dd_pct)
 
-    sent_score = sentiment.get("score")
-    sent_min = float(strategy_cfg.get("sentiment_buy_min", 45))
-    sent_max = float(strategy_cfg.get("sentiment_buy_max", 82))
-    slots_left = max(max_positions - len(positions), 0)
+    slots_left = max(max_positions - len(positions) - len(pending_buy_orders), 0)
+    reserved_w = sum(live_nav * float(o.get("slot_weight") or slot_weight) for o in pending_buy_orders)
+    available_cash_w = max(0.0, cash_w - reserved_w)
 
     blocked: list[str] = []
     if live_buy_paused:
         blocked.append(f"公开验证账回撤{live_dd*100:.1f}%超15%熔断")
     if slots_left <= 0:
-        blocked.append(f"公开验证账已满仓({len(positions)}/{max_positions}只)")
+        blocked.append(f"公开验证账已满仓({len(positions) + len(pending_buy_orders)}/{max_positions}只)")
     if buy_cutoff_hit:
-        blocked.append(f"已超过尾盘买入截止线({buy_cutoff})")
-    if sent_score is None or not (sent_min <= float(sent_score) <= sent_max):
-        blocked.append(f"大盘情绪{sent_score}不在开仓区间[{sent_min:.0f}, {sent_max:.0f}]")
+        blocked.append(f"已超过{'午盘' if is_midday else '尾盘'}买入截止线({buy_cutoff})")
 
-    held_codes = {str(p["code"]) for p in positions}
-    occupied_boards = {str(p.get("board_code") or "").strip() for p in positions if str(p.get("board_code") or "").strip()}
+    if is_midday:
+        mg = evaluate_midday_market_gates(sentiment, strategy_cfg)
+        if not mg["market_ok"]:
+            blocked.extend(mg["blocked_reasons"])
+    else:
+        sent_score = sentiment.get("score")
+        sent_min = float(strategy_cfg.get("sentiment_buy_min", 45))
+        sent_max = float(strategy_cfg.get("sentiment_buy_max", 82))
+        if sent_score is None or not (sent_min <= float(sent_score) <= sent_max):
+            blocked.append(f"大盘情绪{sent_score}不在开仓区间[{sent_min:.0f}, {sent_max:.0f}]")
+
+    held_codes = {str(p["code"]) for p in positions} | {str(o["code"]) for o in pending_buy_orders}
+    occupied_boards = {
+        str(p.get("board_code") or "").strip() for p in positions if str(p.get("board_code") or "").strip()
+    } | {
+        str(o.get("board_code") or "").strip() for o in pending_buy_orders if str(o.get("board_code") or "").strip()
+    }
     buy_signals: list[dict[str, Any]] = []
 
-    if not blocked and slots_left > 0:
+    if not blocked and slots_left > 0 and available_cash_w > 1e-4:
         # Strictly cap candidate pool to Top 5 (pick_count_max)
         for cand in public_candidates[:pick_cap]:
-            if len(buy_signals) >= slots_left:
+            if len(buy_signals) >= slots_left or available_cash_w <= 1e-4:
                 break
             code = str(cand["code"])
             bk = str(cand.get("board_code") or "").strip()
@@ -1470,6 +1511,7 @@ def select_public_track_orders(
                 {
                     "order_id": f"{target_trade_date}:BUY:{code}",
                     "trade_date": target_trade_date,
+                    "source_slot": slot,
                     "signal_time_bj": now_time_bj,
                     "side": "BUY",
                     "code": code,
@@ -1487,6 +1529,7 @@ def select_public_track_orders(
                     "reason": str(cand.get("reason") or ""),
                 }
             )
+            available_cash_w = max(0.0, available_cash_w - live_nav * slot_weight)
             if bk:
                 occupied_boards.add(bk)
 
@@ -1569,7 +1612,12 @@ def settle_public_verification_track(
     trades_today.extend(div_rows)
 
     pending_orders = list(state.get("pending_orders") or [])
-    pending_sell_by_code = {str(o["code"]): o for o in pending_orders if str(o.get("side", "")).upper() == "SELL"}
+    pending_sell_by_code: dict[str, dict[str, Any]] = {}
+    for o in sorted(
+        (x for x in pending_orders if str(x.get("side", "")).upper() == "SELL"),
+        key=lambda x: 0 if str(x.get("source_slot") or "close_decision") == "midday" else 1,
+    ):
+        pending_sell_by_code.setdefault(str(o["code"]), o)
 
     # 1. Settle SELLs strictly before BUYs
     remaining_positions: list[dict[str, Any]] = []
@@ -1632,13 +1680,14 @@ def settle_public_verification_track(
                 trigger_source = "take_profit"
                 sell_reason = f"盘中最高{high_p:.2f}触及止盈价{take_profit:.2f}"
             elif sell_order is not None:
+                sell_slot = str(sell_order.get("source_slot") or "close_decision")
                 if closed_limit_down:
                     pos["pending_sell_rollover"] = True
-                    pos["rollover_reason"] = str(sell_order.get("reason") or "14:30卖出挂单因收盘封死跌停顺延")
+                    pos["rollover_reason"] = str(sell_order.get("reason") or f"{'11:35午盘' if sell_slot == 'midday' else '14:30尾盘'}卖出挂单因收盘封死跌停顺延")
                 else:
                     raw_sell_price = float(sell_order["ref_price"])
-                    trigger_source = "close_decision"
-                    sell_reason = str(sell_order.get("reason") or "14:30尾盘信号卖出")
+                    trigger_source = sell_slot
+                    sell_reason = str(sell_order.get("reason") or f"{'11:35午盘' if sell_slot == 'midday' else '14:30尾盘'}信号卖出")
 
         if raw_sell_price is not None:
             slipped = round_half_up(raw_sell_price * (1.0 - slip), 2)
@@ -1689,7 +1738,11 @@ def settle_public_verification_track(
 
     buy_orders = sorted(
         same_day_buys,
-        key=lambda o: (-float(o.get("score", 0.0)), str(o.get("code", ""))),
+        key=lambda o: (
+            0 if str(o.get("source_slot") or "close_decision") == "midday" else 1,
+            -float(o.get("score", 0.0)),
+            str(o.get("code", "")),
+        ),
     )
     pre_buy_nav = float(state["cash_weight"]) + sum(
         float(p["weight_shares"]) * float(p["last_close"]) for p in state["positions"]
@@ -1697,6 +1750,7 @@ def settle_public_verification_track(
 
     for order in buy_orders:
         code = str(order["code"])
+        order_slot = str(order.get("source_slot") or "close_decision")
         if len(state["positions"]) >= max_positions:
             voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": "公开验证账已满仓"})
             continue
@@ -1709,20 +1763,27 @@ def settle_public_verification_track(
             continue
 
         close_p = float(bar["close"])
+        low_p = float(bar.get("low") or close_p)
         prev_close = float(bar.get("prev_close") or order["ref_price"])
         limit_down, limit_up = calc_limit_prices(prev_close, code, is_st=False, trade_date=target_trade_date, st_change_date=st_change_date)
         max_buy_price = float(order.get("max_buy_price") or 0.0)
         order_ma5 = float(order.get("ma5") or 0.0)
 
-        if limit_up > 0 and (code in zt_set) and close_p >= limit_up - 1e-6:
-            voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": "收盘封死涨停买不进"})
-            continue
-        if max_buy_price > 0 and close_p > max_buy_price + 1e-6:
-            voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": f"收盘{close_p:.2f}超追高上限{max_buy_price:.2f}"})
-            continue
-        if order_ma5 > 0 and close_p < order_ma5 - 1e-6:
-            voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": f"收盘{close_p:.2f}跌破5日线{order_ma5:.2f}"})
-            continue
+        if order_slot == "midday":
+            # Anti-lookahead: 13:00 midday orders already filled in afternoon; NEVER void on afternoon drop below ma5!
+            if limit_up > 0 and (code in zt_set) and low_p >= limit_up - 1e-6:
+                voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": "全天一字涨停买不进"})
+                continue
+        else:
+            if limit_up > 0 and (code in zt_set) and close_p >= limit_up - 1e-6:
+                voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": "收盘封死涨停买不进"})
+                continue
+            if max_buy_price > 0 and close_p > max_buy_price + 1e-6:
+                voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": f"收盘{close_p:.2f}超追高上限{max_buy_price:.2f}"})
+                continue
+            if order_ma5 > 0 and close_p < order_ma5 - 1e-6:
+                voided_orders.append({"order_id": order.get("order_id"), "code": code, "reason": f"收盘{close_p:.2f}跌破5日线{order_ma5:.2f}"})
+                continue
 
         raw_buy_price = float(order["ref_price"])
         exec_price = round_half_up(raw_buy_price * (1.0 + slip), 2)
@@ -1769,8 +1830,8 @@ def settle_public_verification_track(
                 "exec_price": exec_price,
                 "fee_rate_pct": round(buy_fee_rate * 100.0, 4),
                 "realized_return_pct": 0.0,
-                "trigger_source": "close_decision",
-                "reason": str(order.get("reason") or "14:30尾盘公开信号买入"),
+                "trigger_source": order_slot,
+                "reason": str(order.get("reason") or ("11:35午盘公开信号买入" if order_slot == "midday" else "14:30尾盘公开信号买入")),
             }
         )
 

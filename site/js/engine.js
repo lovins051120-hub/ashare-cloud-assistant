@@ -334,8 +334,25 @@ function recomputeLocalNav(account, priceByCode = null, maxDrawdownPausePct = 0.
   return { cash, marketValue, totalEquity, unitNav, peakUnitNav, drawdownPct: ddPct };
 }
 
+function isMiddayRetreatSellConfirmed(quote) {
+  if (!quote || typeof quote !== "object") return true;
+  const price = Number(quote.price || quote.close || 0);
+  const prevClose = Number(quote.prev_close || 0);
+  const pctChg =
+    quote.pct_chg !== undefined && quote.pct_chg !== null
+      ? Number(quote.pct_chg)
+      : price > 0 && prevClose > 0
+        ? ((price - prevClose) / prevClose) * 100
+        : null;
+  const vwap = quote.vwap !== undefined && quote.vwap !== null && Number(quote.vwap) > 0 ? Number(quote.vwap) : null;
+  if (pctChg === null && vwap === null) return true;
+  if (pctChg !== null && pctChg < 0) return true;
+  if (vwap !== null && price > 0 && price < vwap) return true;
+  return false;
+}
+
 /**
- * Evaluate personalized 14:30 signals from capital-agnostic public Top 15 candidates + user settings & local account.
+ * Evaluate personalized 11:35 midday or 14:30 close_decision signals from capital-agnostic public Top 15 candidates.
  * Strictly follows: filter Top 15 by 1-lot affordability FIRST -> cap to Top 5 -> sequential greedy sizing.
  */
 export function evaluateUserSignals({
@@ -354,6 +371,10 @@ export function evaluateUserSignals({
   const maxDdPct = accountCfg.risk.max_drawdown_pause_pct;
   const aMin = calcMinEconomicAmount(feesCfg);
 
+  const isMidday = slot === "midday";
+  const middayEnabled = userSettings.enableMiddayTrading !== false;
+  const isTradingSlot = slot === "close_decision" || (isMidday && middayEnabled);
+
   const candidates = Array.isArray(latestData?.candidates) ? latestData.candidates : [];
   const gates = latestData?.decision_gates || {};
   const quotesMap = trackedQuotes?.quotes_by_code || {};
@@ -362,11 +383,20 @@ export function evaluateUserSignals({
 
   const hasAccount = Boolean(localAccount && localAccount.initialCapital > 0);
   const positions = hasAccount ? (localAccount.positions || []) : [];
+  const sameDayPending = hasAccount
+    ? (localAccount.pendingOrders || []).filter(o => String(o.tradeDate || "") === targetDate)
+    : [];
+  const sameDayPendingBuys = sameDayPending.filter(o => String(o.side || "").toUpperCase() === "BUY");
+  const sameDayPendingSellCodes = new Set(
+    sameDayPending.filter(o => String(o.side || "").toUpperCase() === "SELL").map(o => String(o.code))
+  );
+  const pendingBuyCodes = sameDayPendingBuys.map(o => String(o.code));
+
   const availableCash = hasAccount ? Number(localAccount.cash || 0) : 0;
   const totalUnits = hasAccount ? Number(localAccount.totalSharesUnits || 0) : 0;
   const peakNav = hasAccount ? Number(localAccount.peakUnitNav || 1.0) : 1.0;
 
-  // 1. Live position valuation & 14:30 sell alerts (manual-confirm opt-in)
+  // 1. Live position valuation & midday / 14:30 sell alerts (manual-confirm opt-in)
   let liveMv = 0;
   const sellAlerts = [];
   for (const pos of positions) {
@@ -378,7 +408,7 @@ export function evaluateUserSignals({
     liveMv += Number(pos.shares) * livePrice;
 
     const sellable = pos.buyDate < targetDate ? Number(pos.shares) : Number(pos.sellableShares || 0);
-    if (slot === "close_decision" && sellable > 0 && !suspended && !gates.sell_cutoff_hit) {
+    if (isTradingSlot && sellable > 0 && !suspended && !gates.sell_cutoff_hit && !sameDayPendingSellCodes.has(pos.code)) {
       let reason = "";
       let actionLabel = "卖出";
       if (pos.stopLoss > 0 && livePrice <= pos.stopLoss) {
@@ -389,10 +419,13 @@ export function evaluateUserSignals({
         actionLabel = "止盈";
       } else if (pos.boardCode && boardsMap[pos.boardCode]) {
         const b = boardsMap[pos.boardCode];
-        if (b.stage === "退潮") {
-          reason = `所属板块${b.board_name}转入退潮`;
-        } else if (!b.in_top20 && Number(b.excess_pct) < -0.5) {
-          reason = `所属板块${b.board_name}跌出前20且跑输大盘${Number(b.excess_pct).toFixed(1)}%`;
+        const boardWeak = b.stage === "退潮" || (!b.in_top20 && Number(b.excess_pct) < -0.5);
+        if (boardWeak && (!isMidday || isMiddayRetreatSellConfirmed(q))) {
+          if (b.stage === "退潮") {
+            reason = `所属板块${b.board_name}转入退潮${isMidday ? "且个股走弱" : ""}`;
+          } else {
+            reason = `所属板块${b.board_name}跌出前20且跑输大盘${Number(b.excess_pct).toFixed(1)}%`;
+          }
         }
       }
       if (reason) {
@@ -413,6 +446,17 @@ export function evaluateUserSignals({
   const effPeak = Math.max(peakNav, liveUnitNav);
   const liveDrawdownPct = hasAccount && effPeak > 0 ? Number(Math.max(0, (effPeak - liveUnitNav) / effPeak).toFixed(4)) : 0;
   const liveBuyPaused = hasAccount && (Boolean(localAccount.buyPaused) || liveDrawdownPct > maxDdPct);
+
+  // Reserve cash & slots already committed to same-day pending BUY orders (e.g. midday -> close_decision)
+  let reservedCash = 0;
+  for (const po of sameDayPendingBuys) {
+    const pShares = Number(po.shares || 0);
+    const pRef = Number(po.refPrice || 0);
+    if (pShares > 0 && pRef > 0) {
+      const g = roundHalfUp(roundHalfUp(pRef * (1 + slip), 2) * pShares, 2);
+      reservedCash += g + calcBuyFee(g, feesCfg).total;
+    }
+  }
 
   // 2. Filter Top 15 by 1-lot affordability FIRST (when capital set), then cap to Top 5!
   const unaffordableList = [];
@@ -437,42 +481,48 @@ export function evaluateUserSignals({
   }
   const affordableTop5 = affordableAll.slice(0, 5);
 
-  const slotsLeft = Math.max(maxPositions - positions.length, 0);
+  const slotsLeft = Math.max(maxPositions - positions.length - sameDayPendingBuys.length, 0);
   const blockedReasons = [];
   if (!hasAccount) {
     blockedReasons.push("尚未填写个人本金（填写后自动计算买几百股）");
   }
-  if (slot !== "close_decision") {
+  if (isMidday && !middayEnabled) {
+    blockedReasons.push("已关闭11:35午盘操作（可在右上角“设置”开启），当前只看不下单");
+  } else if (!isTradingSlot) {
     blockedReasons.push(`${slot} 时段不生成买入指令`);
   }
   if (liveBuyPaused) {
     blockedReasons.push(`个人账本回撤${(liveDrawdownPct * 100).toFixed(1)}%超15%暂停新买入`);
   }
   if (hasAccount && slotsLeft <= 0) {
-    blockedReasons.push(`当前已满仓（持仓${positions.length}/${maxPositions}只）`);
+    blockedReasons.push(`当前已满仓（持仓+挂单${positions.length + sameDayPendingBuys.length}/${maxPositions}只）`);
   }
-  if (gates.buy_cutoff_hit) {
-    blockedReasons.push("已超过尾盘买入截止线(14:45)");
+  if (isTradingSlot && gates.buy_cutoff_hit) {
+    blockedReasons.push(isMidday ? "已超过午盘买入截止线(12:55)" : "已超过尾盘买入截止线(14:45)");
   }
-  if (gates.sentiment_ok === false && slot === "close_decision") {
-    blockedReasons.push(...(gates.blocked_reasons || ["大盘情绪不在开仓区间"]));
+  if (isTradingSlot && (gates.market_ok === false || gates.sentiment_ok === false)) {
+    blockedReasons.push(...(gates.blocked_reasons || ["大盘未满足开仓门槛"]));
   }
 
-  const heldCodes = new Set(positions.map(p => p.code));
-  const occupiedBoards = new Set(positions.map(p => p.boardCode).filter(Boolean));
+  const heldCodes = new Set([...positions.map(p => p.code), ...pendingBuyCodes]);
+  const occupiedBoards = new Set([
+    ...positions.map(p => p.boardCode).filter(Boolean),
+    ...sameDayPendingBuys.map(o => o.boardCode).filter(Boolean),
+  ]);
   const buySignals = [];
   const watchlist = [];
 
-  let remainingCash = availableCash;
+  let remainingCash = roundHalfUp(Math.max(0, availableCash - reservedCash), 2);
   let remainingSlots = slotsLeft;
-  let canBuy = slot === "close_decision" && hasAccount && blockedReasons.length === 0;
+  let canBuy = isTradingSlot && hasAccount && blockedReasons.length === 0;
 
   for (const cand of affordableTop5) {
     const code = String(cand.code);
     const bk = String(cand.board_code || "");
     const refPrice = Number(cand.ref_price ?? cand.price);
     const missing = [...(cand.rule_block_reasons || [])];
-    if (heldCodes.has(code)) missing.push("已持有该股");
+    if (pendingBuyCodes.includes(code)) missing.push("今日已挂单该股");
+    else if (heldCodes.has(code)) missing.push("已持有该股");
     if (bk && occupiedBoards.has(bk)) missing.push(`同板块(${cand.board_name})已有持仓/买单`);
 
     let selected = false;
@@ -527,6 +577,9 @@ export function evaluateUserSignals({
   );
   return {
     hasAccount,
+    isTradingSlot,
+    middayEnabled,
+    pendingBuyCodes,
     affordableTop5,
     unaffordableList,
     buySignals,
@@ -547,7 +600,10 @@ export function queuePendingOrder(account, order) {
   next.pendingOrders = (next.pendingOrders || []).filter(
     o => !(o.tradeDate === order.tradeDate && o.code === order.code && o.side === order.side)
   );
-  next.pendingOrders.push({ ...order });
+  next.pendingOrders.push({
+    ...order,
+    sourceSlot: String(order.sourceSlot || "close_decision"),
+  });
   return next;
 }
 
@@ -901,13 +957,14 @@ export function settleLocalAccountDay(
         triggerSource = "take_profit";
         reason = `盘中最高${highP.toFixed(2)}触及止盈价${pos.takeProfit.toFixed(2)}`;
       } else if (sellOrder) {
+        const sellSlot = String(sellOrder.sourceSlot || "close_decision");
         if (closedLD) {
           pos.pendingSellRollover = true;
           pos.rolloverReason = sellOrder.reason || "卖出挂单收盘封死跌停顺延";
         } else {
           rawSellPrice = Number(sellOrder.refPrice);
-          triggerSource = "close_decision";
-          reason = sellOrder.reason || "确认尾盘信号卖出";
+          triggerSource = sellSlot;
+          reason = sellOrder.reason || (sellSlot === "midday" ? "确认午盘信号卖出" : "确认尾盘信号卖出");
         }
       }
     }
@@ -954,25 +1011,38 @@ export function settleLocalAccountDay(
   }
   next.positions = keptPositions;
 
-  // 2. Settle user-confirmed pending BUY orders
+  // 2. Settle user-confirmed pending BUY orders (midday first, then close_decision; anti-lookahead on midday)
   const buyOrders = (next.pendingOrders || [])
     .filter(o => o.side === "BUY" && o.tradeDate === tradeDate)
-    .sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
+    .sort((a, b) => {
+      const sa = String(a.sourceSlot || "close_decision") === "midday" ? 0 : 1;
+      const sb = String(b.sourceSlot || "close_decision") === "midday" ? 0 : 1;
+      if (sa !== sb) return sa - sb;
+      return Number(b.score || 0) - Number(a.score || 0);
+    });
 
   const preBuyMv = next.positions.reduce((acc, p) => acc + p.shares * p.lastClose, 0);
   const preBuyEquity = roundHalfUp(next.cash + preBuyMv, 2);
 
   for (const order of buyOrders) {
+    const orderSlot = String(order.sourceSlot || "close_decision");
     if (next.positions.length >= maxPositions) continue;
     if (next.positions.some(p => p.code === order.code)) continue;
     const q = quotes[order.code];
     if (!q || q.suspended) continue;
     const closeP = Number(q.close);
+    const lowP = Number(q.low || closeP);
     const limitUp = Number(q.limit_up || 0);
     const limitDown = Number(q.limit_down || 0);
-    if (limitUp > 0 && ztSet.has(order.code) && closeP >= limitUp - 1e-6) continue;
-    if (order.maxBuyPrice > 0 && closeP > order.maxBuyPrice + 1e-6) continue;
-    if (order.ma5 > 0 && closeP < order.ma5 - 1e-6) continue;
+
+    if (orderSlot === "midday") {
+      // Anti-lookahead: 13:00 midday fills CANNOT be retroactively voided by an afternoon drop below ma5
+      if (limitUp > 0 && ztSet.has(order.code) && lowP >= limitUp - 1e-6) continue;
+    } else {
+      if (limitUp > 0 && ztSet.has(order.code) && closeP >= limitUp - 1e-6) continue;
+      if (order.maxBuyPrice > 0 && closeP > order.maxBuyPrice + 1e-6) continue;
+      if (order.ma5 > 0 && closeP < order.ma5 - 1e-6) continue;
+    }
 
     let execPrice = roundHalfUp(Number(order.refPrice) * (1 + slip), 2);
     if (limitUp > 0) execPrice = Math.min(execPrice, limitUp);
@@ -1020,8 +1090,8 @@ export function settleLocalAccountDay(
       stampDuty: 0,
       netAmount: net,
       realizedPnl: 0,
-      triggerSource: "close_decision",
-      reason: order.reason || "确认14:30尾盘信号买入",
+      triggerSource: orderSlot,
+      reason: order.reason || (orderSlot === "midday" ? "确认11:35午盘信号买入" : "确认14:30尾盘信号买入"),
     });
   }
 

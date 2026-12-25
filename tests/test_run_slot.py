@@ -595,3 +595,86 @@ def test_github_pages_workflow_contract() -> None:
     assert "SLOT_EXIT" in text
     for forbidden in ("MAIL_FROM", "MAIL_CODE", "MAIL_TO", "INITIAL_CAPITAL", "6400", "CRON_TZ", "@qq.com"):
         assert forbidden not in text
+
+
+def test_midday_quant_slot_produces_tracked_quotes_pending_orders_and_coexists_with_close_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    site_data = tmp_path / "site" / "data"
+    _install_mock_sources(monkeypatch, target_date="2026-12-25", quote_time="2026-12-25 11:30:00", stock_today_close=10.65)
+
+    # 1. Run midday at 11:35 -> must produce tracked_quotes.json (with vwap), midday micro fields, and midday pending order
+    r_mid = rs.run_slot(
+        "midday",
+        data_dir=data_dir,
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 25, 11, 35, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_mid["exit_code"] == 0 and r_mid["ok"]
+    assert not (data_dir / "hot_history.csv").exists()
+    assert (site_data / "tracked_quotes.json").exists()
+    tq_mid = json.loads((site_data / "tracked_quotes.json").read_text(encoding="utf-8"))
+    assert tq_mid["is_closed"] is False
+    assert "600501" in tq_mid["quotes_by_code"]
+    assert tq_mid["quotes_by_code"]["600501"].get("vwap") is not None
+
+    latest_mid = json.loads((site_data / "latest.json").read_text(encoding="utf-8"))
+    assert latest_mid["decision_gates"].get("market_ok") is True
+    assert latest_mid["decision_gates"].get("zb_rate_ok") is True
+    assert latest_mid["decision_gates"].get("vol_ratio_ok") is True
+    assert "只看不下单" not in latest_mid["summary"]["headline"]
+    assert_no_ai_cliches(json.dumps(latest_mid["summary"], ensure_ascii=False))
+    c501 = next(c for c in latest_mid["candidates"] if c["code"] == "600501")
+    assert c501.get("microstructure", {}).get("vwap") is not None
+    assert "13:00" in c501["abandon_rule"]
+
+    pt_after_mid = load_public_track_state(data_dir / "public_track")
+    assert pt_after_mid is not None
+    assert any(o["code"] == "600501" and o.get("source_slot") == "midday" for o in pt_after_mid["pending_orders"])
+
+    # 2. Run close_decision at 14:30 -> MUST preserve midday pending order
+    r_cls = rs.run_slot(
+        "close_decision",
+        data_dir=data_dir,
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 25, 14, 30, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_cls["exit_code"] == 0
+    pt_after_cls = load_public_track_state(data_dir / "public_track")
+    assert any(o["code"] == "600501" and o.get("source_slot") == "midday" for o in pt_after_cls["pending_orders"])
+
+    # 3. Run afterhours at 20:30 -> settles midday buy with trigger_source="midday"
+    r_aft = rs.run_slot(
+        "afterhours",
+        data_dir=data_dir,
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 25, 20, 30, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_aft["exit_code"] == 0
+    trades = load_public_track_trades(data_dir / "public_track")
+    assert any(t["code"] == "600501" and t["trigger_source"] == "midday" for t in trades)
+
+    # 4. Midday after 12:55 buy cutoff -> buy_cutoff_hit=True, no buy orders queued
+    data_dir2 = tmp_path / "data2"
+    site_data2 = tmp_path / "site2" / "data"
+    r_late = rs.run_slot(
+        "midday",
+        data_dir=data_dir2,
+        site_data_dir=site_data2,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 25, 12, 56, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_late["exit_code"] == 0
+    latest_late = json.loads((site_data2 / "latest.json").read_text(encoding="utf-8"))
+    assert latest_late["decision_gates"]["buy_cutoff_hit"] is True
+    assert "超时禁买" in latest_late["summary"]["title"]
+    pt_late = load_public_track_state(data_dir2 / "public_track")
+    assert pt_late is not None and pt_late["pending_orders"] == []

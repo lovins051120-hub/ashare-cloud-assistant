@@ -419,19 +419,45 @@ def render_slot_report(
         s_score = sent.get("score")
         s_label = sent.get("label", "")
         metrics = sent.get("metrics") or {}
-        d_tag = "(延迟)" if delayed else ""
-        subject = f"11:35 午间{d_tag}｜大盘情绪{s_score:.0f} 板块轮动速览" if s_score is not None else f"11:35 午间{d_tag}｜板块轮动速览"
+        signals = payload.get("signals") or {}
+        buy_signals = list(signals.get("buy_signals") or [])
+        sell_signals = list(signals.get("sell_signals") or [])
+        intraday_triggered = list(signals.get("intraday_triggered") or [])
+        watchlist = list(signals.get("watchlist") or payload.get("watchlist") or [])
+        blocked_reasons = list(signals.get("buy_blocked_reasons") or [])
+        d_tag = "(超时禁买)" if signals.get("buy_cutoff_hit") else ("(延迟)" if delayed else "")
+        s_txt = f"{s_score:.0f}" if s_score is not None else "--"
+        if sell_signals and buy_signals:
+            subject = f"11:35{d_tag} 午盘卖{len(sell_signals)}买{len(buy_signals)}｜大盘情绪{s_txt}"
+        elif buy_signals:
+            subject = f"11:35{d_tag} 午盘买{len(buy_signals)}只｜大盘情绪{s_txt}"
+        elif sell_signals:
+            subject = f"11:35{d_tag} 午盘卖{len(sell_signals)}只｜大盘情绪{s_txt}"
+        else:
+            subject = f"11:35{d_tag} 午盘不买｜大盘情绪{s_txt}"
+
+        if buy_signals:
+            headline = f"结论：午盘防骗炮达标买{len(buy_signals)}只，13:00午后开盘按条件单挂单，不达条件别硬追。{ver_tag}"
+        else:
+            why = "；".join(blocked_reasons[:2]) if blocked_reasons else "早盘盘面或微结构未达严门槛"
+            headline = f"结论：午盘不买（{why}），留到14:30尾盘再确认。{ver_tag}"
         header_lines = [
-            f"结论：午间只看不下单，下午盯紧14:30尾盘确认。{ver_tag}",
-            f"大盘情绪：{s_score:.0f}分（{s_label}）｜涨{metrics.get('up_count', 0)}/跌{metrics.get('down_count', 0)} "
+            headline,
+            f"大盘情绪：{s_txt}分（{s_label}）｜涨{metrics.get('up_count', 0)}/跌{metrics.get('down_count', 0)} "
             f"涨停{metrics.get('zt_count', 0)} 跌停{metrics.get('dt_count', 0)} 炸板{metrics.get('zb_count', '--')}",
             f"量能预估：全天约{metrics.get('est_full_day_turnover_yi', 0):.0f}亿（较20日均{metrics.get('vol_ratio_20d', '--')}倍）｜时间：{data_time}",
             _format_account_line(acct),
         ]
         protected.append("\n".join(header_lines))
+        sell_block = _format_sell_signals_block(sell_signals, intraday_triggered)
+        if sell_block:
+            protected.append(sell_block)
+        buy_block = _format_buy_signals_block(buy_signals)
+        if buy_block:
+            protected.append(buy_block)
         trimmable.extend(
             [
-                _build_watchlist_section(list(payload.get("watchlist") or [])),
+                _build_watchlist_section(watchlist),
                 _build_boards_section(drilled_boards, retreat_boards),
                 _build_etf_section(etf_panel),
             ]
@@ -577,9 +603,22 @@ def build_slot_summary_card(slot: str, payload: Mapping[str, Any]) -> dict[str, 
         subline = "重点看主板前排封单金额与核心板块竞价强度"
     elif slot == "midday":
         s_txt = f"{s_score:.0f}" if s_score is not None else "--"
-        title = f"11:35 午间{'(延迟)' if delayed else ''}｜大盘情绪{s_txt} 板块轮动速览"
-        headline = f"大盘情绪{s_txt}分（{s_label}），午间只看不下单，等14:30尾盘确认。"
-        subline = f"当前合规主板观察池 {len(cands)} 只，看最强板块午后承接"
+        blocked = list(gates.get("blocked_reasons") or [])
+        market_ok = bool(gates.get("market_ok", gates.get("sentiment_ok", True)))
+        if gates.get("buy_cutoff_hit"):
+            title = f"11:35(超时禁买) 午盘不买｜大盘情绪{s_txt}"
+            headline = "已过午盘买入截止线(12:55)，本时段不再生成新买单，留到14:30尾盘再看。"
+        elif not market_ok:
+            why = "；".join(blocked[:2]) or "早盘大盘未通过严门槛闸门"
+            title = f"11:35 午盘不买｜大盘情绪{s_txt}"
+            headline = f"午盘不买（{why}），管住手留到14:30尾盘再确认。"
+        elif qualifying:
+            title = f"11:35 午盘达标{len(qualifying)}只主板候选｜大盘情绪{s_txt}"
+            headline = f"早盘情绪{s_txt}分且防骗炮过关，筛出{len(qualifying)}只午盘主板股，按你的本金算仓后可在13:00午后挂单。"
+        else:
+            title = f"11:35 午盘不买｜大盘情绪{s_txt}"
+            headline = "午盘不买（暂无同时通过早盘均价线、上影承接、得分≥76与涨停空间的主板股），留到14:30尾盘再看。"
+        subline = "双引擎协同：午盘严门槛防骗炮，老仓止损/止盈与板块退潮同步检查"
     elif slot == "close_decision":
         s_txt = f"{s_score:.0f}" if s_score is not None else "--"
         blocked = list(gates.get("blocked_reasons") or [])

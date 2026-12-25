@@ -344,7 +344,7 @@ function renderTodayTab() {
         </div>
         <div class="guide-step"><strong>1. 先在顶部填本金</strong>：只保存在你自己手机，填完自动去掉买不起一手的高价股并算好买几百股。</div>
         <div class="guide-step"><strong>2. 按节点看盘，不用盯盘</strong>：每天只在 <strong>08:30 / 09:26 / 11:35 / 14:30 / 20:30</strong>（及周日 20:00）自动更新，顶部时间是“上次云端抓取时间”，不是秒表。</div>
-        <div class="guide-step"><strong>3. 14:30 尾盘最关键</strong>：写“今天不买”就管住手；出买点就按股数/参考价/止损/止盈去你自己的券商 App 挂条件单，晚上 20:30 自动结算模拟账。</div>
+        <div class="guide-step"><strong>3. 11:35 午盘 + 14:30 尾盘双引擎出击</strong>：11:35 午盘用更严防骗炮标准抓主线启动（13:00 午后挂单），14:30 尾盘补齐剩余仓位；不想午盘操作可在右上角“设置”一键关闭，晚上 20:30 自动结算模拟账。</div>
         <div class="signal-actions">
           <button class="btn btn-accent btn-sm" id="btn-open-full-guide" type="button">查看完整使用说明</button>
         </div>
@@ -369,21 +369,28 @@ function renderTodayTab() {
   const m = sent.metrics || {};
   const hasSent = sent.applicable && sent.score !== null && sent.score !== undefined;
 
-  // Dynamic personalized headline for close_decision when user has entered capital
+  const isMiddayCard = card.slot === "midday";
+  const isTradingCard = card.slot === "close_decision" || (isMiddayCard && state.settings.enableMiddayTrading !== false);
+  const slotPrefix = isMiddayCard ? "11:35 午盘" : "14:30";
+
+  // Dynamic personalized headline for midday (when enabled) & close_decision when user has entered capital
   let heroTitle = card.summary?.title || "";
   let heroLine = card.summary?.headline || "";
-  if (card.slot === "close_decision" && evalRes.hasAccount) {
+  if (isTradingCard && evalRes.hasAccount) {
     const nBuy = evalRes.buySignals.length;
     const nSell = evalRes.sellAlerts.length;
-    if (nSell > 0 && nBuy > 0) heroTitle = `14:30 卖${nSell}买${nBuy}｜大盘情绪${hasSent ? Math.round(sent.score) : "--"}`;
-    else if (nBuy === 1) heroTitle = `14:30 买1只(${evalRes.buySignals[0].code})｜大盘情绪${hasSent ? Math.round(sent.score) : "--"}`;
-    else if (nBuy > 1) heroTitle = `14:30 买${nBuy}只｜大盘情绪${hasSent ? Math.round(sent.score) : "--"}`;
-    else if (nSell > 0) heroTitle = `14:30 持仓卖出提示(${nSell}只)｜大盘情绪${hasSent ? Math.round(sent.score) : "--"}`;
-    else heroTitle = `14:30 今天不买｜大盘情绪${hasSent ? Math.round(sent.score) : "--"}`;
+    if (nSell > 0 && nBuy > 0) heroTitle = `${slotPrefix} 卖${nSell}买${nBuy}｜大盘情绪${hasSent ? Math.round(sent.score) : "--"}`;
+    else if (nBuy === 1) heroTitle = `${slotPrefix} 买1只(${evalRes.buySignals[0].code})｜大盘情绪${hasSent ? Math.round(sent.score) : "--"}`;
+    else if (nBuy > 1) heroTitle = `${slotPrefix} 买${nBuy}只｜大盘情绪${hasSent ? Math.round(sent.score) : "--"}`;
+    else if (nSell > 0) heroTitle = `${slotPrefix} 持仓卖出提示(${nSell}只)｜大盘情绪${hasSent ? Math.round(sent.score) : "--"}`;
+    else heroTitle = `${slotPrefix} ${isMiddayCard ? "午盘不买" : "今天不买"}｜大盘情绪${hasSent ? Math.round(sent.score) : "--"}`;
 
     heroLine = nBuy > 0
-      ? `按你的本金算好下面 ${nBuy} 只条件单参数，不达条件别硬追。`
-      : `今天不买（${evalRes.blockedReasons[0] || "当前可买主板池暂无同时达标股票"}），管住手先观望。`;
+      ? `按你的本金算好下面 ${nBuy} 只条件单参数，${isMiddayCard ? "13:00午后开盘挂单，" : ""}不达条件别硬追。`
+      : `${isMiddayCard ? "午盘不买" : "今天不买"}（${evalRes.blockedReasons[0] || "当前可买主板池暂无同时达标股票"}），管住手先观望。`;
+  } else if (isMiddayCard && state.settings.enableMiddayTrading === false) {
+    heroTitle = `11:35 午间观察（已关闭午盘操作）｜大盘情绪${hasSent ? Math.round(sent.score) : "--"}`;
+    heroLine = "你在设置里关闭了午盘操作，本时段只看主板前排观察池，14:30 尾盘再确认出手。";
   }
 
   const metricsHtml = hasSent
@@ -414,13 +421,29 @@ function renderTodayTab() {
     </div>`;
   }
 
-  // Buy signals card (6 elements) OR capital-prompted public candidates
+  const fmtMicroLine = c => {
+    const ms = c?.microstructure || {};
+    const parts = [];
+    if (c?.micro_tag) parts.push(esc(c.micro_tag));
+    if (ms.vwap_dev !== null && ms.vwap_dev !== undefined) {
+      parts.push(`均价偏离 ${ms.vwap_dev >= 0 ? "+" : ""}${(Number(ms.vwap_dev) * 100).toFixed(2)}%`);
+    }
+    if (ms.pullback_from_high !== null && ms.pullback_from_high !== undefined) {
+      parts.push(`高点回落 ${(Number(ms.pullback_from_high) * 100).toFixed(1)}%`);
+    }
+    if (ms.close_loc !== null && ms.close_loc !== undefined) {
+      parts.push(`收口位置 ${(Number(ms.close_loc) * 100).toFixed(0)}%`);
+    }
+    return parts.length > 0 ? `<div class="signal-foot num">早盘防骗炮：${parts.join(" · ")}</div>` : "";
+  };
+
+  // Buy signals card (6 elements) OR capital-prompted public candidates (midday & close_decision)
   let buyHtml = "";
-  if (card.slot === "close_decision") {
+  if (isTradingCard) {
     if (!evalRes.hasAccount) {
       const qual = (card.candidates || []).filter(c => c.qualifies_public_rules).slice(0, 5);
       buyHtml = `<div class="card">
-        <div class="card-header"><span class="card-title">14:30 合规主板前排候选</span><span class="badge badge-blue">填本金后算股数</span></div>
+        <div class="card-header"><span class="card-title">${isMiddayCard ? "11:35 午盘严选主板候选" : "14:30 合规主板前排候选"}</span><span class="badge badge-blue">填本金后算股数</span></div>
         ${
           qual.length === 0
             ? `<div class="muted">本时段暂无同时达标的主板买入候选，先观望。</div>`
@@ -434,6 +457,7 @@ function renderTodayTab() {
                       <div>止损价：<span class="down">${Number(c.stop_loss).toFixed(2)}</span></div>
                       <div>止盈价：<span class="up">${Number(c.take_profit).toFixed(2)}</span></div>
                     </div>
+                    ${isMiddayCard ? fmtMicroLine(c) : ""}
                     <div class="signal-foot">放弃：${esc(c.abandon_rule)}</div>
                     <div class="signal-foot">理由：${esc(c.reason)}</div>
                   </div>`
@@ -446,7 +470,7 @@ function renderTodayTab() {
       const btnLabel = evalRes.postCutoffMode ? "补录实盘买入" : "+ 记入我的模拟账";
       buyHtml = `<div class="card">
         <div class="card-header">
-          <span class="card-title">尾盘买入建议（6要素条件单）</span>
+          <span class="card-title">${isMiddayCard ? "午盘买入建议（6要素条件单·13:00挂单）" : "尾盘买入建议（6要素条件单）"}</span>
           <span class="badge badge-warn">最低经济单笔 ¥${evalRes.aMin}</span>
         </div>
         ${evalRes.buySignals
@@ -464,6 +488,7 @@ function renderTodayTab() {
                 <div>止损价：<span class="down">${Number(sig.stop_loss).toFixed(2)}</span></div>
                 <div>止盈价：<span class="up">${Number(sig.take_profit).toFixed(2)}</span></div>
               </div>
+              ${isMiddayCard ? fmtMicroLine(sig) : ""}
               <div class="signal-foot">放弃条件：${esc(sig.abandon_rule)}</div>
               <div class="signal-foot">理由：${esc(sig.reason)}</div>
               <div class="signal-actions">
@@ -499,17 +524,19 @@ function renderTodayTab() {
     </div>`;
   }
 
-  // Watchlist preview on midday / afterhours right on Today tab so users see Main Board picks immediately
+  // Watchlist preview on midday (when disabled or no buy signals) & afterhours right on Today tab
   let watchPreviewHtml = "";
-  if (card.slot === "midday" || card.slot === "afterhours") {
-    const list = evalRes.affordableTop5 || [];
+  if (card.slot === "afterhours" || (isMiddayCard && (!isTradingCard || (evalRes.hasAccount && evalRes.buySignals.length === 0)))) {
+    const list = isMiddayCard && evalRes.watchlist.length > 0 ? evalRes.watchlist.slice(0, 5) : (evalRes.affordableTop5 || []);
     const titleLabel =
       card.slot === "midday"
-        ? "午间主板前排观察池（11:35只看不下单）"
+        ? (isTradingCard ? "午盘主板观察股（差什么条件）" : "午间主板前排观察池（已关闭午盘操作）")
         : "收盘复盘·次日重点观察主板股";
     const tipLabel =
       card.slot === "midday"
-        ? "午间先看最强板块的沪深主板（60/00）前排股，真正买不买等 14:30 尾盘确认。"
+        ? (isTradingCard
+            ? "以上标的暂未同时满足午盘严门槛（或今日仓位已占满），留到 14:30 尾盘再看。"
+            : "你在右上角“设置”关闭了午盘操作，本节点仅做观察，14:30 尾盘再确认出手。")
         : "按今日收盘价筛出的下个交易日重点观察池（非盘中买单），明早看竞价、14:30 尾盘再确认是否出手。";
     watchPreviewHtml = `<div class="card">
       <div class="card-header">
@@ -524,7 +551,7 @@ function renderTodayTab() {
                 (c, idx) => `<div class="signal-item">
                   <div class="signal-top">
                     <strong>${idx + 1}. ${esc(c.name)} (${esc(c.code)}) · ${esc(c.board_name)}</strong>
-                    <span class="badge ${c.qualifies_public_rules ? "badge-red" : "badge-warn"}">得分 ${Number(c.score || 0).toFixed(0)}</span>
+                    <span class="badge ${c.qualifies_public_rules ? "badge-red" : "badge-warn"}">${evalRes.pendingBuyCodes.includes(c.code) ? "已挂单 · " : ""}得分 ${Number(c.score || 0).toFixed(0)}</span>
                   </div>
                   <div class="signal-grid num">
                     <div>参考价：<strong>${Number(c.ref_price || c.price || 0).toFixed(2)}</strong></div>
@@ -532,6 +559,8 @@ function renderTodayTab() {
                     <div>参考止损：<span class="down">${Number(c.stop_loss || 0).toFixed(2)}</span></div>
                     <div>参考止盈：<span class="up">${Number(c.take_profit || 0).toFixed(2)}</span></div>
                   </div>
+                  ${isMiddayCard ? fmtMicroLine(c) : ""}
+                  ${c.missing_conditions && c.missing_conditions.length > 0 ? `<div class="signal-foot down">未买原因：${esc(c.missing_conditions.join("；"))}</div>` : ""}
                   <div class="signal-foot">${esc(c.reason || "")}</div>
                 </div>`
               )
@@ -739,7 +768,7 @@ function renderAccountTab() {
         ${acct.pendingOrders
           .map(
             o => `<div class="list-row num">
-              <div><span class="badge badge-red">${esc(o.side)}</span> <strong>${esc(o.name)}</strong>(${esc(o.code)}) ${o.shares}股 @ ${Number(o.refPrice).toFixed(2)}</div>
+              <div><span class="badge badge-red">${esc(o.side)}</span> <span class="badge badge-blue">${o.sourceSlot === "midday" ? "午盘" : "尾盘"}</span> <strong>${esc(o.name)}</strong>(${esc(o.code)}) ${o.shares}股 @ ${Number(o.refPrice).toFixed(2)}</div>
               <button class="btn btn-ghost btn-sm" data-action="cancel-pending" data-code="${esc(o.code)}" type="button">撤销</button>
             </div>`
           )
@@ -747,9 +776,11 @@ function renderAccountTab() {
       </div>`
     : "";
 
+  const slotTag = src => (src === "midday" ? '<span class="badge badge-blue">午盘</span> ' : src === "close_decision" ? '<span class="badge">尾盘</span> ' : "");
+
   const tradesHtml = (acct.trades || []).slice(0, 15).map(
     t => `<div class="list-row num">
-      <div><strong>${esc(t.side)} ${esc(t.name)}</strong> <span class="muted">${esc(t.tradeDate)}</span><div class="muted" style="font-size:11px;">${esc(t.reason)}</div></div>
+      <div>${slotTag(t.triggerSource)}<strong>${esc(t.side)} ${esc(t.name)}</strong> <span class="muted">${esc(t.tradeDate)}</span><div class="muted" style="font-size:11px;">${esc(t.reason)}</div></div>
       <div style="text-align:right;">
         <div>${t.shares ? `${t.shares}股 @ ${Number(t.execPrice).toFixed(2)}` : fmtYuan(t.netAmount)}</div>
         ${t.side === "SELL" ? `<div class="${pctClass(t.realizedPnl)}" style="font-size:11px;">盈亏 ${fmtYuan(t.realizedPnl)}</div>` : ""}
@@ -851,7 +882,8 @@ function renderVerifyTab() {
       <div class="card-header"><span class="card-title">公开规则说明书（只读透明）</span><span class="badge">MIT 开源</span></div>
       <div class="signal-foot">1. <strong>标的池</strong>：仅沪深主板（60/00开头），剔除 ST、上市不足60交易日、停牌、近5日均额不足1亿、换手不足1.5%、近30天减持/立案/退市、未来30天解禁≥2%与最新预亏。</div>
       <div class="signal-foot">2. <strong>情绪与板块</strong>：大盘情绪 0–100（涨跌广度25 + 涨跌停炸板昨涨30 + 连板晋级15 + U型量比20 + 两融10）；东财板块四阶段互斥判定（退潮 &gt; 过热 &gt; 走强 &gt; 刚启动）。</div>
-      <div class="signal-foot">3. <strong>动态算仓</strong>：云端导出前15只合规主板股，手机端先按你的本金剔除买不起一手，再取前5只做整手感知顺序贪心分配，严守 T+1、真实手续费与 15% 回撤熔断。</div>
+      <div class="signal-foot">3. <strong>11:35 午盘 + 14:30 尾盘双引擎协同</strong>：午盘增设 4 道大盘闸门（情绪 58–82、炸板率≤35%、20日量比≥0.9）及早盘防骗炮排雷（站稳分时均价 VWAP、高点回落≤2.5%、得分≥76），满足时按全仓规则 13:00 午后挂单，未满仓部分由 14:30 尾盘衔接；午盘单 20:30 结算严防未来函数，绝不因下午破5日线事后逃单。</div>
+      <div class="signal-foot">4. <strong>动态算仓</strong>：云端导出前15只合规主板股，手机端先按你的本金剔除买不起一手，再取前5只做整手感知顺序贪心分配，严守 T+1、真实手续费与 15% 回撤熔断。</div>
     </div>
   `;
 }
@@ -877,7 +909,7 @@ function openGuideModal() {
     <div class="guide-step"><strong>二、实操 4 步走</strong><br/>
       1. <strong>顶部填本金</strong>：填你准备拿来炒股的金额（只存在你手机本地浏览器，绝不上传），点“确认重算”。<br/>
       2. <strong>右上角调参数</strong>：点“设置”可改券商佣金、是否“免5”、最多持仓 1 只还是 2 只、对标哪个大盘指数，以及是否显示科创ETF参考栏。<br/>
-      3. <strong>14:30 尾盘看结论</strong>：若写“今天不买”就空仓别手痒；若出现买入建议，照着给出的<strong>股数、参考价、止损价、止盈价</strong>去你自己的券商 App 挂条件单。<br/>
+      3. <strong>11:35 午盘 + 14:30 尾盘双引擎操作</strong>：11:35 午盘按更严防骗炮门槛（情绪 58–82、低炸板率、站稳分时均价、无长上影、得分 ≥ 76）找主线启动，给出 13:00 午后挂单条件单并同步检查老持仓卖出；若午盘没买满，14:30 尾盘再补齐剩余仓位。不方便午休看盘可在“设置”一键关闭午盘操作。<br/>
       4. <strong>一键模拟记账</strong>：点建议下的“+ 记入我的模拟账”，晚上 20:30 收盘后系统会自动按真实成交规则结算你的模拟盈亏和净值（回撤超 15% 自动熔断停买）。</div>
     <div class="guide-step"><strong>三、底部 4 个页面分别看什么</strong><br/>
       · <strong>今日</strong>：当前时段结论、大盘情绪分、尾盘买卖建议 / 盘后观察股与快讯。<br/>
@@ -913,6 +945,9 @@ function openSettingsModal() {
           <option value="2" ${s.maxPositions === 2 ? "selected" : ""}>最多 2 只（默认）</option>
           <option value="1" ${s.maxPositions === 1 ? "selected" : ""}>最多 1 只（单仓集中）</option>
         </select>
+      </div>
+      <div class="field">
+        <label class="row-inline"><input name="enableMiddayTrading" type="checkbox" style="width:auto;" ${s.enableMiddayTrading !== false ? "checked" : ""} /> <span>开启 11:35 午盘操作建议（严门槛防骗炮，关闭后仅 14:30 尾盘出手）</span></label>
       </div>
       <div class="field">
         <label class="row-inline"><input name="showEtfPanel" type="checkbox" style="width:auto;" ${s.showEtfPanel !== false ? "checked" : ""} /> <span>在“今日”页显示科创ETF风向小栏（不顶替主板个股）</span></label>
@@ -1060,6 +1095,7 @@ function wireEvents() {
       } else {
         state.account = eng.queuePendingOrder(state.account, {
           tradeDate: card.target_trade_date,
+          sourceSlot: card.slot || "close_decision",
           side: "BUY",
           code: sig.code,
           name: sig.name,
@@ -1075,13 +1111,14 @@ function wireEvents() {
           reason: sig.reason,
         });
         st.saveLocalAccount(null, state.account);
-        alert(`已将 ${sig.name}(${sig.code}) ${sig.shares}股 加入今日挂单，20:30 收盘自动结算。`);
+        alert(`已将 ${sig.name}(${sig.code}) ${sig.shares}股 加入今日${card.slot === "midday" ? "午盘" : "尾盘"}挂单，20:30 收盘自动结算。`);
         renderAll();
       }
       return;
     }
 
     if (action === "confirm-sell") {
+      const card = getActiveCard();
       try {
         state.account = eng.applyManualSell(
           state.account,
@@ -1089,7 +1126,8 @@ function wireEvents() {
             code: target.dataset.code,
             price: Number(target.dataset.price),
             sellDate: state.manifest?.latest_trade_date,
-            reason: target.dataset.reason || "确认14:30卖出提示",
+            triggerSource: card?.slot === "midday" ? "midday" : "close_decision",
+            reason: target.dataset.reason || (card?.slot === "midday" ? "确认11:35午盘卖出提示" : "确认14:30尾盘卖出提示"),
           },
           getEffectiveFees()
         );
@@ -1284,6 +1322,7 @@ function wireEvents() {
         commissionRate: Math.max(0, Number(fd.get("commissionRate") || 0.0005)),
         commissionMin: fd.get("free5") ? 0 : 5.0,
         maxPositions: Number(fd.get("maxPositions")) === 1 ? 1 : 2,
+        enableMiddayTrading: Boolean(fd.get("enableMiddayTrading")),
         showEtfPanel: Boolean(fd.get("showEtfPanel")),
       };
       st.saveUserSettings(null, state.settings);

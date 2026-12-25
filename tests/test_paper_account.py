@@ -633,3 +633,192 @@ def test_public_verification_track_unit_nav_5_benchmarks_and_unlock(tmp_path: Pa
     assert st_stale["positions"] == []
     assert st_stale["pending_orders"] == []
     assert any(v["code"] == "600101" and "过期" in v["reason"] for v in res_stale["voided_orders"])
+
+
+def test_public_track_midday_and_close_decision_coexistence_and_no_lookahead() -> None:
+    from ashare.account.paper import (
+        init_public_track_state,
+        select_public_track_orders,
+        set_public_pending_orders,
+        settle_public_verification_track,
+    )
+
+    cfg = load_account_config()
+    settings = load_settings()
+
+    # 1. Midday picks 1 stock (BK1); close_decision MUST preserve midday pending order,
+    #    avoid same board BK1, and fill ONLY the remaining 1 slot (BK2)
+    st = init_public_track_state(as_of_date="2026-12-24")
+    mid_cands = [
+        {
+            "code": "600501", "name": "午盘龙头A", "board_code": "BK1", "board_name": "半导体",
+            "board_stage": "走强", "score": 88.0, "ma5": 10.20, "ref_price": 10.50,
+            "prev_close": 10.00, "headroom_to_limit": 0.05, "max_buy_price": 10.66,
+            "stop_loss": 10.08, "take_profit": 11.34, "abandon_rule": "13:00超上限放弃",
+            "reason": "半导体走强，站稳均价线", "qualifies_public_rules": True, "rule_block_reasons": [],
+        }
+    ]
+    sel_mid = select_public_track_orders(
+        state=st,
+        target_trade_date="2026-12-25",
+        now_time_bj="11:35:00",
+        sentiment={"applicable": True, "score": 66.0, "metrics": {"zb_rate_pct": 20.0, "vol_ratio_20d": 1.15}},
+        public_candidates=mid_cands,
+        board_lookup={},
+        live_position_quotes={},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        slot="midday",
+    )
+    assert len(sel_mid["buy_signals"]) == 1
+    assert sel_mid["buy_signals"][0]["source_slot"] == "midday"
+    set_public_pending_orders(st, sel_mid["buy_signals"], target_trade_date="2026-12-25", source_slot="midday")
+
+    # 14:30 candidates include same-board BK1 (#1), BK2 (#2), BK3 (#3)
+    cls_cands = [
+        {
+            "code": "600509", "name": "同板块BK1股", "board_code": "BK1", "board_name": "半导体",
+            "board_stage": "走强", "score": 92.0, "ma5": 10.0, "ref_price": 10.20,
+            "prev_close": 9.90, "headroom_to_limit": 0.07, "max_buy_price": 10.35,
+            "stop_loss": 9.89, "take_profit": 11.02, "abandon_rule": "14:50前破5日线放弃",
+            "reason": "同板块", "qualifies_public_rules": True, "rule_block_reasons": [],
+        },
+        {
+            "code": "600502", "name": "尾盘龙头B", "board_code": "BK2", "board_name": "电力",
+            "board_stage": "刚启动", "score": 85.0, "ma5": 10.00, "ref_price": 10.20,
+            "prev_close": 9.90, "headroom_to_limit": 0.07, "max_buy_price": 10.35,
+            "stop_loss": 9.89, "take_profit": 11.02, "abandon_rule": "14:50前破5日线放弃",
+            "reason": "电力启动", "qualifies_public_rules": True, "rule_block_reasons": [],
+        },
+        {
+            "code": "600503", "name": "尾盘备选C", "board_code": "BK3", "board_name": "化工",
+            "board_stage": "刚启动", "score": 83.0, "ma5": 10.00, "ref_price": 10.20,
+            "prev_close": 9.90, "headroom_to_limit": 0.07, "max_buy_price": 10.35,
+            "stop_loss": 9.89, "take_profit": 11.02, "abandon_rule": "14:50前破5日线放弃",
+            "reason": "化工启动", "qualifies_public_rules": True, "rule_block_reasons": [],
+        },
+    ]
+    sel_cls = select_public_track_orders(
+        state=st,
+        target_trade_date="2026-12-25",
+        now_time_bj="14:30:00",
+        sentiment={"applicable": True, "score": 62.0, "metrics": {"zb_rate_pct": 25.0, "vol_ratio_20d": 1.05}},
+        public_candidates=cls_cands,
+        board_lookup={},
+        live_position_quotes={},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        slot="close_decision",
+    )
+    # Only 1 remaining slot -> picks 600502 (BK2), skips BK1 duplicate and BK3 (slot full)
+    assert [o["code"] for o in sel_cls["buy_signals"]] == ["600502"]
+    assert sel_cls["buy_signals"][0]["source_slot"] == "close_decision"
+    set_public_pending_orders(st, sel_cls["buy_signals"], target_trade_date="2026-12-25", source_slot="close_decision")
+    # Both midday and close_decision pending orders MUST coexist!
+    assert {(o["code"], o["source_slot"]) for o in st["pending_orders"]} == {
+        ("600501", "midday"),
+        ("600502", "close_decision"),
+    }
+
+    # 2. Anti-lookahead EOD settlement:
+    #    - 600501 (midday) drops below ma5 (10.20 -> close 9.95) in afternoon -> MUST STILL FILL (no lookahead dodge!)
+    #    - 600502 (close_decision) drops below ma5 (10.00 -> close 9.85) -> voided per 14:50 close abandon rule
+    res_eod = settle_public_verification_track(
+        st,
+        target_trade_date="2026-12-25",
+        daily_bars_by_code={
+            "600501": {"open": 10.10, "high": 10.55, "low": 9.90, "close": 9.95, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
+            "600502": {"open": 10.05, "high": 10.25, "low": 9.80, "close": 9.85, "prev_close": 9.90, "volume_lots": 50000, "amount_yuan": 5e8},
+        },
+        zt_codes=[],
+        benchmark_closes={"000001": 3400.0},
+        benchmark_prev_closes={"000001": 3400.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+    )
+    assert [p["code"] for p in st["positions"]] == ["600501"]
+    assert st["positions"][0]["sellable"] is False  # T+1 strictly locked
+    assert any(t["code"] == "600501" and t["trigger_source"] == "midday" for t in res_eod["trades_today"])
+    assert any(v["code"] == "600502" and "5日线" in v["reason"] for v in res_eod["voided_orders"])
+
+    # 3. Full-position midday (2 distinct-board stocks) leaves 0 slots at 14:30
+    st_full = init_public_track_state(as_of_date="2026-12-24")
+    sel_mid2 = select_public_track_orders(
+        state=st_full,
+        target_trade_date="2026-12-25",
+        now_time_bj="11:35:00",
+        sentiment={"applicable": True, "score": 68.0, "metrics": {"zb_rate_pct": 18.0, "vol_ratio_20d": 1.2}},
+        public_candidates=[mid_cands[0], cls_cands[1]],
+        board_lookup={},
+        live_position_quotes={},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        slot="midday",
+    )
+    assert [o["code"] for o in sel_mid2["buy_signals"]] == ["600501", "600502"]
+    set_public_pending_orders(st_full, sel_mid2["buy_signals"], target_trade_date="2026-12-25", source_slot="midday")
+    sel_cls_after_full = select_public_track_orders(
+        state=st_full,
+        target_trade_date="2026-12-25",
+        now_time_bj="14:30:00",
+        sentiment={"applicable": True, "score": 68.0, "metrics": {"zb_rate_pct": 18.0, "vol_ratio_20d": 1.2}},
+        public_candidates=[cls_cands[2]],
+        board_lookup={},
+        live_position_quotes={},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        slot="close_decision",
+    )
+    assert sel_cls_after_full["buy_signals"] == []
+    assert any("满仓" in r for r in sel_cls_after_full["buy_blocked_reasons"])
+
+    # 4. Midday anti-washout SELL on old position + close_decision does NOT duplicate SELL
+    st_sell = init_public_track_state(as_of_date="2026-12-24")
+    st_sell["cash_weight"] = 0.0
+    st_sell["positions"] = [
+        {
+            "code": "600101", "name": "逆势老仓", "board_code": "BK1", "board_name": "半导体",
+            "weight_shares": 0.05, "sellable": True, "avg_cost": 10.0, "buy_date": "2026-12-24",
+            "last_close": 10.0, "stop_loss": 9.40, "take_profit": 10.80,
+            "pending_sell_rollover": False, "rollover_reason": "",
+        },
+        {
+            "code": "600102", "name": "走弱老仓", "board_code": "BK1", "board_name": "半导体",
+            "weight_shares": 0.05, "sellable": True, "avg_cost": 10.0, "buy_date": "2026-12-24",
+            "last_close": 10.0, "stop_loss": 9.40, "take_profit": 10.80,
+            "pending_sell_rollover": False, "rollover_reason": "",
+        },
+    ]
+    b_retreat = {"BK1": {"board_name": "半导体", "stage": "退潮", "in_top20": True, "excess_pct": -1.2}}
+    q_mid = {
+        "600101": {"price": 10.25, "open": 10.05, "high": 10.30, "low": 10.00, "prev_close": 10.00, "pct_chg": 2.5, "volume_lots": 10000.0, "amount_yuan": 10150000.0, "suspended": False},
+        "600102": {"price": 9.85, "open": 10.00, "high": 10.05, "low": 9.80, "prev_close": 10.00, "pct_chg": -1.5, "volume_lots": 10000.0, "amount_yuan": 9950000.0, "suspended": False},
+    }
+    sel_mid_sell = select_public_track_orders(
+        state=st_sell,
+        target_trade_date="2026-12-25",
+        now_time_bj="11:35:00",
+        sentiment={"applicable": True, "score": 50.0, "metrics": {"zb_rate_pct": 30.0, "vol_ratio_20d": 1.0}},
+        public_candidates=[],
+        board_lookup=b_retreat,
+        live_position_quotes=q_mid,
+        account_cfg=cfg,
+        settings_cfg=settings,
+        slot="midday",
+    )
+    assert [s["code"] for s in sel_mid_sell["sell_signals"]] == ["600102"]
+    set_public_pending_orders(st_sell, sel_mid_sell["sell_signals"], target_trade_date="2026-12-25", source_slot="midday")
+    sel_cls_sell = select_public_track_orders(
+        state=st_sell,
+        target_trade_date="2026-12-25",
+        now_time_bj="14:30:00",
+        sentiment={"applicable": True, "score": 50.0, "metrics": {"zb_rate_pct": 30.0, "vol_ratio_20d": 1.0}},
+        public_candidates=[],
+        board_lookup=b_retreat,
+        live_position_quotes=q_mid,
+        account_cfg=cfg,
+        settings_cfg=settings,
+        slot="close_decision",
+    )
+    # 600102 already queued at midday -> NOT duplicated; 600101 retreats at 14:30
+    assert [s["code"] for s in sel_cls_sell["sell_signals"]] == ["600101"]

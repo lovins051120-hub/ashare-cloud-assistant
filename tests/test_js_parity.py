@@ -378,3 +378,175 @@ def test_review_fixes_day1_same_day_settlement_capital_edit_storage_and_post_clo
     assert js_out["normBackupMaxPos"] == 2
     assert js_out["normBackupHasBase"] is True
     assert js_out["evPostCloseMode"] is True
+
+
+def test_midday_js_parity_toggle_anti_washout_pending_deduction_and_no_lookahead() -> None:
+    account_cfg = load_account_config()
+    py_size = calc_single_order_size(
+        10.50,
+        remaining_cash=20000.0,
+        remaining_slots=2,
+        total_equity=20000.0,
+        account_cfg=account_cfg,
+    )
+
+    js_out = _run_node(
+        f"""
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        import * as st from {json.dumps(STORAGE_JS_URL)};
+        const input = JSON.parse(await new Response(process.stdin).text());
+
+        const defaultMidday = st.DEFAULT_USER_SETTINGS.enableMiddayTrading;
+        const offSettings = st.sanitizeSettings({{ enableMiddayTrading: false }});
+
+        const midCands = [
+          {{
+            code: "600501", name: "午盘龙A", board_code: "BK1", board_name: "半导体",
+            board_stage: "走强", score: 86, ma5: 10.20, price: 10.50, ref_price: 10.50,
+            prev_close: 10.00, pct_chg: 5.0, max_buy_price: 10.66, stop_loss: 10.08,
+            take_profit: 11.34, abandon_rule: "13:00超上限放弃", reason: "半导体走强",
+            qualifies_public_rules: true, rule_block_reasons: [],
+            micro_tag: "站稳均价线/光头强承接",
+            microstructure: {{ vwap: 10.35, vwap_dev: 0.0145, pullback_from_high: 0.005, close_loc: 0.90 }},
+          }},
+          {{
+            code: "600502", name: "午盘龙B", board_code: "BK2", board_name: "电力",
+            board_stage: "刚启动", score: 82, ma5: 10.10, price: 10.40, ref_price: 10.40,
+            prev_close: 10.00, pct_chg: 4.0, max_buy_price: 10.56, stop_loss: 9.99,
+            take_profit: 11.23, abandon_rule: "13:00超上限放弃", reason: "电力启动",
+            qualifies_public_rules: true, rule_block_reasons: [],
+            micro_tag: "站稳均价线/早盘承接稳",
+            microstructure: {{ vwap: 10.28, vwap_dev: 0.0117, pullback_from_high: 0.010, close_loc: 0.80 }},
+          }},
+        ];
+
+        // 1. Midday ON -> full-position buys BOTH distinct-board stocks matching Python sizing
+        let acct = eng.initLocalAccount(20000, "2026-12-25", "");
+        const evMidOn = eng.evaluateUserSignals({{
+          slot: "midday",
+          latestData: {{
+            slot: "midday",
+            target_trade_date: "2026-12-25",
+            sentiment: {{ score: 68 }},
+            candidates: midCands,
+            decision_gates: {{ market_ok: true, sentiment_ok: true, zb_rate_ok: true, vol_ratio_ok: true, buy_cutoff_hit: false, sell_cutoff_hit: false, blocked_reasons: [] }},
+          }},
+          trackedQuotes: {{ is_closed: false, quotes_by_code: {{}}, boards_by_code: {{}} }},
+          localAccount: acct,
+          userSettings: {{ ...st.DEFAULT_USER_SETTINGS }},
+          accountDefaults: input.account_cfg,
+        }});
+
+        // 2. Midday OFF -> blocked cleanly
+        const evMidOff = eng.evaluateUserSignals({{
+          slot: "midday",
+          latestData: {{
+            slot: "midday",
+            target_trade_date: "2026-12-25",
+            sentiment: {{ score: 68 }},
+            candidates: midCands,
+            decision_gates: {{ market_ok: true, sentiment_ok: true, buy_cutoff_hit: false, sell_cutoff_hit: false, blocked_reasons: [] }},
+          }},
+          trackedQuotes: {{ is_closed: false, quotes_by_code: {{}}, boards_by_code: {{}} }},
+          localAccount: acct,
+          userSettings: offSettings,
+          accountDefaults: input.account_cfg,
+        }});
+
+        // 3. Anti-washout midday sell check on 2 old holdings in retreating board BK1
+        let acctSell = eng.initLocalAccount(20000, "2026-12-24", "2026-12-24");
+        acctSell = eng.applyManualBuy(acctSell, {{ code: "600101", name: "逆势老仓", boardCode: "BK1", boardName: "半导体", shares: 300, price: 10.0, buyDate: "2026-12-24", stopLoss: 9.4, takeProfit: 10.8 }}, input.account_cfg.fees);
+        acctSell = eng.applyManualBuy(acctSell, {{ code: "600102", name: "走弱老仓", boardCode: "BK1", boardName: "半导体", shares: 300, price: 10.0, buyDate: "2026-12-24", stopLoss: 9.4, takeProfit: 10.8 }}, input.account_cfg.fees);
+        const evMidSell = eng.evaluateUserSignals({{
+          slot: "midday",
+          latestData: {{
+            slot: "midday",
+            target_trade_date: "2026-12-25",
+            sentiment: {{ score: 50 }},
+            candidates: [],
+            decision_gates: {{ market_ok: false, sentiment_ok: false, buy_cutoff_hit: false, sell_cutoff_hit: false, blocked_reasons: ["情绪不足"] }},
+          }},
+          trackedQuotes: {{
+            is_closed: false,
+            quotes_by_code: {{
+              "600101": {{ price: 10.25, pct_chg: 2.5, vwap: 10.15, suspended: false }},
+              "600102": {{ price: 9.85, pct_chg: -1.5, vwap: 9.95, suspended: false }},
+            }},
+            boards_by_code: {{ BK1: {{ board_name: "半导体", stage: "退潮", in_top20: true, excess_pct: -1.2 }} }},
+          }},
+          localAccount: acctSell,
+          userSettings: {{ ...st.DEFAULT_USER_SETTINGS }},
+          accountDefaults: input.account_cfg,
+        }});
+
+        // 4. Queue 1 midday pending BUY (600501 on BK1) -> 14:30 MUST deduct slot/cash/board and buy ONLY 600502 (BK2)
+        acct = eng.queuePendingOrder(acct, {{
+          tradeDate: "2026-12-25", sourceSlot: "midday", side: "BUY",
+          code: "600501", name: "午盘龙A", boardCode: "BK1", boardName: "半导体",
+          score: 86, ma5: 10.20, shares: evMidOn.buySignals[0].shares,
+          refPrice: 10.50, maxBuyPrice: 10.66, stopLoss: 10.08, takeProfit: 11.34, reason: "午盘买入",
+        }});
+        const evClsAfterMid = eng.evaluateUserSignals({{
+          slot: "close_decision",
+          latestData: {{
+            slot: "close_decision",
+            target_trade_date: "2026-12-25",
+            sentiment: {{ score: 66 }},
+            candidates: [
+              {{ ...midCands[0], code: "600509", name: "同板BK1", board_code: "BK1" }},
+              midCands[1],
+              {{ ...midCands[1], code: "600503", name: "第三只BK3", board_code: "BK3", board_name: "化工" }},
+            ],
+            decision_gates: {{ market_ok: true, sentiment_ok: true, buy_cutoff_hit: false, sell_cutoff_hit: false, blocked_reasons: [] }},
+          }},
+          trackedQuotes: {{ is_closed: false, quotes_by_code: {{}}, boards_by_code: {{}} }},
+          localAccount: acct,
+          userSettings: {{ ...st.DEFAULT_USER_SETTINGS }},
+          accountDefaults: input.account_cfg,
+        }});
+
+        // 5. Anti-lookahead EOD settlement: queue 14:30 order too, then drop BOTH below ma5 at close ->
+        //    midday 600501 MUST STILL FILL (triggerSource="midday"), close_decision 600502 MUST VOID!
+        acct = eng.queuePendingOrder(acct, {{
+          tradeDate: "2026-12-25", sourceSlot: "close_decision", side: "BUY",
+          code: "600502", name: "午盘龙B", boardCode: "BK2", boardName: "电力",
+          score: 82, ma5: 10.10, shares: evClsAfterMid.buySignals[0].shares,
+          refPrice: 10.40, maxBuyPrice: 10.56, stopLoss: 9.99, takeProfit: 11.23, reason: "尾盘买入",
+        }});
+        const settled = eng.settleLocalAccountDay(acct, {{
+          trade_date: "2026-12-25",
+          quotes_by_code: {{
+            "600501": {{ open: 10.10, high: 10.55, low: 9.90, close: 9.95, prev_close: 10.00, limit_down: 9.00, limit_up: 11.00, suspended: false, corporate_actions: [] }},
+            "600502": {{ open: 10.10, high: 10.45, low: 9.85, close: 9.90, prev_close: 10.00, limit_down: 9.00, limit_up: 11.00, suspended: false, corporate_actions: [] }},
+          }},
+          zt_codes: [], boards_by_code: {{}},
+          benchmark_closes: {{ "000001": 3400, "000300": 4000, "399001": 11000, "399006": 2200, "000688": 1000 }},
+          benchmark_prev_closes: {{ "000001": 3400, "000300": 4000, "399001": 11000, "399006": 2200, "000688": 1000 }},
+        }}, {{ tradeDate: "2026-12-25", feesCfg: input.account_cfg.fees, maxPositions: 2, maxDrawdownPausePct: 0.15 }});
+
+        console.log(JSON.stringify({{
+          defaultMidday,
+          offEnabled: offSettings.enableMiddayTrading,
+          midOnCodes: evMidOn.buySignals.map(s => s.code),
+          midOnFirstShares: evMidOn.buySignals[0]?.shares || 0,
+          midOffCodes: evMidOff.buySignals.map(s => s.code),
+          midOffBlocked: evMidOff.blockedReasons,
+          midSellCodes: evMidSell.sellAlerts.map(s => s.code),
+          clsAfterMidCodes: evClsAfterMid.buySignals.map(s => s.code),
+          settledPosCodes: settled.account.positions.map(p => p.code),
+          settledTriggers: settled.account.trades.map(t => [t.code, t.triggerSource]),
+        }}));
+        """,
+        {"account_cfg": account_cfg},
+    )
+
+    assert js_out["defaultMidday"] is True
+    assert js_out["offEnabled"] is False
+    assert js_out["midOnCodes"] == ["600501", "600502"]
+    assert js_out["midOnFirstShares"] == py_size["shares"]
+    assert js_out["midOffCodes"] == []
+    assert any("午盘" in r for r in js_out["midOffBlocked"])
+    assert js_out["midSellCodes"] == ["600102"]
+    assert js_out["clsAfterMidCodes"] == ["600502"]
+    assert js_out["settledPosCodes"] == ["600501"]
+    assert ["600501", "midday"] in js_out["settledTriggers"]

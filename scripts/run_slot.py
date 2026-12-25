@@ -56,6 +56,8 @@ from ashare.config import (  # noqa: E402
 from ashare.engine.boards import evaluate_boards, load_hot_history, select_drilldown_boards, upsert_hot_history  # noqa: E402
 from ashare.engine.reporting import check_verification_status  # noqa: E402
 from ashare.engine.screener import (  # noqa: E402
+    compute_intraday_microstructure,
+    evaluate_midday_market_gates,
     prepare_public_candidates,
     stage1_filter_candidates,
     stage2_screen_and_rank,
@@ -819,6 +821,18 @@ def run_slot(
                 unlock_min_free_ratio=float(filters_cfg.get("unlock_min_free_ratio", 0.02)),
                 preloss_lookback_days=int(filters_cfg.get("preloss_lookback_days", 180)),
             )
+            rt_quotes_by_code: dict[str, dict[str, Any]] = {}
+            if slot == "midday" and s1_cands:
+                s1_codes = [str(c["code"]) for c in s1_cands]
+                rt_list = _safe_degradable(
+                    lambda: market_src.fetch_realtime_quotes(s1_codes),
+                    [],
+                    "午盘候选实时微结构",
+                    degraded_notes,
+                )
+                for rq in rt_list or []:
+                    rt_quotes_by_code[str(rq["code"])] = dict(rq)
+
             s2_out = stage2_screen_and_rank(
                 stage1_candidates=s1_cands,
                 klines_by_code=klines_by_code,
@@ -829,65 +843,79 @@ def run_slot(
                 filters_cfg=filters_cfg,
                 cal=cal,
                 max_picks=15,
+                slot=slot,
+                realtime_quotes_by_code=rt_quotes_by_code if slot == "midday" else None,
             )
             public_candidates = prepare_public_candidates(
                 scored_candidates=s2_out["all_scored"],
                 strategy_cfg=strategy_cfg,
                 target_trade_date=target_date,
                 limit=15,
+                slot=slot,
             )
 
-            sent_min = float(strategy_cfg.get("sentiment_buy_min", 45))
-            sent_max = float(strategy_cfg.get("sentiment_buy_max", 82))
-            sent_score = sentiment.get("score")
-            sentiment_ok = sent_score is not None and (sent_min <= float(sent_score) <= sent_max)
+            # Corporate actions on public_track + post-fetch SECOND deadline check (both midday and close_decision)
+            if pt_pos_codes:
+                pos_prev_closes = {
+                    c: float(q["prev_close"])
+                    for c, q in live_position_quotes.items()
+                    if not q.get("suspended") and str(q.get("trade_date", "")) == target_date and float(q.get("prev_close") or 0.0) > 0
+                }
+                pt_div_rows_1430 = _apply_public_corporate_actions(
+                    working_pt,
+                    target_trade_date=target_date,
+                    position_prev_closes=pos_prev_closes,
+                    dividend_fetcher=risk_src.fetch_share_bonus_events,
+                    existing_trades=load_public_track_trades(track_dir),
+                )
+                if pt_div_rows_1430:
+                    save_pt = True
+
+            post_fetch_time_bj = now_fn().strftime("%H:%M:%S")
+            effective_time_bj = max(pre_fetch_time_bj, post_fetch_time_bj)
+            pt_sel = select_public_track_orders(
+                state=working_pt,
+                target_trade_date=target_date,
+                now_time_bj=effective_time_bj,
+                sentiment=sentiment,
+                public_candidates=public_candidates,
+                board_lookup=board_eval["board_lookup"],
+                live_position_quotes=live_position_quotes,
+                account_cfg=account_cfg,
+                settings_cfg=settings,
+                force=force,
+                slot=slot,
+            )
+            pt_new_pending = list(pt_sel["sell_signals"]) + list(pt_sel["buy_signals"])
 
             if slot == "midday":
+                mg = evaluate_midday_market_gates(sentiment, strategy_cfg)
+                blocked_public: list[str] = []
+                if pt_sel["buy_cutoff_hit"]:
+                    m_cut = str(((settings.get("slots") or {}).get("midday") or {}).get("buy_cutoff_bj") or "12:55:00")
+                    blocked_public.append(f"已超过午盘买入截止线({m_cut})")
+                blocked_public.extend(mg["blocked_reasons"])
                 decision_gates = {
-                    "sentiment_ok": sentiment_ok,
-                    "buy_cutoff_hit": False,
-                    "sell_cutoff_hit": False,
-                    "blocked_reasons": ["午间时段只看不下单"],
+                    "market_ok": bool(mg["market_ok"]),
+                    "sentiment_ok": bool(mg["sentiment_ok"]),
+                    "zb_rate_ok": bool(mg["zb_rate_ok"]),
+                    "vol_ratio_ok": bool(mg["vol_ratio_ok"]),
+                    "buy_cutoff_hit": bool(pt_sel["buy_cutoff_hit"]),
+                    "sell_cutoff_hit": bool(pt_sel["sell_cutoff_hit"]),
+                    "blocked_reasons": blocked_public,
                 }
             else:
-                # close_decision: corporate actions on public_track + post-fetch SECOND deadline check
-                if pt_pos_codes:
-                    pos_prev_closes = {
-                        c: float(q["prev_close"])
-                        for c, q in live_position_quotes.items()
-                        if not q.get("suspended") and str(q.get("trade_date", "")) == target_date and float(q.get("prev_close") or 0.0) > 0
-                    }
-                    pt_div_rows_1430 = _apply_public_corporate_actions(
-                        working_pt,
-                        target_trade_date=target_date,
-                        position_prev_closes=pos_prev_closes,
-                        dividend_fetcher=risk_src.fetch_share_bonus_events,
-                        existing_trades=load_public_track_trades(track_dir),
-                    )
-                    if pt_div_rows_1430:
-                        save_pt = True
-
-                post_fetch_time_bj = now_fn().strftime("%H:%M:%S")
-                effective_time_bj = max(pre_fetch_time_bj, post_fetch_time_bj)
-                pt_sel = select_public_track_orders(
-                    state=working_pt,
-                    target_trade_date=target_date,
-                    now_time_bj=effective_time_bj,
-                    sentiment=sentiment,
-                    public_candidates=public_candidates,
-                    board_lookup=board_eval["board_lookup"],
-                    live_position_quotes=live_position_quotes,
-                    account_cfg=account_cfg,
-                    settings_cfg=settings,
-                    force=force,
-                )
-                pt_new_pending = list(pt_sel["sell_signals"]) + list(pt_sel["buy_signals"])
-                blocked_public: list[str] = []
+                sent_min = float(strategy_cfg.get("sentiment_buy_min", 45))
+                sent_max = float(strategy_cfg.get("sentiment_buy_max", 82))
+                sent_score = sentiment.get("score")
+                sentiment_ok = sent_score is not None and (sent_min <= float(sent_score) <= sent_max)
+                blocked_public = []
                 if pt_sel["buy_cutoff_hit"]:
                     blocked_public.append("已超过尾盘买入截止线(14:45:00)")
                 if not sentiment_ok:
                     blocked_public.append(f"大盘情绪{sent_score}不在开仓区间[{sent_min:.0f}, {sent_max:.0f}]")
                 decision_gates = {
+                    "market_ok": sentiment_ok,
                     "sentiment_ok": sentiment_ok,
                     "buy_cutoff_hit": bool(pt_sel["buy_cutoff_hit"]),
                     "sell_cutoff_hit": bool(pt_sel["sell_cutoff_hit"]),
@@ -895,33 +923,35 @@ def run_slot(
                 }
                 write_hot_history = True
 
-                # Build live intraday tracked_quotes.json for rolling 15-day symbols (helps phone UI detect 14:30 sell alerts)
-                tracked_codes_1430 = sorted(
-                    set(collect_tracked_codes(snapshots_dir, working_pt, target_date=target_date, cal=cal, lookback_trading_days=tracked_lookback))
-                    | {str(c["code"]) for c in public_candidates}
-                )
-                live_tracked_map: dict[str, dict[str, Any]] = {}
-                if tracked_codes_1430:
-                    rt_tracked = _safe_degradable(lambda: market_src.fetch_realtime_quotes(tracked_codes_1430), [], "跟踪股盘中行情", degraded_notes)
-                    for q in rt_tracked or []:
-                        qc = str(q["code"])
-                        susp = bool(q.get("suspended")) or (bool(q.get("trade_date")) and str(q["trade_date"]) < target_date)
-                        live_tracked_map[qc] = {
-                            "price": float(q.get("price") or 0.0),
-                            "open": float(q.get("open") or 0.0),
-                            "high": float(q.get("high") or 0.0),
-                            "low": float(q.get("low") or 0.0),
-                            "prev_close": float(q.get("prev_close") or 0.0),
-                            "pct_chg": float(q.get("pct_chg") or 0.0),
-                            "suspended": susp,
-                        }
-                tracked_quotes_payload = {
-                    "as_of_date": target_date,
-                    "latest_eod_date": str(working_pt.get("as_of_date") or ""),
-                    "is_closed": False,
-                    "quotes_by_code": live_tracked_map,
-                    "boards_by_code": _compact_boards_map(board_eval["board_lookup"]),
-                }
+            # Build live intraday tracked_quotes.json (both midday & close_decision) including VWAP for phone sell alerts
+            tracked_codes_live = sorted(
+                set(collect_tracked_codes(snapshots_dir, working_pt, target_date=target_date, cal=cal, lookback_trading_days=tracked_lookback))
+                | {str(c["code"]) for c in public_candidates}
+            )
+            live_tracked_map: dict[str, dict[str, Any]] = {}
+            if tracked_codes_live:
+                rt_tracked = _safe_degradable(lambda: market_src.fetch_realtime_quotes(tracked_codes_live), [], "跟踪股盘中行情", degraded_notes)
+                for q in rt_tracked or []:
+                    qc = str(q["code"])
+                    susp = bool(q.get("suspended")) or (bool(q.get("trade_date")) and str(q["trade_date"]) < target_date)
+                    ms_q = compute_intraday_microstructure(q)
+                    live_tracked_map[qc] = {
+                        "price": float(q.get("price") or 0.0),
+                        "open": float(q.get("open") or 0.0),
+                        "high": float(q.get("high") or 0.0),
+                        "low": float(q.get("low") or 0.0),
+                        "prev_close": float(q.get("prev_close") or 0.0),
+                        "pct_chg": float(q.get("pct_chg") or 0.0),
+                        "vwap": ms_q.get("vwap"),
+                        "suspended": susp,
+                    }
+            tracked_quotes_payload = {
+                "as_of_date": target_date,
+                "latest_eod_date": str(working_pt.get("as_of_date") or ""),
+                "is_closed": False,
+                "quotes_by_code": live_tracked_map,
+                "boards_by_code": _compact_boards_map(board_eval["board_lookup"]),
+            }
 
         elif slot == "afterhours":
             indices = market_src.fetch_benchmark_indices(expected_trade_date=target_date, cal=cal)
@@ -1184,9 +1214,9 @@ def run_slot(
     }
 
     if not dry_run:
-        if slot == "close_decision":
+        if slot in ("midday", "close_decision"):
             if pt_new_pending or force:
-                set_public_pending_orders(working_pt, pt_new_pending, target_trade_date=target_date)
+                set_public_pending_orders(working_pt, pt_new_pending, target_trade_date=target_date, source_slot=slot)
                 save_public_track_state(working_pt, track_dir)
             elif save_pt:
                 save_public_track_state(working_pt, track_dir)

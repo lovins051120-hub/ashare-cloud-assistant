@@ -1,4 +1,4 @@
-const SHELL_CACHE = "ashare-pwa-shell-v3";
+const SHELL_CACHE = "ashare-pwa-shell-v4";
 const SHELL_ASSETS = [
   "./",
   "./index.html",

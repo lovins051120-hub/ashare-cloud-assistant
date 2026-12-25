@@ -18,6 +18,7 @@ export const DEFAULT_USER_SETTINGS = Object.freeze({
   commissionMin: 5.0,
   maxPositions: 2,
   showEtfPanel: true,
+  enableMiddayTrading: true,
 });
 
 function getStore(storage) {
@@ -54,6 +55,7 @@ export function sanitizeSettings(parsed) {
     commissionMin: minFee,
     maxPositions: parsed.maxPositions === 1 ? 1 : 2,
     showEtfPanel: parsed.showEtfPanel !== false,
+    enableMiddayTrading: parsed.enableMiddayTrading !== false,
   };
 }
 
@@ -127,7 +129,12 @@ export function normalizeLocalAccount(parsed) {
       rolloverReason: String(p.rolloverReason || ""),
       trackingStatus: String(p.trackingStatus || "tracked"),
     })),
-    pendingOrders: Array.isArray(parsed.pendingOrders) ? parsed.pendingOrders : [],
+    pendingOrders: Array.isArray(parsed.pendingOrders)
+      ? parsed.pendingOrders.map(o => ({
+          ...o,
+          sourceSlot: String(o?.sourceSlot || "close_decision"),
+        }))
+      : [],
     trades: Array.isArray(parsed.trades) ? parsed.trades : [],
     navHistory: Array.isArray(parsed.navHistory) ? parsed.navHistory : [],
   };

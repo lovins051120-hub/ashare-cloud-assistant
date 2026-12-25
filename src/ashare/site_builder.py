@@ -151,6 +151,18 @@ def _compact_public_track_payload(
             }
             for p in (public_track_state.get("positions") or [])
         ],
+        "pending_orders": [
+            {
+                "trade_date": str(o.get("trade_date", "")),
+                "side": str(o.get("side", "")),
+                "source_slot": str(o.get("source_slot") or "close_decision"),
+                "code": str(o.get("code", "")),
+                "name": str(o.get("name", "")),
+                "ref_price": round(float(o.get("ref_price") or 0.0), 2),
+                "reason": str(o.get("reason", "")),
+            }
+            for o in (public_track_state.get("pending_orders") or [])
+        ],
         "recent_trades": recent_trades,
         "nav_history": nav_history,
         "benchmarks_meta": {

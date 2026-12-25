@@ -347,6 +347,323 @@ def score_stock_5dim(
     }
 
 
+def compute_intraday_microstructure(quote: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Compute deterministic morning microstructure features (VWAP, upper shadow, close location, candle)."""
+    if not quote:
+        return {
+            "vwap": None,
+            "vwap_dev": None,
+            "pullback_from_high": None,
+            "close_loc": None,
+            "open_pct": None,
+            "open_ratio": None,
+        }
+    price = float(quote.get("price") or 0.0)
+    prev_close = float(quote.get("prev_close") or 0.0)
+    open_p = float(quote.get("open") or 0.0)
+    high_p = float(quote.get("high") or 0.0)
+    low_p = float(quote.get("low") or 0.0)
+    vol_lots = float(quote.get("volume_lots") or 0.0)
+    amount_yuan = float(quote.get("amount_yuan") or 0.0)
+
+    vwap: float | None = None
+    if vol_lots > 0 and amount_yuan > 0:
+        raw_vwap = amount_yuan / (vol_lots * 100.0)
+        if high_p > 0 and low_p > 0:
+            if low_p * 0.98 <= raw_vwap <= high_p * 1.02:
+                vwap = round(raw_vwap, 4)
+        elif raw_vwap > 0:
+            vwap = round(raw_vwap, 4)
+
+    vwap_dev = round((price - vwap) / vwap, 5) if (vwap is not None and vwap > 0 and price > 0) else None
+    pullback = round(max(0.0, high_p - price) / prev_close, 5) if (high_p > 0 and price > 0 and prev_close > 0) else None
+    if high_p > low_p > 0 and price > 0:
+        close_loc: float | None = round(clamp((price - low_p) / (high_p - low_p), 0.0, 1.0), 4)
+    elif high_p > 0 and high_p == low_p and price > 0:
+        close_loc = 1.0
+    else:
+        close_loc = None
+    open_pct = round((open_p - prev_close) / prev_close, 5) if (open_p > 0 and prev_close > 0) else None
+    open_ratio = round(price / open_p, 5) if (open_p > 0 and price > 0) else None
+
+    return {
+        "vwap": vwap,
+        "vwap_dev": vwap_dev,
+        "pullback_from_high": pullback,
+        "close_loc": close_loc,
+        "open_pct": open_pct,
+        "open_ratio": open_ratio,
+    }
+
+
+def evaluate_midday_market_gates(
+    sentiment: Mapping[str, Any],
+    strategy_cfg: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Evaluate strict 4-gate market filter for 11:35 midday offensive buys."""
+    m_cfg = strategy_cfg.get("midday") or {}
+    enabled = bool(m_cfg.get("enabled", True))
+    sent_min = float(m_cfg.get("sentiment_buy_min", 58))
+    sent_max = float(m_cfg.get("sentiment_buy_max", 82))
+    sent_min_no_zb = float(m_cfg.get("sentiment_buy_min_if_no_zb", 65))
+    max_zb_rate = float(m_cfg.get("max_zb_rate", 0.35))
+    min_vol_ratio = float(m_cfg.get("min_vol_ratio_20d", 0.90))
+
+    metrics = sentiment.get("metrics") or {}
+    score = sentiment.get("score")
+    zb_rate_pct = metrics.get("zb_rate_pct")
+    vol_ratio_20d = metrics.get("vol_ratio_20d")
+
+    blocked: list[str] = []
+    if not enabled:
+        blocked.append("系统配置已关闭午盘买入策略")
+
+    eff_sent_min = sent_min_no_zb if zb_rate_pct is None else sent_min
+    sentiment_ok = score is not None and (eff_sent_min <= float(score) <= sent_max)
+    if not sentiment_ok:
+        if zb_rate_pct is None:
+            blocked.append(f"炸板数据缺失且午盘大盘情绪{score}低于降级门槛{eff_sent_min:.0f}")
+        else:
+            blocked.append(f"午盘大盘情绪{score}不在严格开仓区间[{sent_min:.0f}, {sent_max:.0f}]")
+
+    zb_rate_ok = True
+    if zb_rate_pct is not None and (float(zb_rate_pct) / 100.0) > max_zb_rate + 1e-9:
+        zb_rate_ok = False
+        blocked.append(f"早盘炸板率{float(zb_rate_pct):.1f}%超红线{max_zb_rate*100:.0f}%，防午后跳水")
+
+    vol_ratio_ok = True
+    if vol_ratio_20d is not None and float(vol_ratio_20d) < min_vol_ratio - 1e-9:
+        vol_ratio_ok = False
+        blocked.append(f"早盘折算量能{float(vol_ratio_20d):.2f}倍低于20日均量门槛{min_vol_ratio:.2f}倍")
+    elif vol_ratio_20d is None and (score is None or float(score) < sent_min_no_zb):
+        vol_ratio_ok = False
+        blocked.append(f"早盘量能数据缺失且情绪不足{sent_min_no_zb:.0f}分")
+
+    market_ok = enabled and sentiment_ok and zb_rate_ok and vol_ratio_ok
+    return {
+        "market_ok": market_ok,
+        "sentiment_ok": sentiment_ok,
+        "zb_rate_ok": zb_rate_ok,
+        "vol_ratio_ok": vol_ratio_ok,
+        "blocked_reasons": blocked,
+    }
+
+
+def score_stock_midday_6dim(
+    *,
+    close: float,
+    ma5: float,
+    ma10: float,
+    ma20: float,
+    high10_close: float,
+    vol_ratio_5d: float,
+    est_turnover_rate_pct: float,
+    amount_yuan: float,
+    main_net_inflow_yuan: float | None,
+    board_main_rank: int,
+    lhb_net_buy_yi: float | None,
+    microstructure: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Midday 6-dimensional anti-trap stock score (0-100): 25 micro + 20 trend/vol + 15 TR + 15 flow + 15 rank + 10 LHB."""
+    ms = microstructure or {}
+    vwap_dev = ms.get("vwap_dev")
+    pullback = ms.get("pullback_from_high")
+    close_loc = ms.get("close_loc")
+    open_pct = ms.get("open_pct")
+    open_ratio = ms.get("open_ratio")
+
+    # 1. Morning intraday microstructure (25 pts)
+    if vwap_dev is None:
+        vwap_score = 5.0
+        vwap_tag = "均价线暂缺"
+    elif 0.0 <= float(vwap_dev) <= 0.025:
+        vwap_score = 10.0
+        vwap_tag = "站稳均价线"
+    elif (-0.003 <= float(vwap_dev) < 0.0) or (0.025 < float(vwap_dev) <= 0.04):
+        vwap_score = 6.0
+        vwap_tag = "贴近均价线" if float(vwap_dev) < 0.0 else "偏离均价偏高"
+    elif float(vwap_dev) > 0.04:
+        vwap_score = 3.0
+        vwap_tag = "远离均价防回踩"
+    else:
+        vwap_score = 0.0
+        vwap_tag = "跌破早盘均价"
+
+    if pullback is None or close_loc is None:
+        shadow_score = 5.0
+        shadow_tag = "分时形态暂缺"
+    elif float(pullback) <= 0.010 and float(close_loc) >= 0.80:
+        shadow_score = 10.0
+        shadow_tag = "光头强承接"
+    elif float(pullback) <= 0.020 and float(close_loc) >= 0.65:
+        shadow_score = 7.0
+        shadow_tag = "早盘承接稳"
+    elif float(pullback) <= 0.025 and float(close_loc) >= 0.55:
+        shadow_score = 4.0
+        shadow_tag = "小幅上影"
+    else:
+        shadow_score = 0.0
+        shadow_tag = "长上影回落"
+
+    if open_ratio is None or open_pct is None:
+        candle_score = 2.5
+    elif float(open_ratio) > 1.0 and float(open_pct) <= 0.04:
+        candle_score = 5.0
+    elif float(open_ratio) >= 1.0:
+        candle_score = 3.0
+    else:
+        candle_score = 0.0
+
+    micro_score = vwap_score + shadow_score + candle_score
+    micro_tag = f"{vwap_tag}/{shadow_tag}"
+
+    # 2. Daily trend & volume pattern (20 pts)
+    if ma5 > 0 and ma10 > 0 and close > ma5 > ma10:
+        ma_score = 8.0
+        ma_tag = "均线多头"
+    elif ma20 > 0 and close > ma20:
+        ma_score = 4.0
+        ma_tag = "站上20日线"
+    else:
+        ma_score = 0.0
+        ma_tag = "均线偏弱"
+
+    ma5_dev = ((close - ma5) / ma5) if ma5 > 0 else 9.9
+    breakout_full = high10_close > 0 and close >= high10_close and vol_ratio_5d >= 1.3
+    pullback_full = -0.01 <= ma5_dev <= 0.02 and vol_ratio_5d <= 0.9
+    breakout_near = high10_close > 0 and close >= high10_close * 0.98 and vol_ratio_5d >= 1.0
+    pullback_near = -0.02 <= ma5_dev <= 0.04 and vol_ratio_5d <= 1.1
+
+    if breakout_full or pullback_full:
+        pattern_score = 12.0
+        pattern_tag = "放量突破" if breakout_full else "缩量回踩5日线"
+    elif breakout_near or pullback_near:
+        pattern_score = 6.0
+        pattern_tag = "贴近突破" if breakout_near else "回踩接近5日线"
+    else:
+        pattern_score = 0.0
+        pattern_tag = "形态一般"
+    trend_vol_score = ma_score + pattern_score
+
+    # 3. Projected full-day turnover rate health (15 pts)
+    tr = float(est_turnover_rate_pct)
+    if 5.0 <= tr <= 16.0:
+        tr_score = 15.0
+    elif 1.5 <= tr < 5.0:
+        tr_score = 3.0 + 12.0 * (tr - 1.5) / 3.5
+    elif 16.0 < tr <= 28.0:
+        tr_score = 15.0 - 12.0 * (tr - 16.0) / 12.0
+    else:
+        tr_score = 0.0
+
+    # 4. Morning main net inflow ratio (15 pts)
+    if main_net_inflow_yuan is None:
+        flow_score = 7.5
+    else:
+        flow_ratio = float(main_net_inflow_yuan) / max(float(amount_yuan), 1.0)
+        flow_score = 15.0 * clamp((flow_ratio + 0.03) / 0.09, 0.0, 1.0)
+
+    # 5. Intra-board Main-Board rank (15 pts)
+    if board_main_rank == 1:
+        rank_score = 15.0
+    elif board_main_rank in (2, 3):
+        rank_score = 12.0
+    elif board_main_rank in (4, 5):
+        rank_score = 8.0
+    else:
+        rank_score = 4.0
+
+    # 6. Dragon-Tiger List 5d net buy (10 pts)
+    if lhb_net_buy_yi is None:
+        lhb_score = 5.0
+    elif lhb_net_buy_yi > 0:
+        lhb_score = 5.0 + 5.0 * clamp(lhb_net_buy_yi / 0.5, 0.0, 1.0)
+    elif lhb_net_buy_yi >= -0.2:
+        lhb_score = 5.0 * (1.0 + lhb_net_buy_yi / 0.2)
+    else:
+        lhb_score = 0.0
+
+    total = round(clamp(micro_score + trend_vol_score + tr_score + flow_score + rank_score + lhb_score, 0.0, 100.0), 1)
+    return {
+        "score": total,
+        "components": {
+            "micro_25": round(micro_score, 2),
+            "trend_vol_20": round(trend_vol_score, 2),
+            "turnover_15": round(tr_score, 2),
+            "fundflow_15": round(flow_score, 2),
+            "board_rank_15": round(rank_score, 2),
+            "lhb_10": round(lhb_score, 2),
+        },
+        "tags": {
+            "ma_tag": ma_tag,
+            "pattern_tag": pattern_tag,
+            "micro_tag": micro_tag,
+        },
+    }
+
+
+def check_midday_microstructure_vetoes(
+    cand: Mapping[str, Any],
+    microstructure: Mapping[str, Any] | None,
+    strategy_cfg: Mapping[str, Any],
+) -> list[str]:
+    """Hard anti-trap vetoes for 11:35 midday buys (VWAP, upper shadow, close location, fake red candle, min pct_chg)."""
+    m_cfg = strategy_cfg.get("midday") or {}
+    min_pct = float(m_cfg.get("min_pct_chg", 1.5))
+    max_pb = float(m_cfg.get("max_pullback_from_high", 0.025))
+    min_loc = float(m_cfg.get("min_close_loc", 0.55))
+    min_vwap_dev = float(m_cfg.get("min_vwap_dev", -0.003))
+    max_open_pct = float(m_cfg.get("max_open_pct_if_red_candle", 0.04))
+    min_open_ratio = float(m_cfg.get("min_open_ratio", 0.995))
+
+    reasons: list[str] = []
+    pct_chg = float(cand.get("pct_chg") or 0.0)
+    if pct_chg < min_pct - 1e-9:
+        reasons.append(f"早盘涨幅{pct_chg:.1f}%低于启动门槛{min_pct:.1f}%")
+
+    ms = microstructure or {}
+    vwap_dev = ms.get("vwap_dev")
+    pullback = ms.get("pullback_from_high")
+    close_loc = ms.get("close_loc")
+    open_pct = ms.get("open_pct")
+    open_ratio = ms.get("open_ratio")
+
+    if vwap_dev is not None and float(vwap_dev) < min_vwap_dev - 1e-9:
+        reasons.append(f"跌破早盘分时均价({float(vwap_dev)*100:.2f}%)")
+    if pullback is not None and float(pullback) > max_pb + 1e-9:
+        reasons.append(f"早盘冲高回落{float(pullback)*100:.1f}%超{max_pb*100:.1f}%红线(长上影)")
+    if close_loc is not None and float(close_loc) < min_loc - 1e-9:
+        reasons.append(f"11:30收于早盘振幅下半区({float(close_loc)*100:.0f}%)")
+    if open_pct is not None and open_ratio is not None:
+        if float(open_pct) > max_open_pct + 1e-9 and float(open_ratio) < 1.0 - 1e-9:
+            reasons.append(f"高开{float(open_pct)*100:.1f}%后高开低走(假阴线)")
+        elif float(open_ratio) < min_open_ratio - 1e-9:
+            reasons.append("早盘走低收阴(低于开盘价)")
+    return reasons
+
+
+def is_midday_retreat_sell_confirmed(quote: Mapping[str, Any] | None) -> bool:
+    """Anti-washout guard for midday board-retreat sells: require stock itself to be red (<0%) or below VWAP."""
+    if not quote:
+        return True
+    price = float(quote.get("price") or 0.0)
+    prev_close = float(quote.get("prev_close") or 0.0)
+    pct_raw = quote.get("pct_chg")
+    pct_chg: float | None = float(pct_raw) if pct_raw is not None else (
+        ((price - prev_close) / prev_close * 100.0) if (price > 0 and prev_close > 0) else None
+    )
+    ms = compute_intraday_microstructure(quote)
+    vwap = ms.get("vwap")
+
+    if pct_chg is None and vwap is None:
+        return True
+    if pct_chg is not None and pct_chg < 0.0:
+        return True
+    if vwap is not None and price > 0 and price < float(vwap):
+        return True
+    return False
+
+
 def _compute_kline_indicators(
     bars: list[dict[str, Any]],
     *,
@@ -389,6 +706,8 @@ def stage2_screen_and_rank(
     filters_cfg: Mapping[str, Any],
     cal: TradingCalendar | None = None,
     max_picks: int = 5,
+    slot: str = "close_decision",
+    realtime_quotes_by_code: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run Stage 2 K-line + risk + 5-dim scoring; never pad picks when <3 qualify."""
     total_s1 = len(stage1_candidates)
@@ -449,28 +768,52 @@ def stage2_screen_and_rank(
         lhb_net_yi = float(lhb_rec["net_buy_yi"]) if lhb_rec is not None else None
         main_flow = cand.get("main_net_inflow_yuan")
 
-        s5 = score_stock_5dim(
-            close=float(cand["price"]),
-            ma5=ind["ma5"],
-            ma10=ind["ma10"],
-            ma20=ind["ma20"],
-            high10_close=ind["high10_close"],
-            vol_ratio_5d=ind["vol_ratio_5d"],
-            est_turnover_rate_pct=float(cand["est_turnover_rate_pct"]),
-            amount_yuan=float(cand["amount_yuan"]),
-            main_net_inflow_yuan=float(main_flow) if main_flow is not None else None,
-            board_main_rank=int(cand["board_main_rank"]),
-            lhb_net_buy_yi=lhb_net_yi,
-        )
+        micro: dict[str, Any] = {}
+        if slot == "midday":
+            rt_q = (realtime_quotes_by_code or {}).get(code)
+            merged_q = dict(cand)
+            if rt_q:
+                merged_q.update(rt_q)
+            micro = compute_intraday_microstructure(merged_q)
+            s_out = score_stock_midday_6dim(
+                close=float(cand["price"]),
+                ma5=ind["ma5"],
+                ma10=ind["ma10"],
+                ma20=ind["ma20"],
+                high10_close=ind["high10_close"],
+                vol_ratio_5d=ind["vol_ratio_5d"],
+                est_turnover_rate_pct=float(cand["est_turnover_rate_pct"]),
+                amount_yuan=float(cand["amount_yuan"]),
+                main_net_inflow_yuan=float(main_flow) if main_flow is not None else None,
+                board_main_rank=int(cand["board_main_rank"]),
+                lhb_net_buy_yi=lhb_net_yi,
+                microstructure=micro,
+            )
+        else:
+            s_out = score_stock_5dim(
+                close=float(cand["price"]),
+                ma5=ind["ma5"],
+                ma10=ind["ma10"],
+                ma20=ind["ma20"],
+                high10_close=ind["high10_close"],
+                vol_ratio_5d=ind["vol_ratio_5d"],
+                est_turnover_rate_pct=float(cand["est_turnover_rate_pct"]),
+                amount_yuan=float(cand["amount_yuan"]),
+                main_net_inflow_yuan=float(main_flow) if main_flow is not None else None,
+                board_main_rank=int(cand["board_main_rank"]),
+                lhb_net_buy_yi=lhb_net_yi,
+            )
 
         item = dict(cand)
         item.update(ind)
         item.update(
             {
-                "score": s5["score"],
-                "score_components": s5["components"],
-                "ma_tag": s5["tags"]["ma_tag"],
-                "pattern_tag": s5["tags"]["pattern_tag"],
+                "score": s_out["score"],
+                "score_components": s_out["components"],
+                "ma_tag": s_out["tags"]["ma_tag"],
+                "pattern_tag": s_out["tags"]["pattern_tag"],
+                "micro_tag": s_out["tags"].get("micro_tag", ""),
+                "microstructure": micro,
                 "lhb_net_buy_yi": lhb_net_yi,
             }
         )
@@ -492,6 +835,7 @@ def calc_trade_levels(
     ma5: float,
     strategy_cfg: Mapping[str, Any],
     trade_date: str | None = None,
+    slot: str = "close_decision",
 ) -> dict[str, Any]:
     """Compute stop-loss (strictly clamped < ref_price), take-profit, chase cap, and abandon rule."""
     limit_down, limit_up = calc_limit_prices(prev_close, code, is_st=False, trade_date=trade_date)
@@ -512,10 +856,15 @@ def calc_trade_levels(
     stop_loss = round_half_up(min(max(lower_bound, ma5_stop), upper_bound), 2)
     take_profit = round_half_up(ref_price * (1.0 + tp_pct), 2)
 
-    abandon_rule = (
-        f"14:50前突破追高上限({max_buy_price:.2f}) / 封死涨停({limit_up:.2f}) / "
-        f"尾盘收盘跌破5日线({ma5:.2f})则放弃"
-    )
+    if slot == "midday":
+        abandon_rule = (
+            f"13:00午后开盘突破追高上限({max_buy_price:.2f}) / 封死涨停({limit_up:.2f})则放弃"
+        )
+    else:
+        abandon_rule = (
+            f"14:50前突破追高上限({max_buy_price:.2f}) / 封死涨停({limit_up:.2f}) / "
+            f"尾盘收盘跌破5日线({ma5:.2f})则放弃"
+        )
     return {
         "limit_down": limit_down,
         "limit_up": limit_up,
@@ -532,9 +881,15 @@ def _build_plain_buy_reason(cand: Mapping[str, Any]) -> str:
         f"{cand['board_name']}({cand['board_stage']})",
         f"板内主板第{cand['board_main_rank']}名",
         f"{cand['ma_tag']}/{cand['pattern_tag']}",
-        f"折算换手{cand['est_turnover_rate_pct']:.1f}%",
-        f"量比{cand['vol_ratio_5d']:.2f}",
     ]
+    if cand.get("micro_tag"):
+        parts.append(str(cand["micro_tag"]))
+    parts.extend(
+        [
+            f"折算换手{cand['est_turnover_rate_pct']:.1f}%",
+            f"量比{cand['vol_ratio_5d']:.2f}",
+        ]
+    )
     flow = cand.get("main_net_inflow_yuan")
     if flow is not None:
         parts.append(f"主力净{'流入' if flow >= 0 else '流出'}{abs(flow)/1e8:.2f}亿")
@@ -554,9 +909,11 @@ def prepare_public_candidates(
     strategy_cfg: Mapping[str, Any],
     target_trade_date: str,
     limit: int = 15,
+    slot: str = "close_decision",
 ) -> list[dict[str, Any]]:
     """Enrich up to Top 15 scored Main Board candidates with capital-agnostic levels and public rule status."""
-    min_score = float(strategy_cfg.get("min_stock_score", 72))
+    m_cfg = strategy_cfg.get("midday") or {}
+    min_score = float(m_cfg.get("min_stock_score", 76)) if slot == "midday" else float(strategy_cfg.get("min_stock_score", 72))
     out: list[dict[str, Any]] = []
 
     for cand in scored_candidates[:limit]:
@@ -566,6 +923,7 @@ def prepare_public_candidates(
         ma5 = round_half_up(float(cand.get("ma5") or 0.0), 2)
         score = float(cand.get("score") or 0.0)
         bstage = str(cand.get("board_stage") or "")
+        micro = dict(cand.get("microstructure") or {})
 
         levels = calc_trade_levels(
             ref_price=ref_price,
@@ -574,6 +932,7 @@ def prepare_public_candidates(
             ma5=ma5,
             strategy_cfg=strategy_cfg,
             trade_date=target_trade_date,
+            slot=slot,
         )
 
         block_reasons: list[str] = []
@@ -583,6 +942,8 @@ def prepare_public_candidates(
             block_reasons.append(f"个股得分{score:.1f}低于门槛{min_score:.0f}")
         if levels["headroom_to_limit"] < 0.02 - 1e-9:
             block_reasons.append(f"距涨停空间仅{levels['headroom_to_limit']*100:.1f}%不足2%")
+        if slot == "midday":
+            block_reasons.extend(check_midday_microstructure_vetoes(cand, micro, strategy_cfg))
 
         out.append(
             {
@@ -608,6 +969,8 @@ def prepare_public_candidates(
                 "score_components": cand.get("score_components") or {},
                 "ma_tag": str(cand.get("ma_tag") or ""),
                 "pattern_tag": str(cand.get("pattern_tag") or ""),
+                "micro_tag": str(cand.get("micro_tag") or ""),
+                "microstructure": micro,
                 "limit_down": levels["limit_down"],
                 "limit_up": levels["limit_up"],
                 "headroom_to_limit": levels["headroom_to_limit"],
@@ -637,11 +1000,11 @@ def generate_close_decision_signals(
     settings_cfg: Mapping[str, Any],
     force: bool = False,
 ) -> dict[str, Any]:
-    """Generate 14:30 SELL & BUY signals with real-time drawdown guard, intraday trigger sync, and dual cutoffs.
+    """Generate 11:35 midday or 14:30 close_decision SELL & BUY signals with drawdown guard & dual cutoffs.
 
-    Strictly forbids generating BUY/SELL orders on any slot other than 'close_decision'.
+    Strictly forbids generating BUY/SELL orders on any slot other than 'midday' and 'close_decision'.
     """
-    if slot != "close_decision":
+    if slot not in ("midday", "close_decision"):
         return {
             "buy_signals": [],
             "sell_signals": [],
@@ -652,21 +1015,30 @@ def generate_close_decision_signals(
             "live_buy_paused": bool(account_state.get("buy_paused", False)),
         }
 
+    is_midday = slot == "midday"
     strategy_cfg = settings_cfg.get("strategy") or {}
-    slot_cfg = (settings_cfg.get("slots") or {}).get("close_decision") or {}
-    buy_cutoff = str(slot_cfg.get("buy_cutoff_bj") or "14:45:00")
-    sell_cutoff = str(slot_cfg.get("sell_cutoff_bj") or "14:54:00")
+    m_cfg = strategy_cfg.get("midday") or {}
+    slot_cfg = (settings_cfg.get("slots") or {}).get(slot) or {}
+    buy_cutoff = str(slot_cfg.get("buy_cutoff_bj") or ("12:55:00" if is_midday else "14:45:00"))
+    sell_cutoff = str(slot_cfg.get("sell_cutoff_bj") or ("13:05:00" if is_midday else "14:54:00"))
     buy_cutoff_hit = (not force) and _time_gt(now_time_bj, buy_cutoff)
     sell_cutoff_hit = (not force) and _time_gt(now_time_bj, sell_cutoff)
 
     positions = list(account_state.get("positions") or [])
+    existing_pending = [
+        o for o in (account_state.get("pending_orders") or [])
+        if str(o.get("trade_date", "")) == target_trade_date and str(o.get("source_slot") or "close_decision") != slot
+    ]
+    pending_sell_codes = {str(o["code"]) for o in existing_pending if str(o.get("side", "")).upper() == "SELL"}
+    pending_buy_orders = [o for o in existing_pending if str(o.get("side", "")).upper() == "BUY"]
+
     available_cash = float(account_state.get("cash", 0.0))
     total_units = float(account_state.get("total_shares_units", 0.0))
     peak_nav = float(account_state.get("peak_unit_nav", 1.0))
     max_positions = int(account_cfg.get("max_positions", 2))
     max_dd_pct = float((account_cfg.get("risk") or {}).get("max_drawdown_pause_pct", 0.15))
 
-    # Recompute live market value & real-time drawdown at 14:30
+    # Recompute live market value & real-time drawdown
     live_mv = 0.0
     intraday_triggered: list[dict[str, Any]] = []
     sell_signals: list[dict[str, Any]] = []
@@ -712,7 +1084,7 @@ def generate_close_decision_signals(
                     }
                 )
 
-        if sellable <= 0 or suspended or sell_cutoff_hit:
+        if sellable <= 0 or suspended or sell_cutoff_hit or code in pending_sell_codes:
             continue
 
         sell_reason = ""
@@ -728,16 +1100,21 @@ def generate_close_decision_signals(
             if bk:
                 binfo = board_lookup.get(bk)
                 if binfo is not None:
-                    if binfo.get("stage") == STAGE_RETREAT:
-                        sell_reason = f"所属板块{binfo['board_name']}转入退潮"
-                    elif not binfo.get("in_top20", True) and float(binfo.get("excess_pct", 0.0)) < -0.5:
-                        sell_reason = f"所属板块{binfo['board_name']}跌出前20且跑输大盘{binfo['excess_pct']:.1f}%"
+                    board_weak = binfo.get("stage") == STAGE_RETREAT or (
+                        not binfo.get("in_top20", True) and float(binfo.get("excess_pct", 0.0)) < -0.5
+                    )
+                    if board_weak and (not is_midday or is_midday_retreat_sell_confirmed(q)):
+                        if binfo.get("stage") == STAGE_RETREAT:
+                            sell_reason = f"所属板块{binfo['board_name']}转入退潮" + ("且个股走弱" if is_midday else "")
+                        else:
+                            sell_reason = f"所属板块{binfo['board_name']}跌出前20且跑输大盘{binfo['excess_pct']:.1f}%"
 
         if sell_reason:
             sell_signals.append(
                 {
                     "order_id": f"{target_trade_date}:SELL:{code}",
                     "trade_date": target_trade_date,
+                    "source_slot": slot,
                     "signal_time_bj": now_time_bj,
                     "side": "SELL",
                     "action_label": sell_action,
@@ -763,33 +1140,55 @@ def generate_close_decision_signals(
     live_dd_pct = max(0.0, (eff_peak - live_unit_nav) / eff_peak) if eff_peak > 0 else 0.0
     live_buy_paused = bool(account_state.get("buy_paused", False)) or (live_dd_pct > max_dd_pct)
 
+    # Account for cash/slots already reserved by earlier same-day pending BUYs (e.g. midday -> close_decision)
+    fees_cfg = account_cfg["fees"]
+    slip = float(fees_cfg.get("slippage_one_way_pct", 0.0010))
+    reserved_cash = 0.0
+    for po in pending_buy_orders:
+        p_shares = int(po.get("shares") or 0)
+        p_ref = float(po.get("ref_price") or 0.0)
+        if p_shares > 0 and p_ref > 0:
+            g = round_half_up(round_half_up(p_ref * (1.0 + slip), 2) * p_shares, 2)
+            reserved_cash += g + calc_buy_fee(g, fees_cfg)["total"]
+
     # BUY decision gates (strictly uses settled cash & slots_left; never recycles same-day SELL proceeds)
     buy_blocked_reasons: list[str] = []
-    sent_score = sentiment.get("score")
-    sent_min = float(strategy_cfg.get("sentiment_buy_min", 45))
-    sent_max = float(strategy_cfg.get("sentiment_buy_max", 82))
-    min_stock_score = float(strategy_cfg.get("min_stock_score", 72))
-    slots_left = max(max_positions - len(positions), 0)
+    min_stock_score = float(m_cfg.get("min_stock_score", 76)) if is_midday else float(strategy_cfg.get("min_stock_score", 72))
+    slots_left = max(max_positions - len(positions) - len(pending_buy_orders), 0)
 
     if live_buy_paused:
         buy_blocked_reasons.append(f"回撤熔断中（当前回撤{live_dd_pct*100:.1f}%，超15%暂停新买入）")
     if slots_left <= 0:
-        buy_blocked_reasons.append(f"当前已满仓（持仓{len(positions)}/{max_positions}只）")
+        buy_blocked_reasons.append(f"当前已满仓（持仓+挂单{len(positions) + len(pending_buy_orders)}/{max_positions}只）")
     if buy_cutoff_hit:
-        buy_blocked_reasons.append(f"已超过尾盘买入截止线({buy_cutoff})，禁止生成新买单")
-    if sent_score is None or not (sent_min <= float(sent_score) <= sent_max):
-        buy_blocked_reasons.append(
-            f"大盘情绪{sent_score}不在开仓区间[{sent_min:.0f}, {sent_max:.0f}]"
-        )
+        label = "午盘" if is_midday else "尾盘"
+        buy_blocked_reasons.append(f"已超过{label}买入截止线({buy_cutoff})，禁止生成新买单")
 
-    held_codes = {str(p["code"]) for p in positions}
-    occupied_boards = {str(p.get("board_code") or "").strip() for p in positions if str(p.get("board_code") or "").strip()}
+    if is_midday:
+        mg = evaluate_midday_market_gates(sentiment, strategy_cfg)
+        if not mg["market_ok"]:
+            buy_blocked_reasons.extend(mg["blocked_reasons"])
+    else:
+        sent_score = sentiment.get("score")
+        sent_min = float(strategy_cfg.get("sentiment_buy_min", 45))
+        sent_max = float(strategy_cfg.get("sentiment_buy_max", 82))
+        if sent_score is None or not (sent_min <= float(sent_score) <= sent_max):
+            buy_blocked_reasons.append(
+                f"大盘情绪{sent_score}不在开仓区间[{sent_min:.0f}, {sent_max:.0f}]"
+            )
+
+    held_codes = {str(p["code"]) for p in positions} | {str(o["code"]) for o in pending_buy_orders}
+    occupied_boards = {
+        str(p.get("board_code") or "").strip() for p in positions if str(p.get("board_code") or "").strip()
+    } | {
+        str(o.get("board_code") or "").strip() for o in pending_buy_orders if str(o.get("board_code") or "").strip()
+    }
     buy_signals: list[dict[str, Any]] = []
     watchlist: list[dict[str, Any]] = []
 
-    remaining_cash = available_cash
+    remaining_cash = round_half_up(max(0.0, available_cash - reserved_cash), 2)
     remaining_slots = slots_left
-    a_min = calc_min_economic_amount(account_cfg["fees"])
+    a_min = calc_min_economic_amount(fees_cfg)
     can_buy_globally = len(buy_blocked_reasons) == 0
 
     for cand in candidates:
@@ -808,11 +1207,12 @@ def generate_close_decision_signals(
             ma5=ma5,
             strategy_cfg=strategy_cfg,
             trade_date=target_trade_date,
+            slot=slot,
         )
 
         missing: list[str] = []
         if code in held_codes:
-            missing.append("已持有该股")
+            missing.append("已持有或已挂单该股")
         if bk and bk in occupied_boards:
             missing.append(f"同板块({cand['board_name']})已有持仓/买单")
         if bstage not in ATTACK_STAGES:
@@ -821,6 +1221,8 @@ def generate_close_decision_signals(
             missing.append(f"个股得分{score:.1f}低于门槛{min_stock_score:.0f}")
         if levels["headroom_to_limit"] < 0.02 - 1e-9:
             missing.append(f"距涨停空间仅{levels['headroom_to_limit']*100:.1f}%不足2%")
+        if is_midday:
+            missing.extend(check_midday_microstructure_vetoes(cand, cand.get("microstructure"), strategy_cfg))
 
         selected_as_buy = False
         if can_buy_globally and remaining_slots > 0 and not missing:
@@ -839,6 +1241,7 @@ def generate_close_decision_signals(
                     {
                         "order_id": f"{target_trade_date}:BUY:{code}",
                         "trade_date": target_trade_date,
+                        "source_slot": slot,
                         "signal_time_bj": now_time_bj,
                         "side": "BUY",
                         "code": code,
@@ -893,3 +1296,6 @@ def generate_close_decision_signals(
         "buy_cutoff_hit": buy_cutoff_hit,
         "sell_cutoff_hit": sell_cutoff_hit,
     }
+
+
+generate_decision_signals = generate_close_decision_signals

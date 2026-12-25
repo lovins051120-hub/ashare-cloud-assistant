@@ -426,11 +426,11 @@ def test_stop_loss_clamp_live_drawdown_dual_cutoffs_and_midday_block() -> None:
         "main_net_inflow_yuan": 4e7,
     }
 
-    # 1. midday must NEVER emit BUY/SELL orders
-    mid = generate_close_decision_signals(
-        slot="midday",
+    # 1. Non-trading slots (e.g. premarket) must NEVER emit BUY/SELL orders
+    pre = generate_close_decision_signals(
+        slot="premarket",
         target_trade_date="2026-12-25",
-        now_time_bj="11:35:00",
+        now_time_bj="08:30:00",
         sentiment={"score": 68.0},
         candidates=[cand],
         board_lookup={"BK1": {"board_name": "半导体", "stage": STAGE_RETREAT, "in_top20": True, "excess_pct": -1.0}},
@@ -439,8 +439,8 @@ def test_stop_loss_clamp_live_drawdown_dual_cutoffs_and_midday_block() -> None:
         account_cfg=account_cfg,
         settings_cfg=settings,
     )
-    assert mid["buy_signals"] == []
-    assert mid["sell_signals"] == []
+    assert pre["buy_signals"] == []
+    assert pre["sell_signals"] == []
 
     # 2. At 14:48 (>14:45 BUY cutoff, <=14:54 SELL cutoff): BUY blocked, SELL STILL ALLOWED, intraday trigger synced!
     res_cutoff = generate_close_decision_signals(
@@ -648,3 +648,301 @@ def test_stage1_capital_agnostic_and_prepare_public_candidates_top15() -> None:
     # Lower-scoring candidate below 72 is flagged as not qualifying
     low_cands = [c for c in pub if c["score"] < 72.0]
     assert low_cands and all(not c["qualifies_public_rules"] for c in low_cands)
+
+
+def test_midday_4_market_gates_strict_enforcement() -> None:
+    from ashare.engine.screener import evaluate_midday_market_gates
+
+    settings = load_settings()
+    scfg = settings["strategy"]
+
+    # 1. Strong healthy morning -> PASS
+    ok_res = evaluate_midday_market_gates(
+        {"applicable": True, "score": 64.0, "metrics": {"zb_rate_pct": 22.0, "vol_ratio_20d": 1.15}},
+        scfg,
+    )
+    assert ok_res["market_ok"] is True
+    assert ok_res["blocked_reasons"] == []
+
+    # 2. Sentiment 52 (would pass 14:30 [45,82], MUST fail midday [58,82])
+    low_sent = evaluate_midday_market_gates(
+        {"applicable": True, "score": 52.0, "metrics": {"zb_rate_pct": 20.0, "vol_ratio_20d": 1.10}},
+        scfg,
+    )
+    assert low_sent["market_ok"] is False
+    assert low_sent["sentiment_ok"] is False
+
+    # 3. High broken-limit rate > 35% -> BLOCK
+    high_zb = evaluate_midday_market_gates(
+        {"applicable": True, "score": 68.0, "metrics": {"zb_rate_pct": 41.2, "vol_ratio_20d": 1.20}},
+        scfg,
+    )
+    assert high_zb["market_ok"] is False
+    assert high_zb["zb_rate_ok"] is False
+
+    # 4. Missing zb_rate_pct requires elevated sentiment >= 65
+    no_zb_low = evaluate_midday_market_gates(
+        {"applicable": True, "score": 62.0, "metrics": {"zb_rate_pct": None, "vol_ratio_20d": 1.10}},
+        scfg,
+    )
+    assert no_zb_low["market_ok"] is False
+    no_zb_high = evaluate_midday_market_gates(
+        {"applicable": True, "score": 66.0, "metrics": {"zb_rate_pct": None, "vol_ratio_20d": 1.10}},
+        scfg,
+    )
+    assert no_zb_high["market_ok"] is True
+
+    # 5. Low volume ratio < 0.90 -> BLOCK
+    low_vol = evaluate_midday_market_gates(
+        {"applicable": True, "score": 70.0, "metrics": {"zb_rate_pct": 18.0, "vol_ratio_20d": 0.82}},
+        scfg,
+    )
+    assert low_vol["market_ok"] is False
+    assert low_vol["vol_ratio_ok"] is False
+
+
+def test_midday_microstructure_and_6dim_scoring() -> None:
+    from ashare.engine.screener import (
+        compute_intraday_microstructure,
+        prepare_public_candidates,
+        score_stock_midday_6dim,
+    )
+
+    settings = load_settings()
+
+    # Healthy strong morning: open 10.10, low 10.05, high 10.55, price 10.50, prev_close 10.00, vwap 10.35
+    q_good = {
+        "open": 10.10,
+        "high": 10.55,
+        "low": 10.05,
+        "price": 10.50,
+        "prev_close": 10.00,
+        "volume_lots": 100000.0,
+        "amount_yuan": 103500000.0,  # exact vwap 10.35
+    }
+    ms_good = compute_intraday_microstructure(q_good)
+    assert ms_good["vwap"] == 10.35
+    assert ms_good["vwap_dev"] == pytest.approx((10.50 - 10.35) / 10.35, abs=1e-4)
+    assert ms_good["pullback_from_high"] == pytest.approx(0.005, abs=1e-4)
+    assert ms_good["close_loc"] == pytest.approx(0.90, abs=1e-4)
+    assert ms_good["open_pct"] == pytest.approx(0.01, abs=1e-4)
+
+    s_good = score_stock_midday_6dim(
+        close=10.50,
+        ma5=10.20,
+        ma10=10.00,
+        ma20=9.80,
+        high10_close=10.40,
+        vol_ratio_5d=1.6,
+        est_turnover_rate_pct=9.0,
+        amount_yuan=1.035e8,
+        main_net_inflow_yuan=6.5e6,
+        board_main_rank=1,
+        lhb_net_buy_yi=0.5,
+        microstructure=ms_good,
+    )
+    assert s_good["score"] == 100.0
+    assert s_good["components"]["micro_25"] == 25.0
+
+    # Long upper shadow trap: high 10.80 -> price 10.30 (5% pullback, below vwap 10.55)
+    q_trap = {
+        "open": 10.50,  # +5% high open -> fake red/green drop
+        "high": 10.80,
+        "low": 10.20,
+        "price": 10.30,
+        "prev_close": 10.00,
+        "volume_lots": 100000.0,
+        "amount_yuan": 105500000.0,
+    }
+    ms_trap = compute_intraday_microstructure(q_trap)
+    assert ms_trap["pullback_from_high"] == pytest.approx(0.05, abs=1e-4)
+    assert ms_trap["vwap_dev"] < -0.02
+
+    # prepare_public_candidates(slot="midday") enforces score >= 76 and microstructure vetoes
+    pub = prepare_public_candidates(
+        scored_candidates=[
+            {
+                "code": "600501",
+                "name": "午盘强龙",
+                "board_code": "BK1",
+                "board_name": "半导体",
+                "board_stage": STAGE_STRENGTHENING,
+                "board_main_rank": 1,
+                "price": 10.50,
+                "prev_close": 10.00,
+                "pct_chg": 5.0,
+                "ma5": 10.20,
+                "ma10": 10.00,
+                "ma20": 9.80,
+                "est_turnover_yuan": 3.0e8,
+                "est_turnover_rate_pct": 9.0,
+                "vol_ratio_5d": 1.6,
+                "score": 88.0,
+                "score_components": s_good["components"],
+                "ma_tag": "均线多头",
+                "pattern_tag": "放量突破",
+                "micro_tag": "站稳均价线/光头承接",
+                "microstructure": ms_good,
+                "main_net_inflow_yuan": 3.0e7,
+                "lhb_net_buy_yi": 0.2,
+            },
+            {
+                "code": "600502",
+                "name": "长上影诱多",
+                "board_code": "BK1",
+                "board_name": "半导体",
+                "board_stage": STAGE_STRENGTHENING,
+                "board_main_rank": 2,
+                "price": 10.30,
+                "prev_close": 10.00,
+                "pct_chg": 3.0,
+                "ma5": 10.10,
+                "ma10": 9.90,
+                "ma20": 9.70,
+                "est_turnover_yuan": 3.0e8,
+                "est_turnover_rate_pct": 9.0,
+                "vol_ratio_5d": 1.6,
+                "score": 78.0,
+                "score_components": {},
+                "ma_tag": "均线多头",
+                "pattern_tag": "放量突破",
+                "micro_tag": "破均价线/长上影回落",
+                "microstructure": ms_trap,
+                "main_net_inflow_yuan": 3.0e7,
+                "lhb_net_buy_yi": 0.0,
+            },
+            {
+                "code": "600503",
+                "name": "低分不足76",
+                "board_code": "BK2",
+                "board_name": "电力",
+                "board_stage": STAGE_STRENGTHENING,
+                "board_main_rank": 1,
+                "price": 10.50,
+                "prev_close": 10.00,
+                "pct_chg": 5.0,
+                "ma5": 10.20,
+                "ma10": 10.00,
+                "ma20": 9.80,
+                "est_turnover_yuan": 3.0e8,
+                "est_turnover_rate_pct": 9.0,
+                "vol_ratio_5d": 1.6,
+                "score": 74.5,  # passes 72 close_decision, MUST fail 76 midday!
+                "score_components": {},
+                "ma_tag": "均线多头",
+                "pattern_tag": "放量突破",
+                "microstructure": ms_good,
+                "main_net_inflow_yuan": 1.0e7,
+                "lhb_net_buy_yi": None,
+            },
+        ],
+        strategy_cfg=settings["strategy"],
+        target_trade_date="2026-12-25",
+        slot="midday",
+        limit=15,
+    )
+    by_code = {c["code"]: c for c in pub}
+    assert by_code["600501"]["qualifies_public_rules"] is True
+    assert "13:00" in by_code["600501"]["abandon_rule"]
+    assert by_code["600502"]["qualifies_public_rules"] is False
+    assert any("均价" in r or "上影" in r or "回落" in r for r in by_code["600502"]["rule_block_reasons"])
+    assert by_code["600503"]["qualifies_public_rules"] is False
+    assert any("76" in r for r in by_code["600503"]["rule_block_reasons"])
+
+
+def test_midday_sell_anti_washout_protection_and_full_position_buy() -> None:
+    account_cfg = load_account_config()
+    settings = load_settings()
+
+    pos_strong = {
+        "code": "600101",
+        "name": "逆势扛住老仓",
+        "board_code": "BK1",
+        "board_name": "半导体",
+        "shares": 100,
+        "sellable_shares": 100,
+        "avg_cost": 10.0,
+        "buy_date": "2026-12-24",
+        "last_close": 10.0,
+        "stop_loss": 9.40,
+        "take_profit": 10.80,
+    }
+    pos_weak = {
+        "code": "600102",
+        "name": "随板块走弱老仓",
+        "board_code": "BK1",
+        "board_name": "半导体",
+        "shares": 100,
+        "sellable_shares": 100,
+        "avg_cost": 10.0,
+        "buy_date": "2026-12-24",
+        "last_close": 10.0,
+        "stop_loss": 9.40,
+        "take_profit": 10.80,
+    }
+    board_lookup = {"BK1": {"board_name": "半导体", "stage": STAGE_RETREAT, "in_top20": True, "excess_pct": -1.2}}
+    # 600101 is green + above VWAP -> anti-washout MUST keep it at midday!
+    # 600102 is red & below VWAP -> MUST trigger midday retreat sell!
+    live_quotes = {
+        "600101": {"price": 10.25, "open": 10.05, "high": 10.30, "low": 10.00, "prev_close": 10.00, "pct_chg": 2.5, "volume_lots": 10000.0, "amount_yuan": 10150000.0, "suspended": False},
+        "600102": {"price": 9.85, "open": 10.00, "high": 10.05, "low": 9.80, "prev_close": 10.00, "pct_chg": -1.5, "volume_lots": 10000.0, "amount_yuan": 9950000.0, "suspended": False},
+    }
+    res_sell = generate_close_decision_signals(
+        slot="midday",
+        target_trade_date="2026-12-25",
+        now_time_bj="11:35:00",
+        sentiment={"applicable": True, "score": 66.0, "metrics": {"zb_rate_pct": 20.0, "vol_ratio_20d": 1.15}},
+        candidates=[],
+        board_lookup=board_lookup,
+        account_state={"cash": 5000.0, "total_shares_units": 7000.0, "peak_unit_nav": 1.0, "buy_paused": False, "positions": [pos_strong, pos_weak]},
+        live_position_quotes=live_quotes,
+        account_cfg=account_cfg,
+        settings_cfg=settings,
+    )
+    assert [s["code"] for s in res_sell["sell_signals"]] == ["600102"]
+
+    # Empty account + 2 qualifying distinct-board midday stocks -> full-position buys BOTH (2 slots)
+    good_ms = {"vwap": 10.30, "vwap_dev": 0.015, "pullback_from_high": 0.005, "close_loc": 0.90, "open_pct": 0.01, "open_ratio": 1.03}
+    cands_2 = [
+        {
+            "code": "600301", "name": "午盘龙头A", "board_code": "BK2", "board_name": "电力",
+            "board_stage": STAGE_STARTING, "board_main_rank": 1, "price": 10.45, "prev_close": 10.0, "pct_chg": 4.5,
+            "ma5": 10.10, "score": 86.0, "ma_tag": "均线多头", "pattern_tag": "放量突破",
+            "est_turnover_rate_pct": 8.0, "vol_ratio_5d": 1.5, "main_net_inflow_yuan": 3e7, "microstructure": good_ms,
+        },
+        {
+            "code": "600302", "name": "午盘龙头B", "board_code": "BK3", "board_name": "化工",
+            "board_stage": STAGE_STRENGTHENING, "board_main_rank": 1, "price": 10.40, "prev_close": 10.0, "pct_chg": 4.0,
+            "ma5": 10.05, "score": 82.0, "ma_tag": "均线多头", "pattern_tag": "放量突破",
+            "est_turnover_rate_pct": 7.5, "vol_ratio_5d": 1.4, "main_net_inflow_yuan": 2e7, "microstructure": good_ms,
+        },
+    ]
+    res_buy = generate_close_decision_signals(
+        slot="midday",
+        target_trade_date="2026-12-25",
+        now_time_bj="11:35:00",
+        sentiment={"applicable": True, "score": 66.0, "metrics": {"zb_rate_pct": 20.0, "vol_ratio_20d": 1.15}},
+        candidates=cands_2,
+        board_lookup={},
+        account_state={"cash": 20000.0, "total_shares_units": 20000.0, "peak_unit_nav": 1.0, "buy_paused": False, "positions": []},
+        live_position_quotes={},
+        account_cfg=account_cfg,
+        settings_cfg=settings,
+    )
+    assert [b["code"] for b in res_buy["buy_signals"]] == ["600301", "600302"]
+
+    # After 12:55 buy cutoff -> midday BUY blocked!
+    res_late = generate_close_decision_signals(
+        slot="midday",
+        target_trade_date="2026-12-25",
+        now_time_bj="12:56:00",
+        sentiment={"applicable": True, "score": 66.0, "metrics": {"zb_rate_pct": 20.0, "vol_ratio_20d": 1.15}},
+        candidates=cands_2,
+        board_lookup={},
+        account_state={"cash": 20000.0, "total_shares_units": 20000.0, "peak_unit_nav": 1.0, "buy_paused": False, "positions": []},
+        live_position_quotes={},
+        account_cfg=account_cfg,
+        settings_cfg=settings,
+    )
+    assert res_late["buy_cutoff_hit"] is True
+    assert res_late["buy_signals"] == []

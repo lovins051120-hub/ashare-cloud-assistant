@@ -142,3 +142,15 @@ def test_ux_polish_empty_chart_no_dashed_line_guide_sync_meta_and_etf_toggle() -
     assert "getNextScheduledSlotText" in app_js
     assert "showEtfPanel" in app_js and "showEtfPanel" in storage_js
     assert "收盘复盘·次日重点观察主板股" in app_js
+
+
+def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
+    app_js = (SITE_DIR / "js" / "app.js").read_text(encoding="utf-8")
+    storage_js = (SITE_DIR / "js" / "storage.js").read_text(encoding="utf-8")
+    sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
+
+    assert "enableMiddayTrading" in storage_js
+    assert "enableMiddayTrading" in app_js
+    assert "午盘买入建议" in app_js
+    assert "micro_tag" in app_js or "microstructure" in app_js
+    assert "ashare-pwa-shell-v4" in sw_js
