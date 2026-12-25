@@ -1,0 +1,819 @@
+"""Two-stage low-frequency stock screener, exact fee/sizing calculator, and 14:30 signal generator."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Iterable, Mapping
+
+from ashare.calendar import TradingCalendar
+from ashare.engine.boards import ATTACK_STAGES, STAGE_RETREAT
+from ashare.engine.sentiment import clamp, estimate_full_day_value
+from ashare.sources.market import (
+    calc_limit_prices,
+    is_main_board_stock,
+    is_st_name,
+    round_half_up,
+)
+
+
+def calc_buy_fee(gross: float, fees_cfg: Mapping[str, Any]) -> dict[str, float]:
+    """Exact A-share buy-side commission (min 5 RMB) + transfer fee."""
+    if gross <= 0:
+        return {"commission": 0.0, "transfer_fee": 0.0, "total": 0.0}
+    r_c = float(fees_cfg["commission_rate"])
+    c_min = float(fees_cfg["commission_min"])
+    r_t = float(fees_cfg["transfer_fee_rate"])
+    comm = max(round_half_up(gross * r_c, 2), round_half_up(c_min, 2))
+    tr = round_half_up(gross * r_t, 2)
+    return {"commission": comm, "transfer_fee": tr, "total": round_half_up(comm + tr, 2)}
+
+
+def calc_sell_fee(gross: float, fees_cfg: Mapping[str, Any]) -> dict[str, float]:
+    """Exact A-share sell-side commission (min 5 RMB) + transfer fee + stamp duty."""
+    if gross <= 0:
+        return {"commission": 0.0, "transfer_fee": 0.0, "stamp_duty": 0.0, "total": 0.0}
+    r_c = float(fees_cfg["commission_rate"])
+    c_min = float(fees_cfg["commission_min"])
+    r_t = float(fees_cfg["transfer_fee_rate"])
+    r_s = float(fees_cfg["sell_stamp_duty_rate"])
+    comm = max(round_half_up(gross * r_c, 2), round_half_up(c_min, 2))
+    tr = round_half_up(gross * r_t, 2)
+    stamp = round_half_up(gross * r_s, 2)
+    return {
+        "commission": comm,
+        "transfer_fee": tr,
+        "stamp_duty": stamp,
+        "total": round_half_up(comm + tr + stamp, 2),
+    }
+
+
+def roundtrip_fee_pct(gross: float, fees_cfg: Mapping[str, Any]) -> float:
+    """Exact discrete round-trip fee ratio using identical cent-rounded fee formulas."""
+    if gross <= 0:
+        return float("inf")
+    total_fee = calc_buy_fee(gross, fees_cfg)["total"] + calc_sell_fee(gross, fees_cfg)["total"]
+    return total_fee / gross
+
+
+def calc_min_economic_amount(fees_cfg: Mapping[str, Any]) -> int:
+    """Return smallest positive integer RMB amount whose cent-rounded roundtrip_fee_pct <= F_max."""
+    r_c = float(fees_cfg["commission_rate"])
+    c_min = float(fees_cfg["commission_min"])
+    r_t = float(fees_cfg["transfer_fee_rate"])
+    r_s = float(fees_cfg["sell_stamp_duty_rate"])
+    f_max = float(fees_cfg["max_roundtrip_fee_pct"])
+    if f_max <= 2.0 * r_c + 2.0 * r_t + r_s:
+        raise ValueError("fees.max_roundtrip_fee_pct must exceed 2*commission + 2*transfer + stamp_duty")
+
+    denom = f_max - 2.0 * r_t - r_s
+    approx = max(1, int((2.0 * c_min) / denom)) if denom > 0 else 1
+    start = max(1, approx - 20)
+    for amt in range(start, approx + 5000):
+        if roundtrip_fee_pct(float(amt), fees_cfg) <= f_max + 1e-12:
+            return amt
+    return approx
+
+
+def max_affordable_lots(
+    price_buf: float,
+    budget: float,
+    fees_cfg: Mapping[str, Any],
+    *,
+    lot_size: int = 100,
+) -> int:
+    """Return largest integer multiple of lot_size affordable under budget (including buy-side fees)."""
+    if price_buf <= 0 or budget <= 0 or lot_size <= 0:
+        return 0
+    lot_cost_approx = price_buf * lot_size
+    hi_lots = int(budget // lot_cost_approx)
+    while hi_lots > 0:
+        shares = hi_lots * lot_size
+        gross = round_half_up(shares * price_buf, 2)
+        needed = round_half_up(gross + calc_buy_fee(gross, fees_cfg)["total"], 2)
+        if needed <= budget + 1e-9:
+            return shares
+        hi_lots -= 1
+    return 0
+
+
+def calc_single_order_size(
+    ref_price: float,
+    *,
+    remaining_cash: float,
+    remaining_slots: int,
+    total_equity: float,
+    account_cfg: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Dynamic lot-aware position sizing for arbitrary custom capital & equity."""
+    fees_cfg = account_cfg["fees"]
+    lot_size = int(account_cfg.get("lot_size", 100))
+    slip = float(fees_cfg.get("slippage_one_way_pct", 0.0010))
+    f_max = float(fees_cfg["max_roundtrip_fee_pct"])
+    a_min = calc_min_economic_amount(fees_cfg)
+
+    if remaining_slots <= 0 or remaining_cash <= 0 or ref_price <= 0:
+        return {"eligible": False, "shares": 0, "a_min": a_min, "reason": "无可用仓位或资金"}
+
+    p_buf = round_half_up(ref_price * (1.0 + slip), 2)
+    budget_split = remaining_cash / remaining_slots
+    shares = max_affordable_lots(p_buf, budget_split, fees_cfg, lot_size=lot_size)
+    consolidated = False
+
+    # Lot-aware consolidation eliminates lot-size price dead zones for small/medium custom capitals.
+    if (
+        remaining_slots > 1
+        and (shares < lot_size or round_half_up(shares * ref_price, 2) < a_min)
+        and (remaining_cash >= a_min or total_equity < a_min)
+    ):
+        shares = max_affordable_lots(p_buf, remaining_cash, fees_cfg, lot_size=lot_size)
+        consolidated = True
+
+    if shares < lot_size:
+        return {
+            "eligible": False,
+            "shares": 0,
+            "a_min": a_min,
+            "reason": "可用现金买不起一手（已预留滑点与买方手续费）",
+        }
+
+    gross_ref = round_half_up(shares * ref_price, 2)
+    rt_pct = roundtrip_fee_pct(gross_ref, fees_cfg)
+    high_fee_warning = False
+    if rt_pct > f_max + 1e-12:
+        if total_equity < a_min:
+            # Tiny custom equity (< A_min): allow max lots with explicit high-fee reminder instead of deadlocking.
+            high_fee_warning = True
+        else:
+            # Total equity >= A_min (including leftover fragment cash after holding 1 position): reject fragment order.
+            return {
+                "eligible": False,
+                "shares": 0,
+                "a_min": a_min,
+                "reason": f"单笔{gross_ref:.0f}元往返费率{rt_pct*100:.2f}%超过上限{f_max*100:.2f}%，不开碎片仓",
+            }
+
+    gross_buf = round_half_up(shares * p_buf, 2)
+    buy_fee_buf = calc_buy_fee(gross_buf, fees_cfg)["total"]
+    cash_needed = round_half_up(gross_buf + buy_fee_buf, 2)
+    return {
+        "eligible": True,
+        "shares": shares,
+        "p_buf": p_buf,
+        "gross_ref": gross_ref,
+        "cash_needed": cash_needed,
+        "rt_fee_pct": round(rt_pct, 6),
+        "consolidated": consolidated,
+        "high_fee_warning": high_fee_warning,
+        "a_min": a_min,
+        "reason": "",
+    }
+
+
+def stage1_filter_candidates(
+    *,
+    attack_boards: list[dict[str, Any]],
+    constituents_by_board: Mapping[str, list[dict[str, Any]]],
+    total_equity: float,
+    account_cfg: Mapping[str, Any],
+    filters_cfg: Mapping[str, Any],
+    quote_time_bj: str | datetime | None = None,
+    is_closed: bool = False,
+    top_n: int = 20,
+) -> list[dict[str, Any]]:
+    """Stage 1 watchlist pre-filter (decoupled from available_cash so full-position & midday still emit watchlist)."""
+    fees_cfg = account_cfg["fees"]
+    lot_size = int(account_cfg.get("lot_size", 100))
+    slip = float(fees_cfg.get("slippage_one_way_pct", 0.0010))
+    min_turnover = float(filters_cfg.get("min_avg_turnover_5d_yuan", 1e8))
+    min_tr = float(filters_cfg.get("min_turnover_rate_pct", 1.5))
+
+    # Boards are expected sorted by strength_score descending; keep highest-strength board per stock.
+    best_by_code: dict[str, dict[str, Any]] = {}
+    for board in attack_boards:
+        bk = str(board["board_code"])
+        bname = str(board["board_name"])
+        bstage = str(board["stage"])
+        bstrength = float(board.get("strength_score", 0.0))
+        members = constituents_by_board.get(bk) or []
+
+        # Compute Main-Board-only rank within this board by pct_chg descending
+        mb_members = [
+            m
+            for m in members
+            if is_main_board_stock(str(m.get("code", "")))
+            and not is_st_name(str(m.get("name", "")))
+            and not m.get("suspended")
+            and float(m.get("price", 0.0)) > 0
+        ]
+        mb_sorted = sorted(mb_members, key=lambda x: (-float(x.get("pct_chg", 0.0)), -float(x.get("amount_yuan", 0.0))))
+        rank_in_board = {str(m["code"]): idx + 1 for idx, m in enumerate(mb_sorted)}
+
+        for m in mb_sorted:
+            code = str(m["code"])
+            price = float(m.get("price", 0.0))
+            amount_yuan = float(m.get("amount_yuan", 0.0))
+            tr_pct = float(m.get("turnover_rate_pct", 0.0))
+            pct_chg = float(m.get("pct_chg", 0.0))
+
+            est_turnover = estimate_full_day_value(amount_yuan, quote_time_bj, is_closed=is_closed)
+            est_tr = estimate_full_day_value(tr_pct, quote_time_bj, is_closed=is_closed)
+            if est_turnover < min_turnover or est_tr < min_tr:
+                continue
+
+            # Affordability against total_equity (watchlist pool)
+            p_buf = round_half_up(price * (1.0 + slip), 2)
+            gross_1lot = round_half_up(p_buf * lot_size, 2)
+            if gross_1lot + calc_buy_fee(gross_1lot, fees_cfg)["total"] > total_equity + 1e-9:
+                continue
+
+            pre_rank_score = est_turnover * (1.0 + clamp(pct_chg, -3.0, 10.0) / 20.0)
+            cand = dict(m)
+            cand.update(
+                {
+                    "board_code": bk,
+                    "board_name": bname,
+                    "board_stage": bstage,
+                    "board_strength_score": bstrength,
+                    "board_main_rank": rank_in_board.get(code, 99),
+                    "est_turnover_yuan": round(est_turnover, 2),
+                    "est_turnover_rate_pct": round(est_tr, 2),
+                    "pre_rank_score": round(pre_rank_score, 2),
+                }
+            )
+            prev = best_by_code.get(code)
+            if prev is None or bstrength > float(prev["board_strength_score"]):
+                best_by_code[code] = cand
+
+    ranked = sorted(best_by_code.values(), key=lambda x: (-x["pre_rank_score"], x["code"]))
+    return ranked[:top_n]
+
+
+def score_stock_5dim(
+    *,
+    close: float,
+    ma5: float,
+    ma10: float,
+    ma20: float,
+    high10_close: float,
+    vol_ratio_5d: float,
+    est_turnover_rate_pct: float,
+    amount_yuan: float,
+    main_net_inflow_yuan: float | None,
+    board_main_rank: int,
+    lhb_net_buy_yi: float | None,
+) -> dict[str, Any]:
+    """Exact 5-dimensional stock score (0-100) matching v4 plan."""
+    # 1. Trend & volume pattern (30 pts)
+    if ma5 > 0 and ma10 > 0 and close > ma5 > ma10:
+        ma_score = 12.0
+        ma_tag = "均线多头"
+    elif ma20 > 0 and close > ma20:
+        ma_score = 6.0
+        ma_tag = "站上20日线"
+    else:
+        ma_score = 0.0
+        ma_tag = "均线偏弱"
+
+    ma5_dev = ((close - ma5) / ma5) if ma5 > 0 else 9.9
+    breakout_full = high10_close > 0 and close >= high10_close and vol_ratio_5d >= 1.3
+    pullback_full = -0.01 <= ma5_dev <= 0.02 and vol_ratio_5d <= 0.9
+    breakout_near = high10_close > 0 and close >= high10_close * 0.98 and vol_ratio_5d >= 1.0
+    pullback_near = -0.02 <= ma5_dev <= 0.04 and vol_ratio_5d <= 1.1
+
+    if breakout_full or pullback_full:
+        pattern_score = 18.0
+        pattern_tag = "放量突破" if breakout_full else "缩量回踩5日线"
+    elif breakout_near or pullback_near:
+        pattern_score = 9.0
+        pattern_tag = "贴近突破" if breakout_near else "回踩接近5日线"
+    else:
+        pattern_score = 0.0
+        pattern_tag = "形态一般"
+    trend_vol_score = ma_score + pattern_score
+
+    # 2. Turnover rate health (20 pts)
+    tr = float(est_turnover_rate_pct)
+    if 4.0 <= tr <= 15.0:
+        tr_score = 20.0
+    elif 1.5 <= tr < 4.0:
+        tr_score = 5.0 + 15.0 * (tr - 1.5) / 2.5
+    elif 15.0 < tr <= 28.0:
+        tr_score = 20.0 - 15.0 * (tr - 15.0) / 13.0
+    else:
+        tr_score = 0.0
+
+    # 3. Main net inflow (20 pts)
+    if main_net_inflow_yuan is None:
+        flow_score = 10.0
+    else:
+        flow_ratio = float(main_net_inflow_yuan) / max(float(amount_yuan), 1.0)
+        flow_score = 20.0 * clamp((flow_ratio + 0.03) / 0.09, 0.0, 1.0)
+
+    # 4. Intra-board Main-Board rank (20 pts)
+    if board_main_rank == 1:
+        rank_score = 20.0
+    elif board_main_rank in (2, 3):
+        rank_score = 15.0
+    elif board_main_rank in (4, 5):
+        rank_score = 10.0
+    else:
+        rank_score = 5.0
+
+    # 5. Dragon-Tiger List 5d net buy (10 pts, continuous across [-0.2, 0])
+    if lhb_net_buy_yi is None:
+        lhb_score = 5.0
+    elif lhb_net_buy_yi > 0:
+        lhb_score = 5.0 + 5.0 * clamp(lhb_net_buy_yi / 0.5, 0.0, 1.0)
+    elif lhb_net_buy_yi >= -0.2:
+        lhb_score = 5.0 * (1.0 + lhb_net_buy_yi / 0.2)
+    else:
+        lhb_score = 0.0
+
+    total = round(clamp(trend_vol_score + tr_score + flow_score + rank_score + lhb_score, 0.0, 100.0), 1)
+    return {
+        "score": total,
+        "components": {
+            "trend_vol_30": round(trend_vol_score, 2),
+            "turnover_20": round(tr_score, 2),
+            "fundflow_20": round(flow_score, 2),
+            "board_rank_20": round(rank_score, 2),
+            "lhb_10": round(lhb_score, 2),
+        },
+        "tags": {
+            "ma_tag": ma_tag,
+            "pattern_tag": pattern_tag,
+        },
+    }
+
+
+def _compute_kline_indicators(
+    bars: list[dict[str, Any]],
+    *,
+    target_trade_date: str,
+    live_price: float,
+    est_turnover_yuan: float,
+) -> dict[str, Any] | None:
+    prior = [b for b in bars if str(b.get("date", "")) < target_trade_date and float(b.get("close", 0.0)) > 0]
+    if len(prior) < 20:
+        return None
+    prev_5 = prior[-5:]
+    prev_5d_avg_turnover = sum(float(b.get("amount_yuan", 0.0)) for b in prev_5) / len(prev_5)
+    high10_close = max(float(b["close"]) for b in prior[-10:])
+
+    # Include today's live price as the latest close when computing MA5/MA10/MA20
+    closes = [float(b["close"]) for b in prior] + [float(live_price)]
+    ma5 = round(sum(closes[-5:]) / 5.0, 4)
+    ma10 = round(sum(closes[-10:]) / 10.0, 4)
+    ma20 = round(sum(closes[-20:]) / 20.0, 4)
+    vol_ratio_5d = (est_turnover_yuan / prev_5d_avg_turnover) if prev_5d_avg_turnover > 0 else 0.0
+    return {
+        "ma5": round(ma5, 2),
+        "ma10": round(ma10, 2),
+        "ma20": round(ma20, 2),
+        "high10_close": round(high10_close, 2),
+        "prev_5d_avg_turnover_yuan": round(prev_5d_avg_turnover, 2),
+        "vol_ratio_5d": round(vol_ratio_5d, 2),
+        "bar_count": len(bars),
+    }
+
+
+def stage2_screen_and_rank(
+    *,
+    stage1_candidates: list[dict[str, Any]],
+    klines_by_code: Mapping[str, list[dict[str, Any]]],
+    kline_failed_codes: Iterable[str] = (),
+    risk_results: Mapping[str, Mapping[str, Any]] = {},
+    lhb_by_code: Mapping[str, Mapping[str, Any]] = {},
+    target_trade_date: str,
+    filters_cfg: Mapping[str, Any],
+    cal: TradingCalendar | None = None,
+    max_picks: int = 5,
+) -> dict[str, Any]:
+    """Run Stage 2 K-line + risk + 5-dim scoring; never pad picks when <3 qualify."""
+    total_s1 = len(stage1_candidates)
+    failed_list = list(kline_failed_codes)
+    if total_s1 > 0 and (len(failed_list) / total_s1) > 0.20:
+        raise RuntimeError(
+            f"Stage 2 K线请求失败率过高 ({len(failed_list)}/{total_s1})，触发异常中止"
+        )
+
+    min_listed_days = int(filters_cfg.get("min_listed_trading_days", 60))
+    min_avg_5d = float(filters_cfg.get("min_avg_turnover_5d_yuan", 1e8))
+
+    scored: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+
+    for cand in stage1_candidates:
+        code = str(cand["code"])
+        name = str(cand["name"])
+
+        # 1. Listing age >= 60 trading days
+        listed_days = cal.listed_trading_days(cand.get("list_date"), target_trade_date) if cal else None
+        bars = klines_by_code.get(code) or []
+        if listed_days is not None and listed_days < min_listed_days:
+            rejected.append({"code": code, "name": name, "reason": f"上市不足{min_listed_days}个交易日({listed_days}天)"})
+            continue
+        if listed_days is None and len(bars) < min_listed_days:
+            rejected.append({"code": code, "name": name, "reason": f"历史K线不足{min_listed_days}根"})
+            continue
+
+        # 2. Targeted risk screening
+        rk = risk_results.get(code)
+        if not rk or not rk.get("passed"):
+            reasons = rk.get("reasons") if rk else ["排雷数据缺失"]
+            rejected.append({"code": code, "name": name, "reason": "; ".join(reasons)})
+            continue
+
+        # 3. K-line indicators & 5d average turnover >= 1e8
+        ind = _compute_kline_indicators(
+            bars,
+            target_trade_date=target_trade_date,
+            live_price=float(cand["price"]),
+            est_turnover_yuan=float(cand["est_turnover_yuan"]),
+        )
+        if ind is None:
+            rejected.append({"code": code, "name": name, "reason": "K线样本不足20日"})
+            continue
+        if ind["prev_5d_avg_turnover_yuan"] < min_avg_5d:
+            rejected.append(
+                {
+                    "code": code,
+                    "name": name,
+                    "reason": f"近5日均额{ind['prev_5d_avg_turnover_yuan']/1e8:.2f}亿低于1亿门槛",
+                }
+            )
+            continue
+
+        lhb_rec = lhb_by_code.get(code)
+        lhb_net_yi = float(lhb_rec["net_buy_yi"]) if lhb_rec is not None else None
+        main_flow = cand.get("main_net_inflow_yuan")
+
+        s5 = score_stock_5dim(
+            close=float(cand["price"]),
+            ma5=ind["ma5"],
+            ma10=ind["ma10"],
+            ma20=ind["ma20"],
+            high10_close=ind["high10_close"],
+            vol_ratio_5d=ind["vol_ratio_5d"],
+            est_turnover_rate_pct=float(cand["est_turnover_rate_pct"]),
+            amount_yuan=float(cand["amount_yuan"]),
+            main_net_inflow_yuan=float(main_flow) if main_flow is not None else None,
+            board_main_rank=int(cand["board_main_rank"]),
+            lhb_net_buy_yi=lhb_net_yi,
+        )
+
+        item = dict(cand)
+        item.update(ind)
+        item.update(
+            {
+                "score": s5["score"],
+                "score_components": s5["components"],
+                "ma_tag": s5["tags"]["ma_tag"],
+                "pattern_tag": s5["tags"]["pattern_tag"],
+                "lhb_net_buy_yi": lhb_net_yi,
+            }
+        )
+        scored.append(item)
+
+    scored.sort(key=lambda x: (-x["score"], -x["est_turnover_yuan"], x["code"]))
+    return {
+        "picks": scored[:max_picks],
+        "all_scored": scored,
+        "rejected": rejected,
+    }
+
+
+def calc_trade_levels(
+    *,
+    ref_price: float,
+    prev_close: float,
+    code: str,
+    ma5: float,
+    strategy_cfg: Mapping[str, Any],
+    trade_date: str | None = None,
+) -> dict[str, Any]:
+    """Compute stop-loss (strictly clamped < ref_price), take-profit, chase cap, and abandon rule."""
+    limit_down, limit_up = calc_limit_prices(prev_close, code, is_st=False, trade_date=trade_date)
+    headroom = ((limit_up - ref_price) / prev_close) if prev_close > 0 else 0.0
+    max_buy_price = min(
+        round_half_up(ref_price * 1.015, 2),
+        round_half_up(limit_up * 0.99, 2),
+    )
+
+    min_stop = float(strategy_cfg.get("stop_loss_min_pct", 0.03))
+    max_stop = float(strategy_cfg.get("stop_loss_max_pct", 0.07))
+    tp_pct = float(strategy_cfg.get("take_profit_pct", 0.08))
+
+    # Clamp stop_loss strictly within [-max_stop, -min_stop], never >= ref_price even on deep pullback.
+    lower_bound = ref_price * (1.0 - max_stop)
+    upper_bound = ref_price * (1.0 - min_stop)
+    ma5_stop = ma5 * 0.99 if ma5 > 0 else lower_bound
+    stop_loss = round_half_up(min(max(lower_bound, ma5_stop), upper_bound), 2)
+    take_profit = round_half_up(ref_price * (1.0 + tp_pct), 2)
+
+    abandon_rule = (
+        f"14:50前突破追高上限({max_buy_price:.2f}) / 封死涨停({limit_up:.2f}) / "
+        f"尾盘收盘跌破5日线({ma5:.2f})则放弃"
+    )
+    return {
+        "limit_down": limit_down,
+        "limit_up": limit_up,
+        "headroom_to_limit": round(headroom, 4),
+        "max_buy_price": max_buy_price,
+        "stop_loss": stop_loss,
+        "take_profit": take_profit,
+        "abandon_rule": abandon_rule,
+    }
+
+
+def _build_plain_buy_reason(cand: Mapping[str, Any]) -> str:
+    parts = [
+        f"{cand['board_name']}({cand['board_stage']})",
+        f"板内主板第{cand['board_main_rank']}名",
+        f"{cand['ma_tag']}/{cand['pattern_tag']}",
+        f"折算换手{cand['est_turnover_rate_pct']:.1f}%",
+        f"量比{cand['vol_ratio_5d']:.2f}",
+    ]
+    flow = cand.get("main_net_inflow_yuan")
+    if flow is not None:
+        parts.append(f"主力净{'流入' if flow >= 0 else '流出'}{abs(flow)/1e8:.2f}亿")
+    lhb = cand.get("lhb_net_buy_yi")
+    if lhb is not None and lhb > 0:
+        parts.append(f"近5日龙虎榜净买{lhb:.2f}亿")
+    return "，".join(parts)
+
+
+def _time_gt(now_hhmmss: str, cutoff_hhmmss: str) -> bool:
+    return str(now_hhmmss).strip()[:8] > str(cutoff_hhmmss).strip()[:8]
+
+
+def generate_close_decision_signals(
+    *,
+    slot: str,
+    target_trade_date: str,
+    now_time_bj: str,
+    sentiment: Mapping[str, Any],
+    candidates: list[dict[str, Any]],
+    board_lookup: Mapping[str, Mapping[str, Any]],
+    account_state: Mapping[str, Any],
+    live_position_quotes: Mapping[str, Mapping[str, Any]],
+    account_cfg: Mapping[str, Any],
+    settings_cfg: Mapping[str, Any],
+    force: bool = False,
+) -> dict[str, Any]:
+    """Generate 14:30 SELL & BUY signals with real-time drawdown guard, intraday trigger sync, and dual cutoffs.
+
+    Strictly forbids generating BUY/SELL orders on any slot other than 'close_decision'.
+    """
+    if slot != "close_decision":
+        return {
+            "buy_signals": [],
+            "sell_signals": [],
+            "intraday_triggered": [],
+            "watchlist": candidates[:5],
+            "buy_blocked_reasons": [f"{slot} 时段不生成买卖指令"],
+            "live_drawdown_pct": float(account_state.get("current_drawdown_pct", 0.0)),
+            "live_buy_paused": bool(account_state.get("buy_paused", False)),
+        }
+
+    strategy_cfg = settings_cfg.get("strategy") or {}
+    slot_cfg = (settings_cfg.get("slots") or {}).get("close_decision") or {}
+    buy_cutoff = str(slot_cfg.get("buy_cutoff_bj") or "14:45:00")
+    sell_cutoff = str(slot_cfg.get("sell_cutoff_bj") or "14:54:00")
+    buy_cutoff_hit = (not force) and _time_gt(now_time_bj, buy_cutoff)
+    sell_cutoff_hit = (not force) and _time_gt(now_time_bj, sell_cutoff)
+
+    positions = list(account_state.get("positions") or [])
+    available_cash = float(account_state.get("cash", 0.0))
+    total_units = float(account_state.get("total_shares_units", 0.0))
+    peak_nav = float(account_state.get("peak_unit_nav", 1.0))
+    max_positions = int(account_cfg.get("max_positions", 2))
+    max_dd_pct = float((account_cfg.get("risk") or {}).get("max_drawdown_pause_pct", 0.15))
+
+    # Recompute live market value & real-time drawdown at 14:30
+    live_mv = 0.0
+    intraday_triggered: list[dict[str, Any]] = []
+    sell_signals: list[dict[str, Any]] = []
+
+    for pos in positions:
+        code = str(pos["code"])
+        shares = int(pos["shares"])
+        sellable = int(pos.get("sellable_shares", 0))
+        q = live_position_quotes.get(code) or {}
+        live_price = float(q.get("price") or pos.get("last_close") or pos["avg_cost"])
+        low_p = float(q.get("low") or live_price)
+        high_p = float(q.get("high") or live_price)
+        suspended = bool(q.get("suspended", False))
+        live_mv += shares * live_price
+
+        stop_loss = float(pos.get("stop_loss") or 0.0)
+        take_profit = float(pos.get("take_profit") or 0.0)
+
+        # Sync intraday conditional triggers (low <= stop_loss or high >= take_profit)
+        if sellable > 0 and not suspended:
+            if stop_loss > 0 and low_p <= stop_loss:
+                intraday_triggered.append(
+                    {
+                        "code": code,
+                        "name": pos.get("name", code),
+                        "trigger_type": "止损",
+                        "trigger_price": stop_loss,
+                        "intraday_extreme": low_p,
+                        "live_price": live_price,
+                        "note": f"盘中最低{low_p:.2f}已触及止损{stop_loss:.2f}（盘中已触发条件单）",
+                    }
+                )
+            elif take_profit > 0 and high_p >= take_profit:
+                intraday_triggered.append(
+                    {
+                        "code": code,
+                        "name": pos.get("name", code),
+                        "trigger_type": "止盈",
+                        "trigger_price": take_profit,
+                        "intraday_extreme": high_p,
+                        "live_price": live_price,
+                        "note": f"盘中最高{high_p:.2f}已触及止盈{take_profit:.2f}（盘中已触发条件单）",
+                    }
+                )
+
+        if sellable <= 0 or suspended or sell_cutoff_hit:
+            continue
+
+        sell_reason = ""
+        sell_action = "卖出"
+        if stop_loss > 0 and live_price <= stop_loss:
+            sell_reason = f"现价{live_price:.2f}跌破止损价{stop_loss:.2f}"
+            sell_action = "止损"
+        elif take_profit > 0 and live_price >= take_profit:
+            sell_reason = f"现价{live_price:.2f}达到止盈价{take_profit:.2f}"
+            sell_action = "止盈"
+        else:
+            bk = str(pos.get("board_code") or "").strip()
+            if bk:
+                binfo = board_lookup.get(bk)
+                if binfo is not None:
+                    if binfo.get("stage") == STAGE_RETREAT:
+                        sell_reason = f"所属板块{binfo['board_name']}转入退潮"
+                    elif not binfo.get("in_top20", True) and float(binfo.get("excess_pct", 0.0)) < -0.5:
+                        sell_reason = f"所属板块{binfo['board_name']}跌出前20且跑输大盘{binfo['excess_pct']:.1f}%"
+
+        if sell_reason:
+            sell_signals.append(
+                {
+                    "order_id": f"{target_trade_date}:SELL:{code}",
+                    "trade_date": target_trade_date,
+                    "signal_time_bj": now_time_bj,
+                    "side": "SELL",
+                    "action_label": sell_action,
+                    "code": code,
+                    "name": str(pos.get("name") or code),
+                    "board_code": str(pos.get("board_code") or ""),
+                    "board_name": str(pos.get("board_name") or ""),
+                    "score": 0.0,
+                    "ma5": 0.0,
+                    "shares": sellable,
+                    "ref_price": round_half_up(live_price, 2),
+                    "max_buy_price": 0.0,
+                    "stop_loss": stop_loss,
+                    "take_profit": take_profit,
+                    "abandon_rule": "若收盘封死跌停卖不出则顺延次日开盘卖出",
+                    "reason": sell_reason,
+                }
+            )
+
+    total_equity = round_half_up(available_cash + live_mv, 2)
+    live_unit_nav = (total_equity / total_units) if total_units > 0 else 1.0
+    eff_peak = max(peak_nav, live_unit_nav)
+    live_dd_pct = max(0.0, (eff_peak - live_unit_nav) / eff_peak) if eff_peak > 0 else 0.0
+    live_buy_paused = bool(account_state.get("buy_paused", False)) or (live_dd_pct > max_dd_pct)
+
+    # BUY decision gates (strictly uses settled cash & slots_left; never recycles same-day SELL proceeds)
+    buy_blocked_reasons: list[str] = []
+    sent_score = sentiment.get("score")
+    sent_min = float(strategy_cfg.get("sentiment_buy_min", 45))
+    sent_max = float(strategy_cfg.get("sentiment_buy_max", 82))
+    min_stock_score = float(strategy_cfg.get("min_stock_score", 72))
+    slots_left = max(max_positions - len(positions), 0)
+
+    if live_buy_paused:
+        buy_blocked_reasons.append(f"回撤熔断中（当前回撤{live_dd_pct*100:.1f}%，超15%暂停新买入）")
+    if slots_left <= 0:
+        buy_blocked_reasons.append(f"当前已满仓（持仓{len(positions)}/{max_positions}只）")
+    if buy_cutoff_hit:
+        buy_blocked_reasons.append(f"已超过尾盘买入截止线({buy_cutoff})，禁止生成新买单")
+    if sent_score is None or not (sent_min <= float(sent_score) <= sent_max):
+        buy_blocked_reasons.append(
+            f"大盘情绪{sent_score}不在开仓区间[{sent_min:.0f}, {sent_max:.0f}]"
+        )
+
+    held_codes = {str(p["code"]) for p in positions}
+    occupied_boards = {str(p.get("board_code") or "").strip() for p in positions if str(p.get("board_code") or "").strip()}
+    buy_signals: list[dict[str, Any]] = []
+    watchlist: list[dict[str, Any]] = []
+
+    remaining_cash = available_cash
+    remaining_slots = slots_left
+    a_min = calc_min_economic_amount(account_cfg["fees"])
+    can_buy_globally = len(buy_blocked_reasons) == 0
+
+    for cand in candidates:
+        code = str(cand["code"])
+        bk = str(cand.get("board_code") or "").strip()
+        ref_price = float(cand["price"])
+        prev_close = float(cand.get("prev_close") or ref_price)
+        ma5 = float(cand.get("ma5") or 0.0)
+        score = float(cand.get("score") or 0.0)
+        bstage = str(cand.get("board_stage") or "")
+
+        levels = calc_trade_levels(
+            ref_price=ref_price,
+            prev_close=prev_close,
+            code=code,
+            ma5=ma5,
+            strategy_cfg=strategy_cfg,
+            trade_date=target_trade_date,
+        )
+
+        missing: list[str] = []
+        if code in held_codes:
+            missing.append("已持有该股")
+        if bk and bk in occupied_boards:
+            missing.append(f"同板块({cand['board_name']})已有持仓/买单")
+        if bstage not in ATTACK_STAGES:
+            missing.append(f"板块处于{bstage}非进攻阶段")
+        if score < min_stock_score:
+            missing.append(f"个股得分{score:.1f}低于门槛{min_stock_score:.0f}")
+        if levels["headroom_to_limit"] < 0.02 - 1e-9:
+            missing.append(f"距涨停空间仅{levels['headroom_to_limit']*100:.1f}%不足2%")
+
+        selected_as_buy = False
+        if can_buy_globally and remaining_slots > 0 and not missing:
+            sizing = calc_single_order_size(
+                ref_price,
+                remaining_cash=remaining_cash,
+                remaining_slots=remaining_slots,
+                total_equity=total_equity,
+                account_cfg=account_cfg,
+            )
+            if sizing["eligible"]:
+                reason_txt = _build_plain_buy_reason(cand)
+                if sizing["high_fee_warning"]:
+                    reason_txt += f"（小本金提醒：单笔往返费率约{sizing['rt_fee_pct']*100:.2f}%）"
+                buy_signals.append(
+                    {
+                        "order_id": f"{target_trade_date}:BUY:{code}",
+                        "trade_date": target_trade_date,
+                        "signal_time_bj": now_time_bj,
+                        "side": "BUY",
+                        "code": code,
+                        "name": str(cand["name"]),
+                        "board_code": bk,
+                        "board_name": str(cand["board_name"]),
+                        "score": score,
+                        "ma5": ma5,
+                        "shares": int(sizing["shares"]),
+                        "ref_price": round_half_up(ref_price, 2),
+                        "max_buy_price": levels["max_buy_price"],
+                        "stop_loss": levels["stop_loss"],
+                        "take_profit": levels["take_profit"],
+                        "abandon_rule": levels["abandon_rule"],
+                        "reason": reason_txt,
+                        "rt_fee_pct": sizing["rt_fee_pct"],
+                        "high_fee_warning": sizing["high_fee_warning"],
+                        "consolidated": sizing["consolidated"],
+                    }
+                )
+                remaining_cash = round_half_up(remaining_cash - sizing["cash_needed"], 2)
+                remaining_slots -= 1
+                if bk:
+                    occupied_boards.add(bk)
+                selected_as_buy = True
+                # Stop greedy loop if consolidated, slots exhausted, or remaining cash is fragment (< A_min)
+                if sizing["consolidated"] or remaining_slots == 0 or (total_equity >= a_min and remaining_cash < a_min):
+                    can_buy_globally = False
+            else:
+                missing.append(sizing["reason"])
+
+        if not selected_as_buy:
+            watch_missing = list(missing)
+            if not watch_missing and buy_blocked_reasons:
+                watch_missing.extend(buy_blocked_reasons[:1])
+            elif not watch_missing:
+                watch_missing.append("今日仓位已分配完毕，作观察备选")
+            watch_item = dict(cand)
+            watch_item["missing_conditions"] = watch_missing
+            watchlist.append(watch_item)
+
+    return {
+        "buy_signals": buy_signals,
+        "sell_signals": sell_signals,
+        "intraday_triggered": intraday_triggered,
+        "watchlist": watchlist[:5],
+        "buy_blocked_reasons": buy_blocked_reasons,
+        "live_total_equity": total_equity,
+        "live_unit_nav": round(live_unit_nav, 4),
+        "live_drawdown_pct": round(live_dd_pct, 4),
+        "live_buy_paused": live_buy_paused,
+        "buy_cutoff_hit": buy_cutoff_hit,
+        "sell_cutoff_hit": sell_cutoff_hit,
+    }

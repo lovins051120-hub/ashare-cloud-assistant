@@ -1,0 +1,548 @@
+"""100% pure-Python trader-vernacular 6-slot mobile email templates & 1200-char priority trimmer."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import date
+from pathlib import Path
+from typing import Any, Mapping
+
+BANNED_AI_PHRASES: tuple[str, ...] = (
+    "综上所述",
+    "值得注意的是",
+    "总体来看",
+    "赋能",
+    "生态闭环",
+    "总而言之",
+    "不难发现",
+    "从宏观层面来看",
+)
+
+_DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def assert_no_ai_cliches(text: str) -> None:
+    """Guard against AI-style corporate/essay clichés in generated mobile reports."""
+    found = [p for p in BANNED_AI_PHRASES if p in text]
+    if found:
+        raise ValueError(f"简报命中禁用AI腔词汇: {', '.join(found)}")
+
+
+def check_verification_status(
+    snapshots_dir: Path,
+    target_date: str,
+    *,
+    min_verified_days: int = 180,
+    min_verified_trading_snapshots: int = 120,
+    unverified_tag: str = "【未验证】",
+) -> dict[str, Any]:
+    """Verify forward snapshot history meets BOTH >=180 natural-day span AND >=120 valid trading snapshots."""
+    valid_dates: list[str] = []
+    if snapshots_dir.exists():
+        for child in sorted(snapshots_dir.iterdir()):
+            if not child.is_dir() or not _DATE_DIR_RE.match(child.name):
+                continue
+            if child.name > target_date:
+                continue
+            has_valid = False
+            for fname in ("close_decision.json", "afterhours.json"):
+                fp = child / fname
+                if not fp.exists():
+                    continue
+                try:
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data:
+                        has_valid = True
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+            if has_valid:
+                valid_dates.append(child.name)
+
+    if not valid_dates:
+        return {
+            "verified": False,
+            "tag": unverified_tag,
+            "earliest_date": "",
+            "span_days": 0,
+            "snapshot_days": 0,
+        }
+
+    earliest = valid_dates[0]
+    span_days = (date.fromisoformat(target_date) - date.fromisoformat(earliest)).days
+    snapshot_days = len(valid_dates)
+    verified = span_days >= min_verified_days and snapshot_days >= min_verified_trading_snapshots
+    return {
+        "verified": verified,
+        "tag": "" if verified else unverified_tag,
+        "earliest_date": earliest,
+        "span_days": span_days,
+        "snapshot_days": snapshot_days,
+    }
+
+
+def _join_blocks(blocks: list[str]) -> str:
+    return "\n\n".join(b.strip() for b in blocks if b and b.strip())
+
+
+def trim_sections_to_budget(
+    protected_blocks: list[str],
+    trimmable_sections: list[dict[str, Any]],
+    *,
+    max_chars: int = 1200,
+) -> str:
+    """Keep body <= max_chars by trimming low-priority sections first; NEVER trim protected_blocks.
+
+    Trimming priority order (lowest priority trimmed first):
+      1: watchlist details -> 2: news count -> 3: ETF details -> 4: board details
+    """
+    sections = [
+        {
+            "key": str(sec.get("key", "")),
+            "priority": int(sec.get("priority", 1)),
+            "header": str(sec.get("header", "")),
+            "lines": list(sec.get("lines") or []),
+            "compact": str(sec.get("compact", "")),
+            "dropped": False,
+            "use_compact": False,
+        }
+        for sec in trimmable_sections
+    ]
+
+    def _render_sec(s: dict[str, Any]) -> str:
+        if s["dropped"]:
+            return ""
+        if s["use_compact"]:
+            return s["compact"].strip()
+        if not s["lines"]:
+            return ""
+        body_lines = ([s["header"]] if s["header"] else []) + s["lines"]
+        return "\n".join(body_lines)
+
+    def _assemble() -> str:
+        blocks = list(protected_blocks)
+        for s in sections:
+            txt = _render_sec(s)
+            if txt:
+                blocks.append(txt)
+        return _join_blocks(blocks)
+
+    text = _assemble()
+    if len(text) <= max_chars:
+        return text
+
+    # Trim strictly in ascending priority order: 1 (watchlist) -> 2 (news) -> 3 (etf) -> 4 (boards)
+    for sec in sorted(sections, key=lambda x: x["priority"]):
+        while len(text) > max_chars and not sec["use_compact"] and len(sec["lines"]) > 1:
+            sec["lines"].pop()
+            text = _assemble()
+        if len(text) <= max_chars:
+            break
+        if sec["compact"] and not sec["use_compact"]:
+            sec["use_compact"] = True
+            text = _assemble()
+        if len(text) <= max_chars:
+            break
+        sec["dropped"] = True
+        text = _assemble()
+        if len(text) <= max_chars:
+            break
+
+    return text
+
+
+def _fmt_pct(val: float | None) -> str:
+    if val is None:
+        return "--"
+    return f"{'+' if val >= 0 else ''}{val:.2f}%"
+
+
+def _build_etf_section(etf_panel: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not etf_panel or not etf_panel.get("ok") or not etf_panel.get("items"):
+        return {
+            "key": "etf",
+            "priority": 3,
+            "header": "【科创ETF参考（独立小栏，不顶替个股）】",
+            "lines": ["- 科创ETF行情暂缺"],
+            "compact": "【科创ETF参考】暂缺",
+        }
+    lines = []
+    short_parts = []
+    for it in etf_panel["items"][:4]:
+        line = f"- {it['name']}({it['code']}) {it['price']:.3f} ({_fmt_pct(it['pct_chg'])}) 额{it['amount_yi']:.1f}亿"
+        lines.append(line)
+        short_parts.append(f"{it['code']}{_fmt_pct(it['pct_chg'])}")
+    return {
+        "key": "etf",
+        "priority": 3,
+        "header": "【科创ETF参考（独立小栏，不顶替个股）】",
+        "lines": lines,
+        "compact": "【科创ETF参考】" + " / ".join(short_parts),
+    }
+
+
+def _build_news_section(top_news: list[dict[str, Any]], *, max_items: int = 6) -> dict[str, Any]:
+    if not top_news:
+        return {
+            "key": "news",
+            "priority": 2,
+            "header": "【核心快讯】",
+            "lines": ["- 暂无重点新增快讯"],
+            "compact": "",
+        }
+    # Prefer major-tagged news first while preserving recency
+    ordered = sorted(top_news, key=lambda x: (0 if x.get("is_major") else 1))[:max_items]
+    lines = []
+    for n in ordered:
+        t_str = str(n.get("time_bj", ""))[11:16]
+        prefix = f"[{t_str}] " if t_str else ""
+        lines.append(f"- {prefix}{str(n.get('title', '')).strip()[:44]}")
+    compact = f"【核心快讯】{lines[0][2:]}" if lines else ""
+    return {
+        "key": "news",
+        "priority": 2,
+        "header": "【核心快讯】",
+        "lines": lines,
+        "compact": compact,
+    }
+
+
+def _build_boards_section(
+    drilled_boards: list[dict[str, Any]],
+    retreat_boards: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if not drilled_boards:
+        return {
+            "key": "boards",
+            "priority": 4,
+            "header": "【热门板块】",
+            "lines": ["- 今日暂无达标强势板块"],
+            "compact": "【热门板块】暂无强势主线",
+        }
+    lines = []
+    compact_parts = []
+    for b in drilled_boards[:4]:
+        line = (
+            f"- {b['board_name']}({b['stage']}) {_fmt_pct(b['pct_chg'])} "
+            f"超额{_fmt_pct(b['excess_pct'])} 涨停{b['limit_up_count']}家 "
+            f"量比{b['turnover_ratio_5d']:.2f} 连榜{b['consecutive_days']}天 强{b['strength_score']:.0f}"
+        )
+        lines.append(line)
+        compact_parts.append(f"{b['board_name']}({b['stage']}{_fmt_pct(b['pct_chg'])})")
+    if retreat_boards:
+        names = "、".join(b["board_name"] for b in retreat_boards[:3])
+        lines.append(f"- 退潮避坑：{names}")
+    return {
+        "key": "boards",
+        "priority": 4,
+        "header": "【热门板块】",
+        "lines": lines,
+        "compact": "【热门板块】" + "；".join(compact_parts[:3]),
+    }
+
+
+def _build_watchlist_section(watchlist: list[dict[str, Any]]) -> dict[str, Any]:
+    if not watchlist:
+        return {
+            "key": "watchlist",
+            "priority": 1,
+            "header": "【观察股票】",
+            "lines": ["- 暂无符合基础门槛的主板观察股"],
+            "compact": "【观察股票】暂无达标主板股",
+        }
+    lines = []
+    short_codes = []
+    for w in watchlist[:5]:
+        missing = "；".join(w.get("missing_conditions") or ["继续观察量价配合"])
+        lines.append(
+            f"- {w['name']}({w['code']}) {w['price']:.2f}({_fmt_pct(w.get('pct_chg'))}) "
+            f"[{w.get('board_name', '')}] 得分{w.get('score', 0):.0f}｜差：{missing}"
+        )
+        short_codes.append(f"{w['name']}({w['code']})")
+    return {
+        "key": "watchlist",
+        "priority": 1,
+        "header": "【观察股票（未买及还差什么条件）】",
+        "lines": lines,
+        "compact": "【观察股票】" + "、".join(short_codes[:3]),
+    }
+
+
+def _format_buy_signals_block(buy_signals: list[dict[str, Any]]) -> str:
+    if not buy_signals:
+        return ""
+    lines = ["【尾盘买入建议（6要素条件单）】"]
+    for idx, sig in enumerate(buy_signals, 1):
+        lines.extend(
+            [
+                f"{idx}. {sig['name']}({sig['code']})｜{sig['board_name']}｜得分{sig['score']:.0f}",
+                f"   股数：{sig['shares']}股｜参考价：{sig['ref_price']:.2f}｜追高上限：{sig['max_buy_price']:.2f}",
+                f"   止损价：{sig['stop_loss']:.2f}｜止盈价：{sig['take_profit']:.2f}",
+                f"   放弃条件：{sig['abandon_rule']}",
+                f"   理由：{sig['reason']}",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _format_sell_signals_block(
+    sell_signals: list[dict[str, Any]],
+    intraday_triggered: list[dict[str, Any]],
+) -> str:
+    lines: list[str] = []
+    if sell_signals:
+        lines.append("【持仓卖出指令】")
+        for sig in sell_signals:
+            lines.append(
+                f"- {sig.get('action_label', '卖出')} {sig['name']}({sig['code']}) "
+                f"{sig['shares']}股 参考价{sig['ref_price']:.2f}｜原因：{sig['reason']}"
+            )
+    if intraday_triggered:
+        lines.append("【盘中条件单提醒】")
+        for tr in intraday_triggered:
+            lines.append(f"- {tr['name']}({tr['code']})：{tr['note']}")
+    return "\n".join(lines)
+
+
+def _format_account_line(acct: Mapping[str, Any] | None) -> str:
+    if not acct:
+        return "模拟账：尚未建账"
+    nav = float(acct.get("unit_nav", 1.0))
+    dd = float(acct.get("current_drawdown_pct", 0.0)) * 100.0
+    cash = float(acct.get("cash", 0.0))
+    pos_cnt = len(acct.get("positions") or [])
+    paused = "｜【已熔断停买】" if acct.get("buy_paused") else ""
+    return f"模拟账：净值{nav:.3f} 回撤{dd:.1f}% 持仓{pos_cnt}只 可用现金{cash:.0f}元{paused}"
+
+
+def _build_close_decision_subject(
+    *,
+    buy_signals: list[dict[str, Any]],
+    sell_signals: list[dict[str, Any]],
+    sentiment_score: float | None,
+    delayed_tag: str = "",
+) -> str:
+    s_txt = f"大盘情绪{sentiment_score:.0f}" if sentiment_score is not None else "大盘情绪--"
+    n_buy = len(buy_signals)
+    n_sell = len(sell_signals)
+    if n_sell > 0 and n_buy > 0:
+        action = f"卖{n_sell}买{n_buy}"
+    elif n_buy == 1:
+        action = f"买1只({buy_signals[0]['code']})"
+    elif n_buy > 1:
+        action = f"买{n_buy}只"
+    elif n_sell == 1:
+        lbl = sell_signals[0].get("action_label") or "卖"
+        action = f"{lbl}{sell_signals[0]['code']}"
+    elif n_sell > 1:
+        action = f"卖{n_sell}只"
+    else:
+        action = "不买"
+    prefix = f"14:30{delayed_tag}"
+    return f"{prefix} {action}｜{s_txt}"
+
+
+def render_slot_report(
+    slot: str,
+    payload: Mapping[str, Any],
+    *,
+    max_body_chars: int = 1200,
+) -> tuple[str, str]:
+    """Render concise plain-text (subject, body) for any of the 6 Beijing-time slots."""
+    data_time = str(payload.get("data_time") or "")
+    target_date = str(payload.get("target_trade_date") or "")
+    ver_tag = str(payload.get("unverified_tag") or "")
+    acct = payload.get("account_snapshot") or {}
+    etf_panel = payload.get("etf_panel")
+    top_news = list(payload.get("top_news") or [])
+    drilled_boards = list(payload.get("drilled_boards") or [])
+    retreat_boards = list(payload.get("retreat_boards") or [])
+    indices = payload.get("indices") or {}
+    sh_idx = indices.get("000001") or {}
+    renewal_warn = str(payload.get("calendar_renewal_warning") or "")
+    delayed = bool(payload.get("delayed", False))
+
+    protected: list[str] = []
+    trimmable: list[dict[str, Any]] = []
+
+    if slot == "premarket":
+        d_tag = "(延迟)" if delayed else ""
+        subject = f"08:30 盘前{d_tag}｜隔夜要闻与持仓复核"
+        header_lines = [
+            f"结论：盘前看隔夜消息和持仓防守线，开盘前不盲目挂追高单。{ver_tag}",
+            f"数据时间：{data_time}（上日上证{_fmt_pct(sh_idx.get('pct_chg'))}）",
+            _format_account_line(acct),
+        ]
+        if renewal_warn:
+            header_lines.append(f"提醒：{renewal_warn}")
+        pos_lines = []
+        for p in acct.get("positions") or []:
+            pos_lines.append(
+                f"- 持仓 {p['name']}({p['code']}) {p['shares']}股 成本{p['avg_cost']:.2f} "
+                f"止损{p['stop_loss']:.2f} 止盈{p['take_profit']:.2f}"
+            )
+        if pos_lines:
+            header_lines.extend(["", "【当前持仓与条件单线】"] + pos_lines)
+        else:
+            header_lines.append("持仓：目前空仓，盯紧竞价和最强板块启动。")
+        protected.append("\n".join(header_lines))
+        trimmable.extend([_build_news_section(top_news, max_items=6), _build_etf_section(etf_panel)])
+
+    elif slot == "auction":
+        sh_pct_txt = _fmt_pct(sh_idx.get("pct_chg"))
+        now_hhmm = str(payload.get("run_time_bj") or "09:26")[11:16] or "09:26"
+        if delayed:
+            subject = f"{now_hhmm} 开盘初段快报(竞价延迟)｜上证{sh_pct_txt}"
+        else:
+            subject = f"09:26 竞价｜上证{sh_pct_txt} 关注前排封单"
+        open_desc = "高开" if (sh_idx.get("pct_chg") or 0) > 0.1 else ("低开" if (sh_idx.get("pct_chg") or 0) < -0.1 else "平开")
+        header_lines = [
+            f"结论：上证竞价{open_desc}({sh_pct_txt})，早盘前15分钟分歧大，只看不追高。{ver_tag}",
+            f"数据时间：{data_time}",
+            _format_account_line(acct),
+        ]
+        auction_leaders = list(payload.get("auction_leaders") or [])
+        if auction_leaders:
+            header_lines.append("")
+            header_lines.append("【前排竞价与封单】")
+            for q in auction_leaders[:5]:
+                seal_yi = float(q.get("bid1_amount_yuan", 0.0)) / 1e8
+                header_lines.append(
+                    f"- {q['name']}({q['code']}) 开{q['open']:.2f}({_fmt_pct(q.get('pct_chg'))}) 买一封单{seal_yi:.2f}亿"
+                )
+        protected.append("\n".join(header_lines))
+        trimmable.extend([_build_news_section(top_news, max_items=4), _build_etf_section(etf_panel)])
+
+    elif slot == "midday":
+        sent = payload.get("sentiment") or {}
+        s_score = sent.get("score")
+        s_label = sent.get("label", "")
+        metrics = sent.get("metrics") or {}
+        d_tag = "(延迟)" if delayed else ""
+        subject = f"11:35 午间{d_tag}｜大盘情绪{s_score:.0f} 板块轮动速览" if s_score is not None else f"11:35 午间{d_tag}｜板块轮动速览"
+        header_lines = [
+            f"结论：午间只看不下单，下午盯紧14:30尾盘确认。{ver_tag}",
+            f"大盘情绪：{s_score:.0f}分（{s_label}）｜涨{metrics.get('up_count', 0)}/跌{metrics.get('down_count', 0)} "
+            f"涨停{metrics.get('zt_count', 0)} 跌停{metrics.get('dt_count', 0)} 炸板{metrics.get('zb_count', '--')}",
+            f"量能预估：全天约{metrics.get('est_full_day_turnover_yi', 0):.0f}亿（较20日均{metrics.get('vol_ratio_20d', '--')}倍）｜时间：{data_time}",
+            _format_account_line(acct),
+        ]
+        protected.append("\n".join(header_lines))
+        trimmable.extend(
+            [
+                _build_watchlist_section(list(payload.get("watchlist") or [])),
+                _build_boards_section(drilled_boards, retreat_boards),
+                _build_etf_section(etf_panel),
+            ]
+        )
+
+    elif slot == "close_decision":
+        sent = payload.get("sentiment") or {}
+        s_score = sent.get("score")
+        s_label = sent.get("label", "")
+        metrics = sent.get("metrics") or {}
+        signals = payload.get("signals") or {}
+        buy_signals = list(signals.get("buy_signals") or [])
+        sell_signals = list(signals.get("sell_signals") or [])
+        intraday_triggered = list(signals.get("intraday_triggered") or [])
+        watchlist = list(signals.get("watchlist") or [])
+        blocked_reasons = list(signals.get("buy_blocked_reasons") or [])
+        d_tag = "(超时禁买)" if signals.get("buy_cutoff_hit") else ""
+
+        subject = _build_close_decision_subject(
+            buy_signals=buy_signals,
+            sell_signals=sell_signals,
+            sentiment_score=s_score,
+            delayed_tag=d_tag,
+        )
+        if buy_signals:
+            headline = f"结论：尾盘计划买{len(buy_signals)}只，按下面条件单参数挂单，不达条件别硬追。{ver_tag}"
+        else:
+            why = "；".join(blocked_reasons[:2]) if blocked_reasons else "候选股未同时满足分数与空间要求"
+            headline = f"结论：今天不买（{why}），管住手先观望。{ver_tag}"
+
+        header_lines = [
+            headline,
+            f"大盘情绪：{s_score:.0f}分（{s_label}）｜涨{metrics.get('up_count', 0)}/跌{metrics.get('down_count', 0)} "
+            f"涨停{metrics.get('zt_count', 0)} 跌停{metrics.get('dt_count', 0)} 炸板{metrics.get('zb_count', '--')} "
+            f"连板高{metrics.get('max_lbc', 0)}",
+            f"量能预估：全天约{metrics.get('est_full_day_turnover_yi', 0):.0f}亿（20日比{metrics.get('vol_ratio_20d', '--')}倍）｜时间：{data_time}",
+            _format_account_line(acct),
+        ]
+        if renewal_warn:
+            header_lines.append(f"提醒：{renewal_warn}")
+        protected.append("\n".join(header_lines))
+
+        sell_block = _format_sell_signals_block(sell_signals, intraday_triggered)
+        if sell_block:
+            protected.append(sell_block)
+        buy_block = _format_buy_signals_block(buy_signals)
+        if buy_block:
+            protected.append(buy_block)
+
+        trimmable.extend(
+            [
+                _build_watchlist_section(watchlist),
+                _build_news_section(top_news, max_items=4),
+                _build_etf_section(etf_panel),
+                _build_boards_section(drilled_boards, retreat_boards),
+            ]
+        )
+
+    elif slot == "afterhours":
+        bench_name = str(payload.get("benchmark_name") or "上证")
+        nav = float(acct.get("unit_nav", 1.0))
+        excess_pct = float(payload.get("excess_return_pct", 0.0))
+        beat_txt = f"跑赢{bench_name}{_fmt_pct(excess_pct)}" if excess_pct >= 0 else f"跑输{bench_name}{_fmt_pct(excess_pct)}"
+        subject = f"20:30 总结｜净值{nav:.3f} {beat_txt}"
+
+        sent = payload.get("sentiment") or {}
+        s_score = sent.get("score")
+        metrics = sent.get("metrics") or {}
+        trades_today = list(payload.get("trades_today") or [])
+        header_lines = [
+            f"结论：日终模拟账已结算，当前净值{nav:.3f}（{beat_txt}）。{ver_tag}",
+            f"收盘情绪：{s_score:.0f}分（{sent.get('label', '')}）｜成交{metrics.get('sh_sz_turnover_yi', 0):.0f}亿 "
+            f"涨停{metrics.get('zt_count', 0)} 跌停{metrics.get('dt_count', 0)} 炸板{metrics.get('zb_count', '--')}",
+            _format_account_line(acct) + f"｜数据时间：{data_time}",
+        ]
+        if renewal_warn:
+            header_lines.append(f"提醒：{renewal_warn}")
+        if excess_pct < 0:
+            header_lines.append(f"基准预警：当前累计收益跑输{bench_name}（{excess_pct:.2f}%），注意控制出手频率。")
+        if trades_today:
+            header_lines.append("")
+            header_lines.append("【今日模拟成交】")
+            for tr in trades_today:
+                header_lines.append(
+                    f"- {tr['side']} {tr['name']}({tr['code']}) {tr['shares']}股 成交{tr['exec_price']:.2f} "
+                    f"净额{tr['net_amount']:.0f}元（{tr.get('reason', '')}）"
+                )
+        protected.append("\n".join(header_lines))
+        trimmable.extend(
+            [
+                _build_news_section(top_news, max_items=6),
+                _build_etf_section(etf_panel),
+                _build_boards_section(drilled_boards, retreat_boards),
+            ]
+        )
+
+    elif slot == "weekend":
+        subject = f"周日要闻｜下周重点关注方向（下个交易日{target_date}）"
+        header_lines = [
+            f"结论：周末梳理重磅消息，下个交易日（{target_date}）盘前看竞价承接，不盲目追高。{ver_tag}",
+            f"整理时间：{data_time}",
+            _format_account_line(acct),
+        ]
+        if renewal_warn:
+            header_lines.append(f"提醒：{renewal_warn}")
+        protected.append("\n".join(header_lines))
+        trimmable.append(_build_news_section(top_news, max_items=6))
+
+    else:
+        raise ValueError(f"未知渲染槽位: {slot}")
+
+    body = trim_sections_to_budget(protected, trimmable, max_chars=max_body_chars)
+    assert_no_ai_cliches(subject + "\n" + body)
+    return subject, body
