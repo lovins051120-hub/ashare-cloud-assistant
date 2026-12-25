@@ -124,3 +124,19 @@ def test_probe_gate_logic() -> None:
     assert summary["total_categories"] == 2
     assert summary["failed_categories"] == ["2_公告"]
     assert summary["categories"]["1_热榜"]["ok"] is True
+
+
+def test_phase0_gate_error_classification() -> None:
+    gate_path = Path(__file__).resolve().parents[1] / "scripts" / "run_phase0_gate.py"
+    spec = importlib.util.spec_from_file_location("run_phase0_gate", gate_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules["run_phase0_gate"] = mod
+    spec.loader.exec_module(mod)
+
+    assert "Environment variables" in mod.classify_mail_error("缺少邮箱环境变量: MAIL_FROM")
+    assert "16 位 SMTP 授权码" in mod.classify_mail_error("SMTPAuthenticationError: 535 Login fail")
+    assert "465" in mod.classify_mail_error("TimeoutError: timed out")
+

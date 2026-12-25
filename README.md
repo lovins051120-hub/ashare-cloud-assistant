@@ -27,15 +27,14 @@ git push -u origin main
    - `MAIL_CODE`：QQ 邮箱 SMTP 授权码（切勿写入代码或聊天记录）
    - `MAIL_TO`：你的收件邮箱（可与发件箱相同）
 
-### 3. 在云端会话执行 3 项实测
+### 3. 在云端会话一键跑完 3 项实测
 ```bash
-# 实测 1：云端手动发一封测试邮件（确认手机免 VPN 收到）
-python3 scripts/test_mail.py --source manual
+# 一键检测：QQ 邮箱发信 + 9 类国内数据源连通性 + git push 权限
+python3 scripts/run_phase0_gate.py --source manual
 
-# 实测 2：云端实测 9 类国内行情/热榜/公告/快讯/ETF 接口连通性
-python3 scripts/probe_sources.py
-
-# 实测 3：用 /automation 建一条临时定时任务，执行一次 python3 scripts/test_mail.py --source automation 并验证 git push 回写私库
+# 然后在云端会话里让 Agent 用 /automation 建一条临时定时任务执行：
+# python3 scripts/run_phase0_gate.py --source automation --skip-probes
+# 确认手机收到定时测试邮件且 git push 正常后，即可删除临时任务并进入 Phase 1–5
 ```
 
 3 项全部通过后，即可正式开发 Phase 1（多源抓取与交易日历）→ Phase 2（情绪/板块/选股/买卖点）→ Phase 3（模拟账与15%回撤熔断）→ Phase 4（无未来函数历史回测校准）→ Phase 5（6个北京时间云端定时任务上线）。
