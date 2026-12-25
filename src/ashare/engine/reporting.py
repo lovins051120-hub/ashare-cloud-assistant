@@ -546,3 +546,68 @@ def render_slot_report(
     body = trim_sections_to_budget(protected, trimmable, max_chars=max_body_chars)
     assert_no_ai_cliches(subject + "\n" + body)
     return subject, body
+
+
+def build_slot_summary_card(slot: str, payload: Mapping[str, Any]) -> dict[str, str]:
+    """Build concise plain-trader-vernacular title/headline/subline for public mobile PWA cards."""
+    indices = payload.get("indices") or {}
+    sh_idx = indices.get("000001") or {}
+    sent = payload.get("sentiment") or {}
+    s_score = sent.get("score")
+    s_label = str(sent.get("label") or "")
+    delayed = bool(payload.get("delayed", False))
+    target_date = str(payload.get("target_trade_date") or "")
+    gates = payload.get("decision_gates") or {}
+    cands = list(payload.get("candidates") or [])
+    qualifying = [c for c in cands if c.get("qualifies_public_rules")]
+
+    if slot == "premarket":
+        title = f"08:30 盘前{'(延迟)' if delayed else ''}｜隔夜要闻与盯盘重点"
+        headline = f"上日上证{_fmt_pct(sh_idx.get('pct_chg'))}，盘前看隔夜消息和持仓防守线，开盘前不盲目追高。"
+        subline = "聚焦竞价承接与昨日强板块延续性"
+    elif slot == "auction":
+        sh_pct = _fmt_pct(sh_idx.get("pct_chg"))
+        now_hhmm = str(payload.get("run_time_bj") or "09:26")[11:16] or "09:26"
+        title = (
+            f"{now_hhmm} 开盘初段快报(竞价延迟)｜上证{sh_pct}"
+            if delayed
+            else f"09:26 竞价｜上证{sh_pct} 关注前排封单"
+        )
+        headline = f"上证竞价{sh_pct}，早盘前15分钟分歧大，只看承接不急着追高。"
+        subline = "重点看主板前排封单金额与核心板块竞价强度"
+    elif slot == "midday":
+        s_txt = f"{s_score:.0f}" if s_score is not None else "--"
+        title = f"11:35 午间{'(延迟)' if delayed else ''}｜大盘情绪{s_txt} 板块轮动速览"
+        headline = f"大盘情绪{s_txt}分（{s_label}），午间只看不下单，等14:30尾盘确认。"
+        subline = f"当前合规主板观察池 {len(cands)} 只，看最强板块午后承接"
+    elif slot == "close_decision":
+        s_txt = f"{s_score:.0f}" if s_score is not None else "--"
+        blocked = list(gates.get("blocked_reasons") or [])
+        if gates.get("buy_cutoff_hit"):
+            title = f"14:30(超时禁买) 不买｜大盘情绪{s_txt}"
+            headline = "已过尾盘买入截止线，本时段不再生成新买单，先观望。"
+        elif not gates.get("sentiment_ok", True):
+            why = "；".join(blocked[:2]) or "大盘情绪不在开仓区间"
+            title = f"14:30 不买｜大盘情绪{s_txt}"
+            headline = f"今天不买（{why}），管住手先观望。"
+        elif qualifying:
+            title = f"14:30 达标{len(qualifying)}只主板候选｜大盘情绪{s_txt}"
+            headline = f"大盘情绪{s_txt}分，筛选出{len(qualifying)}只达标主板股，按你的本金自动算仓。"
+        else:
+            title = f"14:30 不买｜大盘情绪{s_txt}"
+            headline = "今天不买（暂无同时满足板块阶段、得分与涨停空间的主板标的），先观望。"
+        subline = "填好你的本金后，页面自动剔除买不起一手并按整手算买几百股"
+    elif slot == "afterhours":
+        s_txt = f"{s_score:.0f}" if s_score is not None else "--"
+        title = f"20:30 总结｜收盘情绪{s_txt} 日终复盘与净值更新"
+        headline = f"收盘大盘情绪{s_txt}分（{s_label}），今日行情与公开验证净值已完成结算。"
+        subline = "打开“账本”将自动结算你本地持仓的止损止盈与净值"
+    elif slot == "weekend":
+        title = f"周日要闻｜下周重点关注（下个交易日{target_date}）"
+        headline = f"周末重磅消息梳理完毕，下个交易日（{target_date}）盘前看竞价承接，不盲目追高。"
+        subline = "重点跟踪政策催化与主线板块情绪变化"
+    else:
+        raise ValueError(f"未知槽位: {slot}")
+
+    assert_no_ai_cliches(f"{title}\n{headline}\n{subline}")
+    return {"title": title, "headline": headline, "subline": subline}
