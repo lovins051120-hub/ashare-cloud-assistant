@@ -228,6 +228,7 @@ def _drill_boards_bundle(
     rankings: Mapping[str, list[dict[str, Any]]],
     *,
     held_board_codes: list[str],
+    degraded_notes: list[str] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]]]:
     selected, missing_held_bks = select_drilldown_boards(
         rankings,
@@ -238,16 +239,40 @@ def _drill_boards_bundle(
     drilled_constituents: dict[str, list[dict[str, Any]]] = {}
     drilled_klines: dict[str, list[dict[str, Any]]] = {}
     extra_held_quotes: dict[str, dict[str, Any]] = {}
+    kline_degraded = False
+    const_failed_bks: list[str] = []
+
+    def _safe_board_kline(bk: str) -> list[dict[str, Any]]:
+        nonlocal kline_degraded
+        if kline_degraded:
+            return []
+        try:
+            return boards_src.fetch_em_board_kline(bk, limit=10)
+        except Exception:  # noqa: BLE001
+            kline_degraded = True
+            return []
 
     for b in selected:
         bk = str(b["board_code"])
-        drilled_constituents[bk] = boards_src.fetch_em_board_constituents(bk)
-        drilled_klines[bk] = boards_src.fetch_em_board_kline(bk, limit=10)
+        try:
+            drilled_constituents[bk] = boards_src.fetch_em_board_constituents(bk)
+        except Exception:  # noqa: BLE001
+            const_failed_bks.append(bk)
+            continue
+        drilled_klines[bk] = _safe_board_kline(bk)
+
+    if selected and not drilled_constituents:
+        raise ValueError(f"热门板块成分股全部获取失败: {','.join(const_failed_bks)}")
+    if const_failed_bks and degraded_notes is not None:
+        degraded_notes.append(f"部分板块成分股拉取跳过: {','.join(const_failed_bks)}")
 
     for bk in missing_held_bks:
         extra_held_quotes[bk] = boards_src.fetch_em_single_board_quote(bk)
         drilled_constituents[bk] = boards_src.fetch_em_board_constituents(bk)
-        drilled_klines[bk] = boards_src.fetch_em_board_kline(bk, limit=10)
+        drilled_klines[bk] = _safe_board_kline(bk)
+
+    if kline_degraded and degraded_notes is not None:
+        degraded_notes.append("板块5日量比K线源暂不可用，量比按实时值或默认1.0倍计")
 
     return drilled_constituents, drilled_klines, extra_held_quotes
 
@@ -700,7 +725,9 @@ def run_slot(
             rankings = boards_src.fetch_em_board_rankings(concept_top_n=20, industry_top_n=20)
 
             held_board_codes = [str(p.get("board_code") or "").strip() for p in working_pt.get("positions") or [] if str(p.get("board_code") or "").strip()]
-            drilled_constituents, drilled_klines, extra_held_quotes = _drill_boards_bundle(rankings, held_board_codes=held_board_codes)
+            drilled_constituents, drilled_klines, extra_held_quotes = _drill_boards_bundle(
+                rankings, held_board_codes=held_board_codes, degraded_notes=degraded_notes
+            )
 
             live_position_quotes: dict[str, dict[str, Any]] = {}
             pt_pos_codes = [str(p["code"]) for p in working_pt.get("positions") or []]
@@ -905,7 +932,9 @@ def run_slot(
             rankings = boards_src.fetch_em_board_rankings(concept_top_n=20, industry_top_n=20)
 
             held_board_codes = [str(p.get("board_code") or "").strip() for p in working_pt.get("positions") or [] if str(p.get("board_code") or "").strip()]
-            drilled_constituents, drilled_klines, extra_held_quotes = _drill_boards_bundle(rankings, held_board_codes=held_board_codes)
+            drilled_constituents, drilled_klines, extra_held_quotes = _drill_boards_bundle(
+                rankings, held_board_codes=held_board_codes, degraded_notes=degraded_notes
+            )
 
             required_codes = sorted(
                 {str(p["code"]) for p in working_pt.get("positions") or []}

@@ -428,6 +428,17 @@ def test_all_six_slots_run_capital_agnostic_and_publish_site_json(tmp_path: Path
     assert len(extra_quotes["600888"]["corporate_actions"]) == 1
     assert extra_quotes["600888"]["corporate_actions"][0]["stock_div_per_share"] == 1.0
 
+    # Board K-line outage (e.g. Eastmoney push2his RemoteDisconnected) must degrade cleanly without failing the slot
+    monkeypatch.setattr(rs.boards_src, "fetch_em_board_kline", lambda bk, **kw: (_ for _ in ()).throw(RuntimeError("push2his disconnected")))
+    d_notes: list[str] = []
+    dc, dk, _ = rs._drill_boards_bundle(
+        {"concept": [{"board_code": "BK0888", "board_name": "半导体", "rank": 1}], "industry": []},
+        held_board_codes=[],
+        degraded_notes=d_notes,
+    )
+    assert "BK0888" in dc and dk["BK0888"] == []
+    assert any("量比K线" in n for n in d_notes)
+
     r_wk = rs.run_slot(
         "weekend",
         data_dir=data_dir,
