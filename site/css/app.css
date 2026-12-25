@@ -72,6 +72,11 @@ html, body {
   gap: 8px;
 }
 
+.topbar > div:first-child {
+  min-width: 0;
+  flex: 1;
+}
+
 .topbar-title {
   font-weight: 700;
   font-size: 15px;
@@ -152,9 +157,6 @@ html, body {
 }
 
 .capital-bar {
-  position: sticky;
-  top: 55px;
-  z-index: 25;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   padding: 9px 12px;

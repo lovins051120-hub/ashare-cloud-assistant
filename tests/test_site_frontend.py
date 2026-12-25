@@ -153,4 +153,10 @@ def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
     assert "enableMiddayTrading" in app_js
     assert "午盘买入建议" in app_js
     assert "micro_tag" in app_js or "microstructure" in app_js
-    assert "ashare-pwa-shell-v4" in sw_js
+    assert "ashare-pwa-shell-v5" in sw_js
+
+    # Sticky overlap regression guard: .capital-bar must NOT hardcode sticky top offset under variable-height .topbar
+    css = (SITE_DIR / "css" / "app.css").read_text(encoding="utf-8")
+    cap_block = css.split(".capital-bar {", 1)[1].split("}", 1)[0]
+    assert "position: sticky" not in cap_block
+    assert "top: 55px" not in cap_block
