@@ -58,7 +58,7 @@ def test_config_defaults_match_open_source_constraints() -> None:
     assert settings["validation"]["min_verified_days"] == 180
     assert settings["validation"]["min_verified_trading_snapshots"] == 120
     assert settings["site"]["history_keep_days"] == 60
-    assert settings["site"]["tracked_quotes_lookback_days"] == 15
+    assert settings["site"]["tracked_quotes_lookback_days"] == 60
     assert settings["site"]["public_track_max_positions"] == 2
     assert settings["site"]["public_track_slot_weight"] == 0.50
     assert SITE_DIR == REPO_ROOT / "site"

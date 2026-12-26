@@ -15,11 +15,18 @@ export const DEFAULT_ACCOUNT_CFG = Object.freeze({
     slippage_one_way_pct: 0.0010,
   },
   risk: {
+    elastic_single_lot_max_equity_pct: 0.65,
+    caution_drawdown_pct: 0.08,
     max_drawdown_pause_pct: 0.15,
+    cooldown_trading_days: 10,
+    resume_min_sentiment: 50.0,
+    resume_require_attack_regime: true,
   },
 });
 
 export const BENCHMARK_CODES = Object.freeze(["000001", "000300", "399001", "399006", "000688"]);
+export const MARKET_REGIME_INDICES = Object.freeze(["000001", "000300", "399006", "000688"]);
+export const TRAILING_STAGE_ORDER = Object.freeze({ initial: 0, breakeven: 1, trailing_1: 2, trailing_2: 3 });
 export const ATTACK_STAGES = new Set(["刚启动", "走强"]);
 
 function toPlainDecimalString(num) {
@@ -185,11 +192,140 @@ export function maxAffordableLots(bufferedPrice, budget, feesCfg, lotSize = 100)
   return 0;
 }
 
+export function computeMarketRegime(indexMaInputs, { attackMinAbove = 2 } = {}) {
+  const details = {};
+  let aboveCount = 0;
+  let totalCount = 0;
+  for (const [code, item] of Object.entries(indexMaInputs || {})) {
+    const prior = (item?.prior_closes || item?.priorCloses || []).map(Number).filter(v => Number.isFinite(v) && v > 0);
+    const curClose = Number(item?.current_close ?? item?.currentClose ?? 0);
+    if (prior.length < 19 || !Number.isFinite(curClose) || curClose <= 0) continue;
+    const win = [...prior.slice(-19), curClose];
+    const ma20 = roundHalfUp(win.reduce((a, b) => a + b, 0) / 20.0, 4);
+    const above = ma20 > 0 && curClose > ma20;
+    if (above) aboveCount += 1;
+    totalCount += 1;
+    details[String(code)] = {
+      close: roundHalfUp(curClose, 2),
+      ma20,
+      above_ma20: above,
+    };
+  }
+  if (totalCount <= 0) {
+    return { regime: "bear", regime_code: 0, above_count: 0, total_count: 0, label: "退潮空头", details };
+  }
+  let regime = "bear";
+  let regimeCode = 0;
+  let label = "退潮空头";
+  if (aboveCount >= Number(attackMinAbove)) {
+    regime = "attack";
+    regimeCode = 2;
+    label = "进攻期";
+  } else if (aboveCount === 1) {
+    regime = "caution";
+    regimeCode = 1;
+    label = "偏弱观望";
+  }
+  return { regime, regime_code: regimeCode, above_count: aboveCount, total_count: totalCount, label, details };
+}
+
+export function resolveEffectiveMaxPositions({
+  baseMaxPositions = 2,
+  regime = "attack",
+  liveCycleDd = 0,
+  buyPaused = false,
+  drawdownMode = "cooldown",
+  riskCfg = {},
+} = {}) {
+  const cautionDd = Number(riskCfg?.caution_drawdown_pct ?? 0.08);
+  const maxDd = Number(riskCfg?.max_drawdown_pause_pct ?? 0.15);
+  const baseMax = Number(baseMaxPositions) === 1 ? 1 : 2;
+
+  if (buyPaused) {
+    return { effective_max_positions: 0, defensive_single_slot: false, blocked_reason: "回撤熔断冷静期中，暂停新开仓" };
+  }
+  if (regime !== "attack") {
+    const msg =
+      regime === "bear"
+        ? "四大指数全线跌破20日线，退潮空头期空仓观望"
+        : "仅1/4核心指数站上20日线，偏弱观望不开新仓";
+    return { effective_max_positions: 0, defensive_single_slot: false, blocked_reason: msg };
+  }
+  if (drawdownMode !== "off" && Number(liveCycleDd) > maxDd) {
+    return {
+      effective_max_positions: 0,
+      defensive_single_slot: false,
+      blocked_reason: `本轮回撤${(Number(liveCycleDd) * 100).toFixed(1)}%超15%红线，暂停新开仓`,
+    };
+  }
+  if (drawdownMode !== "off" && Number(liveCycleDd) >= cautionDd) {
+    return { effective_max_positions: 1, defensive_single_slot: true, blocked_reason: "" };
+  }
+  return { effective_max_positions: baseMax, defensive_single_slot: false, blocked_reason: "" };
+}
+
+export function updateTrailingStop({
+  avgCost,
+  peakPrice,
+  currentStopLoss,
+  currentStage = "initial",
+  strategyCfg = {},
+} = {}) {
+  const curSl = roundHalfUp(Number(currentStopLoss || 0), 2);
+  const curS = Object.prototype.hasOwnProperty.call(TRAILING_STAGE_ORDER, currentStage) ? currentStage : "initial";
+  const cost = Number(avgCost || 0);
+  const peak = Number(peakPrice || 0);
+  if (cost <= 0 || peak <= 0) {
+    return { stop_loss: curSl, trailing_stage: curS, ratcheted: false };
+  }
+
+  const beTrig = Number(strategyCfg?.breakeven_trigger_pct ?? 0.06);
+  const beBuf = Number(strategyCfg?.breakeven_buffer_pct ?? 0.002);
+  const t1Trig = Number(strategyCfg?.trailing_tier1_trigger_pct ?? 0.10);
+  const t1Dd = Number(strategyCfg?.trailing_tier1_drawdown_pct ?? 0.07);
+  const t1Lock = Number(strategyCfg?.trailing_tier1_min_lock_pct ?? 0.02);
+  const t2Trig = Number(strategyCfg?.trailing_tier2_trigger_pct ?? 0.20);
+  const t2Dd = Number(strategyCfg?.trailing_tier2_drawdown_pct ?? 0.06);
+
+  const gain = peak / cost - 1.0;
+  let candSl = curSl;
+  let candStage = "initial";
+
+  if (gain >= t2Trig - 1e-12) {
+    candSl = roundHalfUp(peak * (1.0 - t2Dd), 2);
+    candStage = "trailing_2";
+  } else if (gain >= t1Trig - 1e-12) {
+    candSl = roundHalfUp(Math.max(cost * (1.0 + t1Lock), peak * (1.0 - t1Dd)), 2);
+    candStage = "trailing_1";
+  } else if (gain >= beTrig - 1e-12) {
+    candSl = roundHalfUp(cost * (1.0 + beBuf), 2);
+    candStage = "breakeven";
+  }
+
+  const newSl = Math.max(curSl, candSl);
+  const newStage = TRAILING_STAGE_ORDER[candStage] > TRAILING_STAGE_ORDER[curS] ? candStage : curS;
+  const ratcheted = newSl > curSl + 1e-9 || TRAILING_STAGE_ORDER[newStage] > TRAILING_STAGE_ORDER[curS];
+  return { stop_loss: newSl, trailing_stage: newStage, ratcheted };
+}
+
+export function classifyStopExit(trailingStage, { isGapOpen = false } = {}) {
+  const stage = String(trailingStage || "initial");
+  if (stage === "trailing_1" || stage === "trailing_2") {
+    return { triggerSource: "trailing_profit", reason: isGapOpen ? "跳空移动止盈" : "盘中触及移动止盈" };
+  }
+  if (stage === "breakeven") {
+    return { triggerSource: "breakeven_exit", reason: isGapOpen ? "跳空保本离场" : "盘中触及保本线" };
+  }
+  return { triggerSource: "stop_loss", reason: isGapOpen ? "跳空低开止损" : "盘中触及止损" };
+}
+
 export function calcSingleOrderSize(
   refPrice,
   { remainingCash, remainingSlots, totalEquity, accountCfg = DEFAULT_ACCOUNT_CFG }
 ) {
   const feesCfg = accountCfg.fees;
+  const riskCfg = accountCfg.risk || DEFAULT_ACCOUNT_CFG.risk;
+  const elasticPct = Number(riskCfg.elastic_single_lot_max_equity_pct ?? 0.65);
   const lotSize = Number(accountCfg.lot_size ?? 100);
   const slip = Number(feesCfg.slippage_one_way_pct ?? 0.0010);
   const fMax = Number(feesCfg.max_roundtrip_fee_pct ?? 0.0040);
@@ -215,13 +351,31 @@ export function calcSingleOrderSize(
   let shares = maxAffordableLots(pBuf, budgetSplit, feesCfg, lotSize);
   let consolidated = false;
 
-  if (
-    slots > 1 &&
-    (shares < lotSize || roundHalfUp(shares * refPrice, 2) < aMin) &&
-    (remainingCash >= aMin || totalEquity < aMin)
-  ) {
-    shares = maxAffordableLots(pBuf, remainingCash, feesCfg, lotSize);
-    consolidated = true;
+  if (slots > 1 && (shares < lotSize || roundHalfUp(shares * refPrice, 2) < aMin)) {
+    let elasticLots = 1;
+    while (elasticLots < 1000 && roundHalfUp(elasticLots * lotSize * refPrice, 2) < aMin) {
+      elasticLots += 1;
+    }
+    const elasticShares = elasticLots * lotSize;
+    const elasticGrossBuf = roundHalfUp(elasticShares * pBuf, 2);
+    const elasticCash = roundHalfUp(elasticGrossBuf + calcBuyFee(elasticGrossBuf, feesCfg).total, 2);
+    const elasticGrossRef = roundHalfUp(elasticShares * refPrice, 2);
+    const elasticRt = roundtripFeePct(elasticGrossRef, feesCfg);
+    const elasticLimit = roundHalfUp(totalEquity * elasticPct, 2);
+    const leftover = roundHalfUp(remainingCash - elasticCash, 2);
+
+    if (
+      elasticCash <= remainingCash + 1e-9 &&
+      elasticCash <= elasticLimit + 1e-9 &&
+      leftover >= aMin &&
+      (elasticRt <= fMax + 1e-12 || totalEquity < aMin)
+    ) {
+      shares = elasticShares;
+      consolidated = false;
+    } else if (remainingCash >= aMin || totalEquity < aMin) {
+      shares = maxAffordableLots(pBuf, remainingCash, feesCfg, lotSize);
+      consolidated = true;
+    }
   }
 
   if (shares < lotSize) {
@@ -291,7 +445,12 @@ export function buildEffectiveAccountCfg(userSettings = {}, accountDefaults = DE
       st_limit_change_date: String((accountDefaults.rules || {}).st_limit_change_date || "2026-07-06"),
     },
     risk: {
+      elastic_single_lot_max_equity_pct: Number((accountDefaults.risk || {}).elastic_single_lot_max_equity_pct ?? 0.65),
+      caution_drawdown_pct: Number((accountDefaults.risk || {}).caution_drawdown_pct ?? 0.08),
       max_drawdown_pause_pct: Number((accountDefaults.risk || {}).max_drawdown_pause_pct ?? 0.15),
+      cooldown_trading_days: Number((accountDefaults.risk || {}).cooldown_trading_days ?? 10),
+      resume_min_sentiment: Number((accountDefaults.risk || {}).resume_min_sentiment ?? 50.0),
+      resume_require_attack_regime: Boolean((accountDefaults.risk || {}).resume_require_attack_regime ?? true),
     },
   };
 }
@@ -328,16 +487,19 @@ export function calcTradeLevels({
   const { limitDown, limitUp } = calcLimitPrices(prevClose, code, false, tradeDate, stChangeDate);
   const maxBuyPrice = Math.min(roundHalfUp(refPrice * 1.015, 2), roundHalfUp(limitUp * 0.99, 2));
   const minStop = Number(strategyCfg.stop_loss_min_pct ?? 0.03);
-  const maxStop = Number(strategyCfg.stop_loss_max_pct ?? 0.07);
-  const tpPct = Number(strategyCfg.take_profit_pct ?? 0.08);
+  const maxStop = Number(strategyCfg.stop_loss_max_pct ?? 0.06);
+  const tpMode = String(strategyCfg.take_profit_mode || "").trim().toLowerCase();
+  const tpPct = Number(strategyCfg.take_profit_pct ?? (tpMode === "trailing" ? 0.0 : 0.08));
+  const bePct = Number(strategyCfg.breakeven_trigger_pct ?? 0.06);
 
   const lowerBound = refPrice * (1.0 - maxStop);
   const upperBound = refPrice * (1.0 - minStop);
   const ma5Stop = ma5 > 0 ? ma5 * 0.99 : lowerBound;
   const stopLoss = roundHalfUp(Math.min(Math.max(lowerBound, ma5Stop), upperBound), 2);
-  const takeProfit = roundHalfUp(refPrice * (1.0 + tpPct), 2);
+  const takeProfit = tpMode === "trailing" || tpPct <= 0 ? 0.0 : roundHalfUp(refPrice * (1.0 + tpPct), 2);
+  const breakevenTriggerPrice = roundHalfUp(refPrice * (1.0 + bePct), 2);
 
-  return { limitDown, limitUp, maxBuyPrice, stopLoss, takeProfit };
+  return { limitDown, limitUp, maxBuyPrice, stopLoss, takeProfit, breakevenTriggerPrice };
 }
 
 export function computeCorporateActionAdjustment({
@@ -347,6 +509,7 @@ export function computeCorporateActionAdjustment({
   prevClose,
   stopLoss,
   takeProfit,
+  peakPrice = 0,
   divEvent = null,
 }) {
   const oldShares = Number(shares);
@@ -399,6 +562,7 @@ export function computeCorporateActionAdjustment({
   );
   const newStopLoss = Number(stopLoss) > 0 ? roundHalfUp(Number(stopLoss) * exFactor, 2) : 0.0;
   const newTakeProfit = Number(takeProfit) > 0 ? roundHalfUp(Number(takeProfit) * exFactor, 2) : 0.0;
+  const newPeakPrice = Number(peakPrice) > 0 ? roundHalfUp(Number(peakPrice) * exFactor, 2) : 0.0;
   const newLastClose = pc > 0 ? roundHalfUp(pc, 2) : roundHalfUp(lc, 2);
 
   return {
@@ -409,6 +573,7 @@ export function computeCorporateActionAdjustment({
     newAvgCost,
     newStopLoss,
     newTakeProfit,
+    newPeakPrice,
     newLastClose,
     exFactor,
     cashPerShare: cashPs,

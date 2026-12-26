@@ -17,6 +17,11 @@
     "st_limit_change_date": "2026-07-06"
   },
   "risk": {
-    "max_drawdown_pause_pct": 0.15
+    "elastic_single_lot_max_equity_pct": 0.65,
+    "caution_drawdown_pct": 0.08,
+    "max_drawdown_pause_pct": 0.15,
+    "cooldown_trading_days": 10,
+    "resume_min_sentiment": 50.0,
+    "resume_require_attack_regime": true
   }
 }

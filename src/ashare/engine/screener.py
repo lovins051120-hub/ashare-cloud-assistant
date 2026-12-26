@@ -96,6 +96,160 @@ def max_affordable_lots(
     return 0
 
 
+MARKET_REGIME_INDICES: tuple[str, ...] = ("000001", "000300", "399006", "000688")
+TRAILING_STAGE_ORDER: dict[str, int] = {
+    "initial": 0,
+    "breakeven": 1,
+    "trailing_1": 2,
+    "trailing_2": 3,
+}
+
+
+def compute_market_regime(
+    index_ma_inputs: Mapping[str, Mapping[str, Any]],
+    *,
+    attack_min_above: int = 2,
+) -> dict[str, Any]:
+    """Compute causal 4-index MA20 market trend regime (attack=2, caution=1, bear=0)."""
+    details: dict[str, dict[str, Any]] = {}
+    above_count = 0
+    total_count = 0
+    for code, item in index_ma_inputs.items():
+        prior = [float(x) for x in (item.get("prior_closes") or []) if float(x) > 0]
+        cur_close = float(item.get("current_close") or 0.0)
+        if len(prior) < 19 or cur_close <= 0:
+            continue
+        window = prior[-19:] + [cur_close]
+        ma20 = round_half_up(sum(window) / 20.0, 4)
+        above = bool(ma20 > 0 and cur_close > ma20)
+        if above:
+            above_count += 1
+        total_count += 1
+        details[str(code)] = {
+            "close": round_half_up(cur_close, 2),
+            "ma20": ma20,
+            "above_ma20": above,
+        }
+
+    if total_count <= 0:
+        return {
+            "regime": "bear",
+            "regime_code": 0,
+            "above_count": 0,
+            "total_count": 0,
+            "label": "退潮空头",
+            "details": details,
+        }
+
+    if above_count >= int(attack_min_above):
+        regime, code_num, label = "attack", 2, "进攻期"
+    elif above_count == 1:
+        regime, code_num, label = "caution", 1, "偏弱观望"
+    else:
+        regime, code_num, label = "bear", 0, "退潮空头"
+
+    return {
+        "regime": regime,
+        "regime_code": code_num,
+        "above_count": above_count,
+        "total_count": total_count,
+        "label": label,
+        "details": details,
+    }
+
+
+def resolve_effective_max_positions(
+    *,
+    base_max_positions: int,
+    regime: str,
+    live_cycle_dd: float,
+    buy_paused: bool,
+    drawdown_mode: str = "cooldown",
+    risk_cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve effective slot limit under 4-index trend gate & Option B drawdown defense."""
+    rcfg = risk_cfg or {}
+    caution_dd = float(rcfg.get("caution_drawdown_pct", 0.08))
+    max_dd = float(rcfg.get("max_drawdown_pause_pct", 0.15))
+    base_max = 1 if int(base_max_positions) == 1 else 2
+
+    if buy_paused:
+        return {"effective_max_positions": 0, "defensive_single_slot": False, "blocked_reason": "回撤熔断冷静期中，暂停新开仓"}
+    if regime != "attack":
+        msg = (
+            "四大指数全线跌破20日线，退潮空头期空仓观望"
+            if regime == "bear"
+            else "仅1/4核心指数站上20日线，偏弱观望不开新仓"
+        )
+        return {"effective_max_positions": 0, "defensive_single_slot": False, "blocked_reason": msg}
+    if drawdown_mode != "off" and float(live_cycle_dd) > max_dd:
+        return {
+            "effective_max_positions": 0,
+            "defensive_single_slot": False,
+            "blocked_reason": f"本轮回撤{float(live_cycle_dd)*100:.1f}%超15%红线，暂停新开仓",
+        }
+    if drawdown_mode != "off" and float(live_cycle_dd) >= caution_dd:
+        return {
+            "effective_max_positions": 1,
+            "defensive_single_slot": True,
+            "blocked_reason": "",
+        }
+    return {"effective_max_positions": base_max, "defensive_single_slot": False, "blocked_reason": ""}
+
+
+def update_trailing_stop(
+    *,
+    avg_cost: float,
+    peak_price: float,
+    current_stop_loss: float,
+    current_stage: str = "initial",
+    strategy_cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Monotonic EOD trailing stop / take-profit ratchet (strictly causal for next trading day)."""
+    scfg = strategy_cfg or {}
+    cur_sl = round_half_up(float(current_stop_loss or 0.0), 2)
+    cur_s = current_stage if current_stage in TRAILING_STAGE_ORDER else "initial"
+    if avg_cost <= 0 or peak_price <= 0:
+        return {"stop_loss": cur_sl, "trailing_stage": cur_s, "ratcheted": False}
+
+    be_trig = float(scfg.get("breakeven_trigger_pct", 0.06))
+    be_buf = float(scfg.get("breakeven_buffer_pct", 0.002))
+    t1_trig = float(scfg.get("trailing_tier1_trigger_pct", 0.10))
+    t1_dd = float(scfg.get("trailing_tier1_drawdown_pct", 0.07))
+    t1_lock = float(scfg.get("trailing_tier1_min_lock_pct", 0.02))
+    t2_trig = float(scfg.get("trailing_tier2_trigger_pct", 0.20))
+    t2_dd = float(scfg.get("trailing_tier2_drawdown_pct", 0.06))
+
+    gain = (float(peak_price) / float(avg_cost)) - 1.0
+    cand_sl = cur_sl
+    cand_stage = "initial"
+
+    if gain >= t2_trig - 1e-12:
+        cand_sl = round_half_up(float(peak_price) * (1.0 - t2_dd), 2)
+        cand_stage = "trailing_2"
+    elif gain >= t1_trig - 1e-12:
+        cand_sl = round_half_up(max(float(avg_cost) * (1.0 + t1_lock), float(peak_price) * (1.0 - t1_dd)), 2)
+        cand_stage = "trailing_1"
+    elif gain >= be_trig - 1e-12:
+        cand_sl = round_half_up(float(avg_cost) * (1.0 + be_buf), 2)
+        cand_stage = "breakeven"
+
+    new_sl = max(cur_sl, cand_sl)
+    new_stage = cand_stage if TRAILING_STAGE_ORDER[cand_stage] > TRAILING_STAGE_ORDER[cur_s] else cur_s
+    ratcheted = (new_sl > cur_sl + 1e-9) or (TRAILING_STAGE_ORDER[new_stage] > TRAILING_STAGE_ORDER[cur_s])
+    return {"stop_loss": new_sl, "trailing_stage": new_stage, "ratcheted": ratcheted}
+
+
+def classify_stop_exit(trailing_stage: str, *, is_gap_open: bool = False) -> tuple[str, str]:
+    """Map trailing_stage at trigger time to (trigger_source, plain_chinese_reason)."""
+    stage = str(trailing_stage or "initial")
+    if stage in ("trailing_1", "trailing_2"):
+        return ("trailing_profit", "跳空移动止盈" if is_gap_open else "盘中触及移动止盈")
+    if stage == "breakeven":
+        return ("breakeven_exit", "跳空保本离场" if is_gap_open else "盘中触及保本线")
+    return ("stop_loss", "跳空低开止损" if is_gap_open else "盘中触及止损")
+
+
 def calc_single_order_size(
     ref_price: float,
     *,
@@ -104,8 +258,10 @@ def calc_single_order_size(
     total_equity: float,
     account_cfg: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Dynamic lot-aware position sizing for arbitrary custom capital & equity."""
+    """Dynamic lot-aware position sizing with Option B elastic 50%->65% 2-slot preservation & all-in consolidation."""
     fees_cfg = account_cfg["fees"]
+    risk_cfg = account_cfg.get("risk") or {}
+    elastic_pct = float(risk_cfg.get("elastic_single_lot_max_equity_pct", 0.65))
     lot_size = int(account_cfg.get("lot_size", 100))
     slip = float(fees_cfg.get("slippage_one_way_pct", 0.0010))
     f_max = float(fees_cfg["max_roundtrip_fee_pct"])
@@ -119,14 +275,31 @@ def calc_single_order_size(
     shares = max_affordable_lots(p_buf, budget_split, fees_cfg, lot_size=lot_size)
     consolidated = False
 
-    # Lot-aware consolidation eliminates lot-size price dead zones for small/medium custom capitals.
-    if (
-        remaining_slots > 1
-        and (shares < lot_size or round_half_up(shares * ref_price, 2) < a_min)
-        and (remaining_cash >= a_min or total_equity < a_min)
-    ):
-        shares = max_affordable_lots(p_buf, remaining_cash, fees_cfg, lot_size=lot_size)
-        consolidated = True
+    if remaining_slots > 1 and (shares < lot_size or round_half_up(shares * ref_price, 2) < a_min):
+        # Option B Step 1: Elastic minimum economic lot(s) <= 65% equity keeping slot #2 open if leftover >= a_min
+        elastic_lots = 1
+        while elastic_lots < 1000 and round_half_up(elastic_lots * lot_size * ref_price, 2) < a_min:
+            elastic_lots += 1
+        elastic_shares = elastic_lots * lot_size
+        elastic_gross_buf = round_half_up(elastic_shares * p_buf, 2)
+        elastic_cash = round_half_up(elastic_gross_buf + calc_buy_fee(elastic_gross_buf, fees_cfg)["total"], 2)
+        elastic_gross_ref = round_half_up(elastic_shares * ref_price, 2)
+        elastic_rt = roundtrip_fee_pct(elastic_gross_ref, fees_cfg)
+        elastic_limit = round_half_up(total_equity * elastic_pct, 2)
+        leftover = round_half_up(remaining_cash - elastic_cash, 2)
+
+        if (
+            elastic_cash <= remaining_cash + 1e-9
+            and elastic_cash <= elastic_limit + 1e-9
+            and leftover >= a_min
+            and (elastic_rt <= f_max + 1e-12 or total_equity < a_min)
+        ):
+            shares = elastic_shares
+            consolidated = False
+        elif remaining_cash >= a_min or total_equity < a_min:
+            # Option B Step 2: Allow full single-stock all-in consolidation up to remaining_cash
+            shares = max_affordable_lots(p_buf, remaining_cash, fees_cfg, lot_size=lot_size)
+            consolidated = True
 
     if shares < lot_size:
         return {
@@ -846,15 +1019,18 @@ def calc_trade_levels(
     )
 
     min_stop = float(strategy_cfg.get("stop_loss_min_pct", 0.03))
-    max_stop = float(strategy_cfg.get("stop_loss_max_pct", 0.07))
-    tp_pct = float(strategy_cfg.get("take_profit_pct", 0.08))
+    max_stop = float(strategy_cfg.get("stop_loss_max_pct", 0.06))
+    tp_mode = str(strategy_cfg.get("take_profit_mode") or "").strip().lower()
+    tp_pct = float(strategy_cfg.get("take_profit_pct", 0.0 if tp_mode == "trailing" else 0.08))
+    be_pct = float(strategy_cfg.get("breakeven_trigger_pct", 0.06))
 
     # Clamp stop_loss strictly within [-max_stop, -min_stop], never >= ref_price even on deep pullback.
     lower_bound = ref_price * (1.0 - max_stop)
     upper_bound = ref_price * (1.0 - min_stop)
     ma5_stop = ma5 * 0.99 if ma5 > 0 else lower_bound
     stop_loss = round_half_up(min(max(lower_bound, ma5_stop), upper_bound), 2)
-    take_profit = round_half_up(ref_price * (1.0 + tp_pct), 2)
+    take_profit = 0.0 if (tp_mode == "trailing" or tp_pct <= 0) else round_half_up(ref_price * (1.0 + tp_pct), 2)
+    breakeven_trigger_price = round_half_up(ref_price * (1.0 + be_pct), 2)
 
     if slot == "midday":
         abandon_rule = (
@@ -872,6 +1048,7 @@ def calc_trade_levels(
         "max_buy_price": max_buy_price,
         "stop_loss": stop_loss,
         "take_profit": take_profit,
+        "breakeven_trigger_price": breakeven_trigger_price,
         "abandon_rule": abandon_rule,
     }
 
@@ -977,6 +1154,7 @@ def prepare_public_candidates(
                 "max_buy_price": levels["max_buy_price"],
                 "stop_loss": levels["stop_loss"],
                 "take_profit": levels["take_profit"],
+                "breakeven_trigger_price": levels["breakeven_trigger_price"],
                 "abandon_rule": levels["abandon_rule"],
                 "reason": _build_plain_buy_reason(cand),
                 "qualifies_public_rules": len(block_reasons) == 0,

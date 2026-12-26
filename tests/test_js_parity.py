@@ -752,3 +752,72 @@ def test_backtest_js_shard_merge_and_full_python_parity() -> None:
         assert js_r["summary"] == py_r["summary"], f"Summary mismatch in {sc['name']}"
         assert js_r["navHistory"] == py_r["nav_curve"], f"NAV mismatch in {sc['name']}"
         assert js_r["trades"] == py_r["trades"], f"Trades mismatch in {sc['name']}"
+
+
+def test_task2_primitives_js_parity() -> None:
+    from ashare.backtest.engine import compute_corporate_action_adjustment
+    from ashare.engine.screener import (
+        classify_stop_exit,
+        compute_market_regime,
+        resolve_effective_max_positions,
+        update_trailing_stop,
+    )
+    from ashare.config import load_settings
+
+    account_cfg = load_account_config()
+    strat = load_settings()["strategy"]
+    free5_cfg = json.loads(json.dumps(account_cfg))
+    free5_cfg["fees"]["commission_min"] = 0.0
+
+    prior_19 = [100.0] * 19
+    regime_inputs = {
+        "000001": {"prior_closes": prior_19, "current_close": 101.0},
+        "000300": {"prior_closes": prior_19, "current_close": 100.0},
+        "399006": {"prior_closes": prior_19, "current_close": 103.0},
+        "000688": {"prior_closes": prior_19, "current_close": 98.0},
+    }
+    py_regime = compute_market_regime(regime_inputs)
+    py_eff_def = resolve_effective_max_positions(base_max_positions=2, regime="attack", live_cycle_dd=0.085, buy_paused=False, drawdown_mode="cooldown", risk_cfg=account_cfg["risk"])
+    py_elastic = calc_single_order_size(105.0, remaining_cash=18888.0, remaining_slots=2, total_equity=18888.0, account_cfg=free5_cfg)
+    py_allin = calc_single_order_size(135.0, remaining_cash=18888.0, remaining_slots=2, total_equity=18888.0, account_cfg=free5_cfg)
+    py_trail_be = update_trailing_stop(avg_cost=10.0, peak_price=10.60, current_stop_loss=9.50, current_stage="initial", strategy_cfg=strat)
+    py_trail_t1 = update_trailing_stop(avg_cost=10.0, peak_price=11.00, current_stop_loss=10.02, current_stage="breakeven", strategy_cfg=strat)
+    py_trail_t2 = update_trailing_stop(avg_cost=10.0, peak_price=12.50, current_stop_loss=10.23, current_stage="trailing_1", strategy_cfg=strat)
+    py_adj = compute_corporate_action_adjustment(
+        shares=200, avg_cost=20.0, last_close=26.0, prev_close=13.0, stop_loss=24.44, take_profit=0.0, peak_price=26.0,
+        div_event={"cash_div_per_share": 0.0, "stock_div_per_share": 1.0},
+    )
+    py_cls = [classify_stop_exit(st, is_gap_open=gap)[0] for st in ("initial", "breakeven", "trailing_1", "trailing_2") for gap in (False, True)]
+
+    js_out = _run_node(
+        f"""
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        const inp = JSON.parse(await new Response(process.stdin).text());
+        console.log(JSON.stringify({{
+          regime: eng.computeMarketRegime(inp.regime_inputs),
+          eff_def: eng.resolveEffectiveMaxPositions({{ baseMaxPositions: 2, regime: "attack", liveCycleDd: 0.085, buyPaused: false, drawdownMode: "cooldown", riskCfg: inp.account_cfg.risk }}),
+          elastic: eng.calcSingleOrderSize(105.0, {{ remainingCash: 18888.0, remainingSlots: 2, totalEquity: 18888.0, accountCfg: inp.free5_cfg }}),
+          allin: eng.calcSingleOrderSize(135.0, {{ remainingCash: 18888.0, remainingSlots: 2, totalEquity: 18888.0, accountCfg: inp.free5_cfg }}),
+          trail_be: eng.updateTrailingStop({{ avgCost: 10.0, peakPrice: 10.60, currentStopLoss: 9.50, currentStage: "initial", strategyCfg: inp.strat }}),
+          trail_t1: eng.updateTrailingStop({{ avgCost: 10.0, peakPrice: 11.00, currentStopLoss: 10.02, currentStage: "breakeven", strategyCfg: inp.strat }}),
+          trail_t2: eng.updateTrailingStop({{ avgCost: 10.0, peakPrice: 12.50, currentStopLoss: 10.23, currentStage: "trailing_1", strategyCfg: inp.strat }}),
+          adj: eng.computeCorporateActionAdjustment({{ shares: 200, avgCost: 20.0, lastClose: 26.0, prevClose: 13.0, stopLoss: 24.44, takeProfit: 0.0, peakPrice: 26.0, divEvent: {{ cash_div_per_share: 0.0, stock_div_per_share: 1.0 }} }}),
+          cls: ["initial", "breakeven", "trailing_1", "trailing_2"].flatMap(st => [false, true].map(g => eng.classifyStopExit(st, {{ isGapOpen: g }}).triggerSource)),
+        }}));
+        """,
+        {"regime_inputs": regime_inputs, "account_cfg": account_cfg, "free5_cfg": free5_cfg, "strat": strat},
+    )
+
+    assert js_out["regime"]["regime"] == py_regime["regime"]
+    assert js_out["regime"]["regime_code"] == py_regime["regime_code"]
+    assert js_out["regime"]["above_count"] == py_regime["above_count"]
+    assert js_out["eff_def"]["effective_max_positions"] == py_eff_def["effective_max_positions"]
+    assert js_out["eff_def"]["defensive_single_slot"] == py_eff_def["defensive_single_slot"]
+    assert js_out["elastic"]["shares"] == py_elastic["shares"] and js_out["elastic"]["consolidated"] == py_elastic["consolidated"]
+    assert js_out["allin"]["shares"] == py_allin["shares"] and js_out["allin"]["consolidated"] == py_allin["consolidated"]
+    assert js_out["trail_be"] == py_trail_be
+    assert js_out["trail_t1"] == py_trail_t1
+    assert js_out["trail_t2"] == py_trail_t2
+    assert js_out["adj"]["newPeakPrice"] == py_adj["new_peak_price"]
+    assert js_out["cls"] == py_cls
+

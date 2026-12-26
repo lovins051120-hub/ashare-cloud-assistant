@@ -469,10 +469,10 @@ export function runBacktestFromPack(
         } else if (pos.pending_sell_rollover) {
           recordSell(pos, td, openP, ld, lu, "rollover_sell", pos.rollover_reason || "跌停顺延开盘卖出");
           soldAtOpen = true;
-        } else if (openP <= pos.stop_loss) {
+        } else if (pos.stop_loss > 0 && openP <= pos.stop_loss) {
           recordSell(pos, td, openP, ld, lu, "stop_loss", "跳空低开止损");
           soldAtOpen = true;
-        } else if (openP >= pos.take_profit) {
+        } else if (pos.take_profit > 0 && openP >= pos.take_profit) {
           recordSell(pos, td, openP, ld, lu, "take_profit", "高开止盈");
           soldAtOpen = true;
         }
@@ -619,11 +619,11 @@ export function runBacktestFromPack(
       let triggerSrc = "";
 
       if (pos.sellable_shares > 0 && !oneWordLd) {
-        if (lowP <= pos.stop_loss) {
+        if (pos.stop_loss > 0 && lowP <= pos.stop_loss) {
           rawSellPx = pos.stop_loss;
           triggerSrc = "stop_loss";
           sellReason = "盘中触及止损";
-        } else if (highP >= pos.take_profit) {
+        } else if (pos.take_profit > 0 && highP >= pos.take_profit) {
           rawSellPx = pos.take_profit;
           triggerSrc = "take_profit";
           sellReason = "盘中达到止盈";

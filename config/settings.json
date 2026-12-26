@@ -25,12 +25,25 @@
     "pick_count_max": 5
   },
   "strategy": {
+    "market_regime_indices": ["000001", "000300", "399006", "000688"],
+    "market_regime_ma_window": 20,
+    "market_regime_attack_min_above": 2,
     "sentiment_buy_min": 45,
     "sentiment_buy_max": 82,
     "min_stock_score": 72,
     "stop_loss_min_pct": 0.03,
-    "stop_loss_max_pct": 0.07,
-    "take_profit_pct": 0.08,
+    "stop_loss_max_pct": 0.06,
+    "take_profit_mode": "trailing",
+    "take_profit_pct": 0.0,
+    "breakeven_trigger_pct": 0.06,
+    "breakeven_buffer_pct": 0.002,
+    "trailing_tier1_trigger_pct": 0.10,
+    "trailing_tier1_drawdown_pct": 0.07,
+    "trailing_tier1_min_lock_pct": 0.02,
+    "trailing_tier2_trigger_pct": 0.20,
+    "trailing_tier2_drawdown_pct": 0.06,
+    "ma10_exit_enabled": true,
+    "max_hold_trading_days": 0,
     "midday": {
       "enabled": true,
       "sentiment_buy_min": 58,
@@ -87,7 +100,7 @@
   },
   "site": {
     "history_keep_days": 60,
-    "tracked_quotes_lookback_days": 15,
+    "tracked_quotes_lookback_days": 60,
     "public_track_max_positions": 2,
     "public_track_slot_weight": 0.50
   }

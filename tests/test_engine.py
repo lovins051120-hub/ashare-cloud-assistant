@@ -385,15 +385,16 @@ def test_stop_loss_clamp_live_drawdown_dual_cutoffs_and_midday_block() -> None:
     account_cfg = load_account_config()
     settings = load_settings()
 
-    # Even if ma5 > ref_price (pullback slightly below ma5), stop_loss MUST be strictly < ref_price ([-7%, -3%])
+    # Even if ma5 > ref_price (pullback slightly below ma5), stop_loss MUST be strictly < ref_price ([-6%, -3%])
     lv = calc_trade_levels(ref_price=10.00, prev_close=10.00, code="600100", ma5=10.50, strategy_cfg=settings["strategy"])
     assert lv["stop_loss"] == 9.70
     assert lv["stop_loss"] < 10.00
-    assert lv["take_profit"] == 10.80
+    assert lv["take_profit"] == 0.0
+    assert lv["breakeven_trigger_price"] == 10.60
 
-    # Deep below ma5 clamps at -7%
+    # Deep below ma5 clamps at -6%
     lv2 = calc_trade_levels(ref_price=10.00, prev_close=10.00, code="600100", ma5=8.50, strategy_cfg=settings["strategy"])
-    assert lv2["stop_loss"] == 9.30
+    assert lv2["stop_loss"] == 9.40
 
     pos = {
         "code": "600100",
@@ -641,7 +642,8 @@ def test_stage1_capital_agnostic_and_prepare_public_candidates_top15() -> None:
     )
     assert len(pub) == 15
     assert pub[0]["code"] == "600100"
-    assert pub[0]["stop_loss"] < pub[0]["ref_price"] < pub[0]["take_profit"]
+    assert pub[0]["stop_loss"] < pub[0]["ref_price"] < pub[0]["breakeven_trigger_price"]
+    assert pub[0]["take_profit"] == 0.0
     assert pub[0]["max_buy_price"] > pub[0]["ref_price"]
     assert pub[0]["abandon_rule"] and pub[0]["reason"]
     assert pub[0]["qualifies_public_rules"] is True
@@ -946,3 +948,179 @@ def test_midday_sell_anti_washout_protection_and_full_position_buy() -> None:
     )
     assert res_late["buy_cutoff_hit"] is True
     assert res_late["buy_signals"] == []
+
+
+def test_updated_strategy_and_risk_config() -> None:
+    settings = load_settings()
+    acct = load_account_config()
+    strat = settings["strategy"]
+    site = settings["site"]
+    risk = acct["risk"]
+
+    assert strat["market_regime_indices"] == ["000001", "000300", "399006", "000688"]
+    assert strat["market_regime_ma_window"] == 20
+    assert strat["market_regime_attack_min_above"] == 2
+    assert strat["stop_loss_min_pct"] == 0.03
+    assert strat["stop_loss_max_pct"] == 0.06
+    assert strat["take_profit_mode"] == "trailing"
+    assert strat["take_profit_pct"] == 0.0
+    assert strat["breakeven_trigger_pct"] == 0.06
+    assert strat["breakeven_buffer_pct"] == 0.002
+    assert strat["trailing_tier1_trigger_pct"] == 0.10
+    assert strat["trailing_tier1_drawdown_pct"] == 0.07
+    assert strat["trailing_tier1_min_lock_pct"] == 0.02
+    assert strat["trailing_tier2_trigger_pct"] == 0.20
+    assert strat["trailing_tier2_drawdown_pct"] == 0.06
+    assert strat["ma10_exit_enabled"] is True
+    assert strat["max_hold_trading_days"] == 0
+
+    assert site["tracked_quotes_lookback_days"] == 60
+
+    assert risk["elastic_single_lot_max_equity_pct"] == 0.65
+    assert risk["caution_drawdown_pct"] == 0.08
+    assert risk["max_drawdown_pause_pct"] == 0.15
+    assert risk["cooldown_trading_days"] == 10
+    assert risk["resume_min_sentiment"] == 50.0
+    assert risk["resume_require_attack_regime"] is True
+
+
+def test_market_regime_4_indices_and_effective_max_positions() -> None:
+    from ashare.engine.screener import compute_market_regime, resolve_effective_max_positions
+
+    prior_19 = [100.0] * 19
+    # 2/4 strictly above MA20 -> attack (2)
+    r_attack = compute_market_regime(
+        {
+            "000001": {"prior_closes": prior_19, "current_close": 101.0},  # ma20=100.05 -> above
+            "000300": {"prior_closes": prior_19, "current_close": 100.0},  # ma20=100.00 -> NOT strictly above
+            "399006": {"prior_closes": prior_19, "current_close": 102.0},  # above
+            "000688": {"prior_closes": prior_19, "current_close": 98.0},   # below
+        }
+    )
+    assert r_attack["regime"] == "attack"
+    assert r_attack["regime_code"] == 2
+    assert r_attack["above_count"] == 2
+    assert r_attack["total_count"] == 4
+
+    # 1/4 -> caution (1)
+    r_caution = compute_market_regime(
+        {
+            "000001": {"prior_closes": prior_19, "current_close": 101.0},
+            "000300": {"prior_closes": prior_19, "current_close": 99.0},
+            "399006": {"prior_closes": prior_19, "current_close": 98.0},
+            "000688": {"prior_closes": prior_19, "current_close": 97.0},
+        }
+    )
+    assert r_caution["regime"] == "caution"
+    assert r_caution["regime_code"] == 1
+
+    # 0/4 -> bear (0)
+    r_bear = compute_market_regime(
+        {code: {"prior_closes": prior_19, "current_close": 95.0} for code in ("000001", "000300", "399006", "000688")}
+    )
+    assert r_bear["regime"] == "bear"
+    assert r_bear["regime_code"] == 0
+
+    risk_cfg = load_account_config()["risk"]
+    # Normal attack (<8% dd) -> base_max (2)
+    m_norm = resolve_effective_max_positions(base_max_positions=2, regime="attack", live_cycle_dd=0.05, buy_paused=False, drawdown_mode="cooldown", risk_cfg=risk_cfg)
+    assert m_norm["effective_max_positions"] == 2 and m_norm["defensive_single_slot"] is False
+
+    # Attack with dd >= 8% -> defensive single slot (1, Option B full cash allowed)
+    m_def = resolve_effective_max_positions(base_max_positions=2, regime="attack", live_cycle_dd=0.08, buy_paused=False, drawdown_mode="cooldown", risk_cfg=risk_cfg)
+    assert m_def["effective_max_positions"] == 1 and m_def["defensive_single_slot"] is True
+
+    # Caution / bear / paused / dd > 15% -> 0
+    assert resolve_effective_max_positions(base_max_positions=2, regime="caution", live_cycle_dd=0.0, buy_paused=False, risk_cfg=risk_cfg)["effective_max_positions"] == 0
+    assert resolve_effective_max_positions(base_max_positions=2, regime="bear", live_cycle_dd=0.0, buy_paused=False, risk_cfg=risk_cfg)["effective_max_positions"] == 0
+    assert resolve_effective_max_positions(base_max_positions=2, regime="attack", live_cycle_dd=0.151, buy_paused=False, risk_cfg=risk_cfg)["effective_max_positions"] == 0
+    assert resolve_effective_max_positions(base_max_positions=2, regime="attack", live_cycle_dd=0.0, buy_paused=True, risk_cfg=risk_cfg)["effective_max_positions"] == 0
+
+    # drawdown_mode == "off" disables BOTH 8% cap and 15% cap, but STILL respects caution/bear trend gate!
+    m_off = resolve_effective_max_positions(base_max_positions=2, regime="attack", live_cycle_dd=0.22, buy_paused=False, drawdown_mode="off", risk_cfg=risk_cfg)
+    assert m_off["effective_max_positions"] == 2 and m_off["defensive_single_slot"] is False
+    assert resolve_effective_max_positions(base_max_positions=2, regime="caution", live_cycle_dd=0.0, buy_paused=False, drawdown_mode="off", risk_cfg=risk_cfg)["effective_max_positions"] == 0
+
+
+def test_elastic_2slot_sizing_option_b_and_all_in_consolidation() -> None:
+    account_cfg = load_account_config()
+    free5_cfg = json.loads(json.dumps(account_cfg))
+    free5_cfg["fees"]["commission_min"] = 0.0
+
+    # 18,888 RMB free5, 2 slots, stock @ 105.00 (1 lot ~ 10,516 = 55.7% <= 65%, leftover ~ 8,372 >= a_min):
+    # MUST buy 100 shares with consolidated=False so slot #2 stays open!
+    s_elastic = calc_single_order_size(105.00, remaining_cash=18888.0, remaining_slots=2, total_equity=18888.0, account_cfg=free5_cfg)
+    assert s_elastic["eligible"] is True
+    assert s_elastic["shares"] == 100
+    assert s_elastic["consolidated"] is False
+
+    # 18,888 RMB free5, 2 slots, stock @ 135.00 (1 lot ~ 13,521 = 71.6% > 65%):
+    # MUST allow full-cash consolidation (consolidated=True, 100 shares all-in)
+    s_allin = calc_single_order_size(135.00, remaining_cash=18888.0, remaining_slots=2, total_equity=18888.0, account_cfg=free5_cfg)
+    assert s_allin["eligible"] is True
+    assert s_allin["shares"] == 100
+    assert s_allin["consolidated"] is True
+
+    # 10,000 RMB standard 5-RMB min comm, 2 slots, stock @ 55.00 (1 lot ~ 5,511 = 55.1% <= 65%, leftover ~ 4,489 >= 2,875):
+    # MUST keep consolidated=False so slot #2 can buy a 40 RMB stock with remaining 4,489 RMB!
+    s_std_elastic = calc_single_order_size(55.00, remaining_cash=10000.0, remaining_slots=2, total_equity=10000.0, account_cfg=account_cfg)
+    assert s_std_elastic["eligible"] is True
+    assert s_std_elastic["shares"] == 100
+    assert s_std_elastic["consolidated"] is False
+
+    # 10,000 RMB standard 5-RMB min comm, 2 slots, stock @ 72.00 (1 lot ~ 7,212 > 65% and leftover 2,788 < 2,875):
+    # MUST consolidate (consolidated=True, 100 shares)
+    s_std_allin = calc_single_order_size(72.00, remaining_cash=10000.0, remaining_slots=2, total_equity=10000.0, account_cfg=account_cfg)
+    assert s_std_allin["eligible"] is True
+    assert s_std_allin["shares"] == 100
+    assert s_std_allin["consolidated"] is True
+
+
+def test_trailing_stop_ratchet_classification_and_split_peak_scaling() -> None:
+    from ashare.backtest.engine import compute_corporate_action_adjustment
+    from ashare.engine.screener import classify_stop_exit, update_trailing_stop
+
+    strat = load_settings()["strategy"]
+    # +5% gain -> stays initial
+    r0 = update_trailing_stop(avg_cost=10.0, peak_price=10.50, current_stop_loss=9.50, current_stage="initial", strategy_cfg=strat)
+    assert r0["trailing_stage"] == "initial" and r0["stop_loss"] == 9.50 and r0["ratcheted"] is False
+
+    # +6% gain -> breakeven at avg_cost * 1.002 = 10.02
+    r1 = update_trailing_stop(avg_cost=10.0, peak_price=10.60, current_stop_loss=9.50, current_stage="initial", strategy_cfg=strat)
+    assert r1["trailing_stage"] == "breakeven" and r1["stop_loss"] == 10.02 and r1["ratcheted"] is True
+
+    # +10% gain -> trailing_1 at max(10.20, 11.00*0.93=10.23) = 10.23
+    r2 = update_trailing_stop(avg_cost=10.0, peak_price=11.00, current_stop_loss=r1["stop_loss"], current_stage=r1["trailing_stage"], strategy_cfg=strat)
+    assert r2["trailing_stage"] == "trailing_1" and r2["stop_loss"] == 10.23
+
+    # +25% gain -> trailing_2 at 12.50 * 0.94 = 11.75
+    r3 = update_trailing_stop(avg_cost=10.0, peak_price=12.50, current_stop_loss=r2["stop_loss"], current_stage=r2["trailing_stage"], strategy_cfg=strat)
+    assert r3["trailing_stage"] == "trailing_2" and r3["stop_loss"] == 11.75
+
+    # Monotonic invariant: lower peak input NEVER lowers stop_loss or downgrades stage
+    r_mono = update_trailing_stop(avg_cost=10.0, peak_price=10.80, current_stop_loss=11.75, current_stage="trailing_2", strategy_cfg=strat)
+    assert r_mono["trailing_stage"] == "trailing_2" and r_mono["stop_loss"] == 11.75 and r_mono["ratcheted"] is False
+
+    # Classification labels
+    assert classify_stop_exit("initial", is_gap_open=False)[0] == "stop_loss"
+    assert classify_stop_exit("breakeven", is_gap_open=True)[0] == "breakeven_exit"
+    assert classify_stop_exit("trailing_1", is_gap_open=False)[0] == "trailing_profit"
+    assert classify_stop_exit("trailing_2", is_gap_open=True)[0] == "trailing_profit"
+
+    # 10-for-10 stock split MUST scale peak_price by ex_factor=0.5 alongside stop_loss!
+    adj = compute_corporate_action_adjustment(
+        shares=200,
+        avg_cost=20.0,
+        last_close=26.0,
+        prev_close=13.0,
+        stop_loss=24.44,
+        take_profit=0.0,
+        peak_price=26.0,
+        div_event={"cash_div_per_share": 0.0, "stock_div_per_share": 1.0},
+    )
+    assert adj is not None
+    assert adj["new_shares"] == 400
+    assert adj["new_stop_loss"] == 12.22
+    assert adj["new_peak_price"] == 13.00
+
+

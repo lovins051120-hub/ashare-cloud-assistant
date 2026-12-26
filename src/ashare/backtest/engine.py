@@ -104,12 +104,22 @@ def build_effective_account_cfg(
     raw_max_pos = max_positions if max_positions is not None else base.get("max_positions", 2)
     eff_max_pos = 1 if int(raw_max_pos) == 1 else 2
 
+    base_risk = dict(base.get("risk") or {})
+    merged_risk = {
+        "elastic_single_lot_max_equity_pct": float(base_risk.get("elastic_single_lot_max_equity_pct", 0.65)),
+        "caution_drawdown_pct": float(base_risk.get("caution_drawdown_pct", 0.08)),
+        "max_drawdown_pause_pct": float(base_risk.get("max_drawdown_pause_pct", 0.15)),
+        "cooldown_trading_days": int(base_risk.get("cooldown_trading_days", 10)),
+        "resume_min_sentiment": float(base_risk.get("resume_min_sentiment", 50.0)),
+        "resume_require_attack_regime": bool(base_risk.get("resume_require_attack_regime", True)),
+    }
+
     return {
         "max_positions": eff_max_pos,
         "lot_size": int(base.get("lot_size", 100)),
         "fees": base_fees,
         "rules": dict(base.get("rules") or {"st_limit_change_date": "2026-07-06"}),
-        "risk": dict(base.get("risk") or {"max_drawdown_pause_pct": 0.15}),
+        "risk": merged_risk,
     }
 
 
@@ -121,6 +131,7 @@ def compute_corporate_action_adjustment(
     prev_close: float,
     stop_loss: float,
     take_profit: float,
+    peak_price: float = 0.0,
     div_event: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Stateless pure corporate-action calculator shared by Python backtest & mirrored in site/js/engine.js."""
@@ -164,6 +175,7 @@ def compute_corporate_action_adjustment(
     )
     new_stop_loss = round_half_up(float(stop_loss) * ex_factor, 2) if float(stop_loss) > 0 else 0.0
     new_take_profit = round_half_up(float(take_profit) * ex_factor, 2) if float(take_profit) > 0 else 0.0
+    new_peak_price = round_half_up(float(peak_price) * ex_factor, 2) if float(peak_price) > 0 else 0.0
     new_last_close = round_half_up(prev_close, 2) if prev_close > 0 else round_half_up(last_close, 2)
     return {
         "applied": True,
@@ -173,6 +185,7 @@ def compute_corporate_action_adjustment(
         "new_avg_cost": new_avg_cost,
         "new_stop_loss": new_stop_loss,
         "new_take_profit": new_take_profit,
+        "new_peak_price": new_peak_price,
         "new_last_close": new_last_close,
         "ex_factor": ex_factor,
         "cash_per_share": cash_ps,
@@ -831,10 +844,10 @@ def run_pack_backtest_simulation(
                 elif pos.get("pending_sell_rollover"):
                     _record_sell(pos, td, open_p, ld, lu, "rollover_sell", pos.get("rollover_reason") or "跌停顺延开盘卖出")
                     sold_at_open = True
-                elif open_p <= pos["stop_loss"]:
+                elif pos["stop_loss"] > 0 and open_p <= pos["stop_loss"]:
                     _record_sell(pos, td, open_p, ld, lu, "stop_loss", "跳空低开止损")
                     sold_at_open = True
-                elif open_p >= pos["take_profit"]:
+                elif pos["take_profit"] > 0 and open_p >= pos["take_profit"]:
                     _record_sell(pos, td, open_p, ld, lu, "take_profit", "高开止盈")
                     sold_at_open = True
 
@@ -990,11 +1003,11 @@ def run_pack_backtest_simulation(
             trigger_src = ""
 
             if sellable > 0 and not one_word_ld:
-                if low_p <= pos["stop_loss"]:
+                if pos["stop_loss"] > 0 and low_p <= pos["stop_loss"]:
                     raw_sell_px = pos["stop_loss"]
                     trigger_src = "stop_loss"
                     sell_reason = "盘中触及止损"
-                elif high_p >= pos["take_profit"]:
+                elif pos["take_profit"] > 0 and high_p >= pos["take_profit"]:
                     raw_sell_px = pos["take_profit"]
                     trigger_src = "take_profit"
                     sell_reason = "盘中达到止盈"
