@@ -274,11 +274,17 @@ def _format_buy_signals_block(buy_signals: list[dict[str, Any]]) -> str:
         return ""
     lines = ["【尾盘买入建议（6要素条件单）】"]
     for idx, sig in enumerate(buy_signals, 1):
+        tp_v = float(sig.get("take_profit") or 0.0)
+        tp_line = (
+            f"   止损价：{sig['stop_loss']:.2f}｜止盈价：{tp_v:.2f}"
+            if tp_v > 0
+            else f"   止损价：{sig['stop_loss']:.2f}｜移动止盈：涨6%抬保本，涨10%回撤7%止盈，破10日线走"
+        )
         lines.extend(
             [
                 f"{idx}. {sig['name']}({sig['code']})｜{sig['board_name']}｜得分{sig['score']:.0f}",
                 f"   股数：{sig['shares']}股｜参考价：{sig['ref_price']:.2f}｜追高上限：{sig['max_buy_price']:.2f}",
-                f"   止损价：{sig['stop_loss']:.2f}｜止盈价：{sig['take_profit']:.2f}",
+                tp_line,
                 f"   放弃条件：{sig['abandon_rule']}",
                 f"   理由：{sig['reason']}",
             ]
@@ -622,20 +628,21 @@ def build_slot_summary_card(slot: str, payload: Mapping[str, Any]) -> dict[str, 
     elif slot == "close_decision":
         s_txt = f"{s_score:.0f}" if s_score is not None else "--"
         blocked = list(gates.get("blocked_reasons") or [])
+        market_ok = bool(gates.get("market_ok", gates.get("sentiment_ok", True)))
         if gates.get("buy_cutoff_hit"):
             title = f"14:30(超时禁买) 不买｜大盘情绪{s_txt}"
             headline = "已过尾盘买入截止线，本时段不再生成新买单，先观望。"
-        elif not gates.get("sentiment_ok", True):
-            why = "；".join(blocked[:2]) or "大盘情绪不在开仓区间"
+        elif not market_ok:
+            why = "；".join(blocked[:2]) or "大盘趋势或情绪未达开仓条件"
             title = f"14:30 不买｜大盘情绪{s_txt}"
             headline = f"今天不买（{why}），管住手先观望。"
         elif qualifying:
             title = f"14:30 达标{len(qualifying)}只主板候选｜大盘情绪{s_txt}"
-            headline = f"大盘情绪{s_txt}分，筛选出{len(qualifying)}只达标主板股，按你的本金自动算仓。"
+            headline = f"大盘情绪{s_txt}分且趋势处于进攻期，筛选出{len(qualifying)}只达标主板股，按你的本金自动算仓。"
         else:
             title = f"14:30 不买｜大盘情绪{s_txt}"
             headline = "今天不买（暂无同时满足板块阶段、得分与涨停空间的主板标的），先观望。"
-        subline = "填好你的本金后，页面自动剔除买不起一手并按整手算买几百股"
+        subline = "填好你的本金后自动算仓，涨6%抬保本、涨10%移动止盈、破10日线走"
     elif slot == "afterhours":
         s_txt = f"{s_score:.0f}" if s_score is not None else "--"
         title = f"20:30 总结｜收盘情绪{s_txt} 日终复盘与净值更新"

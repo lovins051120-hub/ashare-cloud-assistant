@@ -729,3 +729,95 @@ def test_weekly_backtest_pack_workflow_contract() -> None:
     for forbidden in ("MAIL_FROM", "MAIL_CODE", "MAIL_TO", "INITIAL_CAPITAL", "6400", "CRON_TZ", "@qq.com"):
         assert forbidden not in text
 
+
+def test_live_market_regime_3of4_degrade_2of4_fatal_and_zero_timeout_ma10(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    site_data = tmp_path / "site" / "data"
+    _install_mock_sources(monkeypatch, target_date="2026-12-25")
+
+    # 1. Local MA10 calculation with 10-for-10 split adjustment (0 extra HTTP calls!)
+    prior_series = [
+        {"date": f"2026-12-{10 + i:02d}", "close": 20.0, "prev_close": 20.0, "corporate_actions": []}
+        for i in range(9)
+    ]
+    ma10_local = rs._compute_local_ma10(prior_series, 10.50, current_prev_close=10.00)
+    assert ma10_local == 10.05
+
+    # 2. Normal close_decision & afterhours MUST emit market_regime, sentiment_score, and ma10
+    r_cls = rs.run_slot(
+        "close_decision",
+        data_dir=data_dir,
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 25, 14, 30, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_cls["exit_code"] == 0
+    latest_cls = json.loads((site_data / "latest.json").read_text(encoding="utf-8"))
+    assert latest_cls["market_regime"]["regime"] == "attack"
+    assert latest_cls["market_regime"]["above_count"] == 4
+    tq_cls = json.loads((site_data / "tracked_quotes.json").read_text(encoding="utf-8"))
+    assert tq_cls["quotes_by_code"]["600501"]["ma10"] > 0
+
+    r_aft = rs.run_slot(
+        "afterhours",
+        data_dir=data_dir,
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 25, 20, 30, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_aft["exit_code"] == 0
+    hist = json.loads((site_data / "history" / "2026-12-25.json").read_text(encoding="utf-8"))
+    assert hist["eod_settlement"]["market_regime"]["regime"] == "attack"
+    assert hist["eod_settlement"]["sentiment_score"] is not None
+    assert hist["eod_settlement"]["quotes_by_code"]["600501"]["ma10"] > 0
+
+    # 3. 3/4 index kline success -> degrades with warning and still succeeds
+    orig_kline = rs.market_src.fetch_daily_kline
+
+    def _kline_one_index_fail(code: str, limit: int = 65, fqt: int = 1, **kw: Any):
+        if kw.get("is_index") and "000688" in str(code):
+            raise RuntimeError("000688 kline timeout")
+        return orig_kline(code, limit=limit, fqt=fqt, **kw)
+
+    monkeypatch.setattr(rs.market_src, "fetch_daily_kline", _kline_one_index_fail)
+    data_dir3 = tmp_path / "data3"
+    site_data3 = tmp_path / "site3" / "data"
+    r_deg = rs.run_slot(
+        "close_decision",
+        data_dir=data_dir3,
+        site_data_dir=site_data3,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 25, 14, 30, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_deg["exit_code"] == 0
+    latest_deg = json.loads((site_data3 / "latest.json").read_text(encoding="utf-8"))
+    assert latest_deg["market_regime"]["total_count"] == 3
+    assert any("20日线" in n for n in latest_deg["degraded_notes"])
+
+    # 4. 2/4 index kline failures (<3/4 valid) -> MUST raise Fatal [异常] (exit code 2), never silently default to attack!
+    def _kline_two_indices_fail(code: str, limit: int = 65, fqt: int = 1, **kw: Any):
+        if kw.get("is_index") and ("000688" in str(code) or "399006" in str(code)):
+            raise RuntimeError("index kline down")
+        return orig_kline(code, limit=limit, fqt=fqt, **kw)
+
+    monkeypatch.setattr(rs.market_src, "fetch_daily_kline", _kline_two_indices_fail)
+    data_dir4 = tmp_path / "data4"
+    site_data4 = tmp_path / "site4" / "data"
+    r_fatal = rs.run_slot(
+        "close_decision",
+        data_dir=data_dir4,
+        site_data_dir=site_data4,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 25, 14, 30, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_fatal["exit_code"] == 2 and not r_fatal["ok"]
+    manifest4 = json.loads((site_data4 / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest4["latest_status"] == "error"
+
+

@@ -57,6 +57,7 @@ from ashare.engine.boards import evaluate_boards, load_hot_history, select_drill
 from ashare.engine.reporting import check_verification_status  # noqa: E402
 from ashare.engine.screener import (  # noqa: E402
     compute_intraday_microstructure,
+    compute_market_regime,
     evaluate_midday_market_gates,
     prepare_public_candidates,
     stage1_filter_candidates,
@@ -237,6 +238,145 @@ def _fetch_ths_boards_with_cache_guard(
     return list(ths_res.get("items") or []), curr_hash
 
 
+def _compute_live_market_regime(
+    indices: Mapping[str, Mapping[str, Any]],
+    *,
+    target_date: str,
+    settings_cfg: Mapping[str, Any],
+    degraded_notes: list[str],
+) -> dict[str, Any]:
+    """Compute causal 4-index MA20 trend regime using live index price + >=19 prior closes."""
+    strat = settings_cfg.get("strategy") or {}
+    bench_supported = (settings_cfg.get("benchmark") or {}).get("supported") or {}
+    regime_indices = list(strat.get("market_regime_indices") or ["000001", "000300", "399006", "000688"])
+    attack_min = int(strat.get("market_regime_attack_min_above", 2))
+
+    ma_inputs: dict[str, dict[str, Any]] = {}
+    failed: list[str] = []
+    for idx_code in regime_indices:
+        cur_close = float((indices.get(idx_code) or {}).get("price") or 0.0)
+        secid = str((bench_supported.get(idx_code) or {}).get("secid") or idx_code)
+        if cur_close <= 0:
+            failed.append(idx_code)
+            continue
+        try:
+            bars = market_src.fetch_daily_kline(secid, limit=35, fqt=0, is_index=True)
+            prior = [
+                float(b["close"])
+                for b in bars
+                if str(b.get("date", "")) < target_date and float(b.get("close") or 0.0) > 0
+            ]
+            if len(prior) >= 19:
+                ma_inputs[idx_code] = {"prior_closes": prior[-19:], "current_close": cur_close}
+            else:
+                failed.append(idx_code)
+        except Exception:  # noqa: BLE001
+            failed.append(idx_code)
+
+    if len(ma_inputs) < 3:
+        raise ValueError(
+            f"{STALE_DATA}: 核心指数20日线历史K线不足({len(ma_inputs)}/{len(regime_indices)}，失败:{','.join(failed)})"
+        )
+    if failed:
+        degraded_notes.append(
+            f"核心指数20日线降级({len(ma_inputs)}/{len(regime_indices)}成功，跳过:{','.join(failed)})"
+        )
+    return compute_market_regime(ma_inputs, attack_min_above=attack_min)
+
+
+def _load_prior_eod_close_series(
+    site_data_dir: Path,
+    target_date: str,
+    *,
+    max_days: int = 20,
+) -> dict[str, list[dict[str, Any]]]:
+    """Load ascending recent settled close series per code from site/data/history/*.json (0 network calls)."""
+    history_dir = site_data_dir / "history"
+    if not history_dir.exists():
+        return {}
+    prior_files = sorted(
+        (p for p in history_dir.glob("*.json") if p.stem < target_date and len(p.stem) == 10),
+        key=lambda p: p.stem,
+    )
+    settled_docs: list[tuple[str, dict[str, Any]]] = []
+    for fp in prior_files:
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        eod = doc.get("eod_settlement")
+        if isinstance(eod, dict) and isinstance(eod.get("quotes_by_code"), dict) and eod["quotes_by_code"]:
+            settled_docs.append((fp.stem, eod["quotes_by_code"]))
+
+    series: dict[str, list[dict[str, Any]]] = {}
+    for td, qmap in settled_docs[-max(max_days, 10) :]:
+        for code, q in qmap.items():
+            if not isinstance(q, Mapping) or bool(q.get("suspended")):
+                continue
+            c_val = float(q.get("close") or 0.0)
+            if c_val <= 0:
+                continue
+            series.setdefault(str(code), []).append(
+                {
+                    "date": td,
+                    "close": c_val,
+                    "prev_close": float(q.get("prev_close") or 0.0),
+                    "corporate_actions": list(q.get("corporate_actions") or []),
+                }
+            )
+    return series
+
+
+def _compute_local_ma10(
+    prior_series: list[Mapping[str, Any]],
+    current_close: float,
+    *,
+    current_prev_close: float = 0.0,
+) -> float:
+    """Compute forward-adjusted MA10 locally from 9 prior history closes + current close (0 HTTP calls)."""
+    if current_close <= 0 or len(prior_series) < 9:
+        return 0.0
+    prior = prior_series[-9:]
+    cum_factor = 1.0
+    last_c = float(prior[-1].get("close") or 0.0)
+    if last_c > 0 and current_prev_close > 0 and abs(last_c - current_prev_close) > 0.005:
+        ratio = current_prev_close / last_c
+        if 0.05 <= ratio < 1.0:
+            cum_factor *= ratio
+
+    adj_closes: list[float] = []
+    for k in range(len(prior) - 1, -1, -1):
+        c_k = float(prior[k].get("close") or 0.0)
+        if c_k <= 0:
+            return 0.0
+        adj_closes.append(c_k * cum_factor)
+        if k > 0:
+            prev_c_k = float(prior[k].get("prev_close") or 0.0)
+            c_prev = float(prior[k - 1].get("close") or 0.0)
+            if c_prev > 0 and prev_c_k > 0 and abs(c_prev - prev_c_k) > 0.005:
+                r_k = prev_c_k / c_prev
+                if 0.05 <= r_k < 1.0:
+                    cum_factor *= r_k
+
+    return market_src.round_half_up((sum(adj_closes) + float(current_close)) / 10.0, 2)
+
+
+def _compute_kline_ma10_from_fqt1(
+    bars: list[Mapping[str, Any]],
+    *,
+    target_date: str,
+    current_close: float,
+) -> float:
+    """Compute exact forward-adjusted MA10 from fqt=1 daily K-line bars."""
+    prior = [float(b["close"]) for b in bars if str(b.get("date", "")) < target_date and float(b.get("close") or 0.0) > 0]
+    if len(prior) >= 9 and current_close > 0:
+        return market_src.round_half_up((sum(prior[-9:]) + float(current_close)) / 10.0, 2)
+    all_c = [float(b["close"]) for b in bars if str(b.get("date", "")) <= target_date and float(b.get("close") or 0.0) > 0]
+    if len(all_c) >= 10:
+        return market_src.round_half_up(sum(all_c[-10:]) / 10.0, 2)
+    return 0.0
+
+
 def _load_prior_eod_closes(site_data_dir: Path, target_date: str) -> dict[str, float]:
     """Load previous settled trading day's close prices from site/data/history/*.json for ex-div gap detection."""
     history_dir = site_data_dir / "history"
@@ -272,8 +412,11 @@ def _fetch_afterhours_settlement_bars(
     target_date: str,
     st_change_date: str = "2026-07-06",
     prior_close_by_code: Mapping[str, float] | None = None,
+    prior_series_by_code: Mapping[str, list[dict[str, Any]]] | None = None,
+    degraded_notes: list[str] | None = None,
+    max_cold_backfill: int = 20,
 ) -> tuple[dict[str, dict[str, Any] | None], dict[str, dict[str, Any]]]:
-    """Fetch unadjusted fqt=0 OHLC for required public_track codes (Fatal) and extra 15-day tracked codes (best-effort)."""
+    """Fetch unadjusted fqt=0 OHLC + fqt=1 MA10 for required codes (Fatal) and 60-day tracked codes (zero-timeout)."""
     all_codes = sorted(set(required_codes) | set(extra_tracked_codes))
     if not all_codes:
         return {}, {}
@@ -281,6 +424,8 @@ def _fetch_afterhours_settlement_bars(
     rt_list = market_src.fetch_realtime_quotes(all_codes)
     rt_by_code = {str(q["code"]): q for q in rt_list}
     required_set = set(required_codes)
+    backfill_used = 0
+    backfill_failed = 0
 
     bars_by_code: dict[str, dict[str, Any] | None] = {}
     public_quotes_by_code: dict[str, dict[str, Any]] = {}
@@ -320,6 +465,11 @@ def _fetch_afterhours_settlement_bars(
                     prior = [b for b in bars if str(b.get("date", "")) < target_date]
                     if prior:
                         bar_copy["prev_close"] = float(prior[-1]["close"])
+                fqt1_bars = market_src.fetch_daily_kline(code, limit=15, fqt=1)
+                ma10_val = _compute_kline_ma10_from_fqt1(
+                    fqt1_bars, target_date=target_date, current_close=float(bar_copy["close"])
+                )
+                bar_copy["ma10"] = ma10_val
                 bars_by_code[code] = bar_copy
                 prev_c = float(bar_copy.get("prev_close") or bar_copy["open"])
                 ld, lu = market_src.calc_limit_prices(prev_c, code, is_st=False, trade_date=target_date, st_change_date=st_change_date)
@@ -340,6 +490,7 @@ def _fetch_afterhours_settlement_bars(
                     "low": float(bar_copy["low"]),
                     "close": float(bar_copy["close"]),
                     "prev_close": prev_c,
+                    "ma10": ma10_val,
                     "limit_down": ld,
                     "limit_up": lu,
                     "suspended": False,
@@ -394,18 +545,35 @@ def _fetch_afterhours_settlement_bars(
                         ]
                     except Exception:  # noqa: BLE001
                         corps = []
+                close_px = float(q["price"])
+                ma10_ex = _compute_local_ma10(
+                    (prior_series_by_code or {}).get(code, []),
+                    close_px,
+                    current_prev_close=prev_c,
+                )
+                if ma10_ex <= 0 and backfill_used < max_cold_backfill:
+                    backfill_used += 1
+                    try:
+                        bf_bars = market_src.fetch_daily_kline(code, limit=15, fqt=1)
+                        ma10_ex = _compute_kline_ma10_from_fqt1(bf_bars, target_date=target_date, current_close=close_px)
+                    except Exception:  # noqa: BLE001
+                        backfill_failed += 1
+                        ma10_ex = 0.0
                 public_quotes_by_code[code] = {
-                    "open": float(q.get("open") or q["price"]),
-                    "high": float(q.get("high") or q["price"]),
-                    "low": float(q.get("low") or q["price"]),
-                    "close": float(q["price"]),
+                    "open": float(q.get("open") or close_px),
+                    "high": float(q.get("high") or close_px),
+                    "low": float(q.get("low") or close_px),
+                    "close": close_px,
                     "prev_close": prev_c,
+                    "ma10": ma10_ex,
                     "limit_down": ld,
                     "limit_up": lu,
                     "suspended": False,
                     "corporate_actions": corps,
                 }
 
+    if backfill_failed > 0 and degraded_notes is not None:
+        degraded_notes.append(f"盘后冷启动MA10补拉部分降级({backfill_failed}只)")
     return bars_by_code, public_quotes_by_code
 
 
@@ -594,13 +762,14 @@ def run_slot(
         bench_cfg = settings.get("benchmark") or {}
         default_bench = str(bench_cfg.get("default") or "000001")
         st_change_date = str((account_cfg.get("rules") or {}).get("st_limit_change_date") or "2026-07-06")
-        tracked_lookback = int(site_cfg.get("tracked_quotes_lookback_days", 15))
+        tracked_lookback = int(site_cfg.get("tracked_quotes_lookback_days", 60))
 
         prev_snap = _load_previous_snapshot(snapshots_dir, cal, target_date)
         prev_zt_codes = list((prev_snap.get("market_summary") or {}).get("zt_codes") or [])
         prev_hot_list_hash = str(prev_snap.get("hot_list_hash") or "")
 
         indices: dict[str, dict[str, Any]] = {}
+        market_regime: dict[str, Any] = {}
         breadth: dict[str, Any] = {}
         avg_20d = 0.0
         zt_pool: dict[str, Any] = {}
@@ -659,6 +828,12 @@ def run_slot(
 
         elif slot in ("midday", "close_decision"):
             indices = market_src.fetch_benchmark_indices(expected_trade_date=target_date, cal=cal)
+            market_regime = _compute_live_market_regime(
+                indices,
+                target_date=target_date,
+                settings_cfg=settings,
+                degraded_notes=degraded_notes,
+            )
             breadth = market_src.fetch_sh_sz_breadth(expected_trade_date=target_date, cal=cal)
             avg_20d = market_src.fetch_sh_sz_20d_avg_turnover(target_date)
             zt_pool = market_src.fetch_limit_up_pool(target_date)
@@ -671,6 +846,7 @@ def run_slot(
             )
 
             live_position_quotes: dict[str, dict[str, Any]] = {}
+            pt_pos_ma10: dict[str, float] = {}
             pt_pos_codes = [str(p["code"]) for p in working_pt.get("positions") or []]
             if pt_pos_codes:
                 for q in market_src.fetch_realtime_quotes(pt_pos_codes):
@@ -678,6 +854,14 @@ def run_slot(
                     q_copy = dict(q)
                     if q_copy.get("trade_date") and str(q_copy["trade_date"]) < target_date:
                         q_copy["suspended"] = True
+                    if not q_copy.get("suspended"):
+                        # Fatal check for public_track holdings MA10 (0~2 stocks)
+                        pt_fqt1 = market_src.fetch_daily_kline(qc, limit=15, fqt=1)
+                        ma10_v = _compute_kline_ma10_from_fqt1(
+                            pt_fqt1, target_date=target_date, current_close=float(q_copy.get("price") or 0.0)
+                        )
+                        q_copy["ma10"] = ma10_v
+                        pt_pos_ma10[qc] = ma10_v
                     live_position_quotes[qc] = q_copy
 
             zb_pool = _safe_degradable(lambda: market_src.fetch_broken_limit_pool(target_date), {"ok": False, "count": None, "zb_codes": []}, "炸板池", degraded_notes)
@@ -822,10 +1006,17 @@ def run_slot(
                 live_position_quotes=live_position_quotes,
                 account_cfg=account_cfg,
                 settings_cfg=settings,
+                market_regime=market_regime,
                 force=force,
                 slot=slot,
             )
             pt_new_pending = list(pt_sel["sell_signals"]) + list(pt_sel["buy_signals"])
+            regime_ok = market_regime.get("regime") == "attack"
+            regime_block_msg = (
+                "四大指数全线跌破20日线，退潮空头期空仓观望"
+                if market_regime.get("regime") == "bear"
+                else "仅1/4核心指数站上20日线，偏弱观望不开新仓"
+            )
 
             if slot == "midday":
                 mg = evaluate_midday_market_gates(sentiment, strategy_cfg)
@@ -833,9 +1024,13 @@ def run_slot(
                 if pt_sel["buy_cutoff_hit"]:
                     m_cut = str(((settings.get("slots") or {}).get("midday") or {}).get("buy_cutoff_bj") or "12:55:00")
                     blocked_public.append(f"已超过午盘买入截止线({m_cut})")
+                if not regime_ok:
+                    blocked_public.append(regime_block_msg)
                 blocked_public.extend(mg["blocked_reasons"])
                 decision_gates = {
-                    "market_ok": bool(mg["market_ok"]),
+                    "market_ok": bool(mg["market_ok"] and regime_ok),
+                    "regime_ok": regime_ok,
+                    "market_regime": market_regime,
                     "sentiment_ok": bool(mg["sentiment_ok"]),
                     "zb_rate_ok": bool(mg["zb_rate_ok"]),
                     "vol_ratio_ok": bool(mg["vol_ratio_ok"]),
@@ -851,10 +1046,14 @@ def run_slot(
                 blocked_public = []
                 if pt_sel["buy_cutoff_hit"]:
                     blocked_public.append("已超过尾盘买入截止线(14:45:00)")
+                if not regime_ok:
+                    blocked_public.append(regime_block_msg)
                 if not sentiment_ok:
                     blocked_public.append(f"大盘情绪{sent_score}不在开仓区间[{sent_min:.0f}, {sent_max:.0f}]")
                 decision_gates = {
-                    "market_ok": sentiment_ok,
+                    "market_ok": bool(sentiment_ok and regime_ok),
+                    "regime_ok": regime_ok,
+                    "market_regime": market_regime,
                     "sentiment_ok": sentiment_ok,
                     "buy_cutoff_hit": bool(pt_sel["buy_cutoff_hit"]),
                     "sell_cutoff_hit": bool(pt_sel["sell_cutoff_hit"]),
@@ -862,11 +1061,13 @@ def run_slot(
                 }
                 write_hot_history = True
 
-            # Build live intraday tracked_quotes.json (both midday & close_decision) including VWAP for phone sell alerts
+            # Build live intraday tracked_quotes.json (both midday & close_decision) with zero-timeout local MA10
             tracked_codes_live = sorted(
                 set(collect_tracked_codes(snapshots_dir, working_pt, target_date=target_date, cal=cal, lookback_trading_days=tracked_lookback))
                 | {str(c["code"]) for c in public_candidates}
             )
+            cand_ma10_map = {str(c["code"]): float(c.get("ma10") or 0.0) for c in public_candidates if float(c.get("ma10") or 0.0) > 0}
+            prior_series_live = _load_prior_eod_close_series(site_data_dir, target_date, max_days=20)
             live_tracked_map: dict[str, dict[str, Any]] = {}
             if tracked_codes_live:
                 rt_tracked = _safe_degradable(lambda: market_src.fetch_realtime_quotes(tracked_codes_live), [], "跟踪股盘中行情", degraded_notes)
@@ -874,14 +1075,22 @@ def run_slot(
                     qc = str(q["code"])
                     susp = bool(q.get("suspended")) or (bool(q.get("trade_date")) and str(q["trade_date"]) < target_date)
                     ms_q = compute_intraday_microstructure(q)
+                    px_q = float(q.get("price") or 0.0)
+                    pc_q = float(q.get("prev_close") or 0.0)
+                    ma10_live = (
+                        pt_pos_ma10.get(qc)
+                        or cand_ma10_map.get(qc)
+                        or (0.0 if susp else _compute_local_ma10(prior_series_live.get(qc, []), px_q, current_prev_close=pc_q))
+                    )
                     live_tracked_map[qc] = {
-                        "price": float(q.get("price") or 0.0),
+                        "price": px_q,
                         "open": float(q.get("open") or 0.0),
                         "high": float(q.get("high") or 0.0),
                         "low": float(q.get("low") or 0.0),
-                        "prev_close": float(q.get("prev_close") or 0.0),
+                        "prev_close": pc_q,
                         "pct_chg": float(q.get("pct_chg") or 0.0),
                         "vwap": ms_q.get("vwap"),
+                        "ma10": float(ma10_live or 0.0),
                         "suspended": susp,
                     }
             tracked_quotes_payload = {
@@ -894,6 +1103,12 @@ def run_slot(
 
         elif slot == "afterhours":
             indices = market_src.fetch_benchmark_indices(expected_trade_date=target_date, cal=cal)
+            market_regime = _compute_live_market_regime(
+                indices,
+                target_date=target_date,
+                settings_cfg=settings,
+                degraded_notes=degraded_notes,
+            )
             breadth = market_src.fetch_sh_sz_breadth(expected_trade_date=target_date, cal=cal)
             avg_20d = market_src.fetch_sh_sz_20d_avg_turnover(target_date)
             zt_pool = market_src.fetch_limit_up_pool(target_date)
@@ -911,12 +1126,15 @@ def run_slot(
             )
             extra_tracked = collect_tracked_codes(snapshots_dir, working_pt, target_date=target_date, cal=cal, lookback_trading_days=tracked_lookback)
             prior_close_by_code = _load_prior_eod_closes(site_data_dir, target_date)
+            prior_series_by_code = _load_prior_eod_close_series(site_data_dir, target_date, max_days=20)
             daily_bars_by_code, public_eod_quotes = _fetch_afterhours_settlement_bars(
                 required_codes,
                 extra_tracked,
                 target_date=target_date,
                 st_change_date=st_change_date,
                 prior_close_by_code=prior_close_by_code,
+                prior_series_by_code=prior_series_by_code,
+                degraded_notes=degraded_notes,
             )
 
             zb_pool = _safe_degradable(lambda: market_src.fetch_broken_limit_pool(target_date), {"ok": False, "count": None, "zb_codes": []}, "炸板池", degraded_notes)
@@ -981,6 +1199,8 @@ def run_slot(
                 settings_cfg=settings,
                 dividend_fetcher=risk_src.fetch_share_bonus_events,
                 track_dir=None,
+                market_regime=market_regime,
+                sentiment_score=sentiment.get("score"),
                 force=force,
             )
             pt_trades_today = list(pt_settlement.get("trades_today") or [])
@@ -1043,6 +1263,8 @@ def run_slot(
             boards_map = _compact_boards_map(board_eval["board_lookup"])
             eod_settlement_payload = {
                 "trade_date": target_date,
+                "market_regime": market_regime,
+                "sentiment_score": sentiment.get("score"),
                 "quotes_by_code": public_eod_quotes,
                 "zt_codes": list(zt_pool.get("zt_codes") or []),
                 "boards_by_code": boards_map,
@@ -1113,6 +1335,7 @@ def run_slot(
         "delayed": delayed,
         "degraded_notes": degraded_notes,
         "indices": _compact_indices(indices),
+        "market_regime": market_regime,
         "sentiment": sentiment,
         "drilled_boards": board_eval["drilled_boards"][:10],
         "retreat_boards": board_eval["retreat_boards"][:6],
@@ -1144,6 +1367,7 @@ def run_slot(
             "zt_codes": list(zt_pool.get("zt_codes") or []),
         },
         "sentiment": sentiment,
+        "market_regime": market_regime,
         "top_boards": board_eval["drilled_boards"][:10],
         "candidates": public_candidates,
         "decision_gates": decision_gates,

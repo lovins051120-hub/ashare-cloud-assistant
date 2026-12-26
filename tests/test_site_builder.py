@@ -292,3 +292,56 @@ def test_history_prunes_beyond_60_days_and_collect_tracked_codes_15_day_window(t
     assert len(remaining) == 60
     assert remaining[-1] == "2026-12-25"
     assert days_65[0] not in remaining
+
+
+def test_site_builder_exposes_market_regime_trailing_and_global_drawdown(tmp_path: Path) -> None:
+    settings = load_settings()
+    site_data = tmp_path / "site_data"
+    snaps = tmp_path / "snapshots"
+    pt_state = init_public_track_state(as_of_date="2026-12-25")
+    pt_state["all_time_peak_unit_nav"] = 1.12
+    pt_state["global_drawdown_pct"] = 0.107143
+    pt_state["pause_trading_days"] = 4
+    pt_state["pause_events_count"] = 1
+    pt_state["resume_events_count"] = 0
+    pt_state["positions"] = [
+        {
+            "code": "600501", "name": "强势主板A", "board_code": "BK0888", "board_name": "半导体设备",
+            "buy_date": "2026-12-20", "avg_cost": 10.0, "last_close": 11.2,
+            "peak_price": 11.5, "trailing_stage": "trailing_1",
+            "stop_loss": 10.70, "take_profit": 0.0, "sellable": True, "pending_sell_rollover": False,
+        }
+    ]
+    payload = _sample_slot_payload("close_decision", "2026-12-25")
+    payload["market_regime"] = {"regime": "caution", "regime_code": 1, "above_count": 1, "total_count": 4, "label": "偏弱观望"}
+    payload["decision_gates"]["market_ok"] = False
+    payload["decision_gates"]["blocked_reasons"] = ["仅1/4核心指数站上20日线，偏弱观望不开新仓"]
+
+    publish_slot_success(
+        site_data_dir=site_data,
+        snapshots_dir=snaps,
+        slot="close_decision",
+        target_trade_date="2026-12-25",
+        run_time_bj="2026-12-25 14:30:00",
+        slot_payload=payload,
+        public_track_state=pt_state,
+        public_track_nav_rows=[],
+        public_track_trades=[],
+        tracked_quotes=None,
+        eod_settlement=None,
+        verification_status={"verified": False, "tag": "【未验证】", "span_days": 0, "snapshot_days": 0},
+        calendar_renewal_warning="",
+        settings_cfg=settings,
+    )
+    latest = json.loads((site_data / "latest.json").read_text(encoding="utf-8"))
+    assert latest["market_regime"]["regime"] == "caution"
+    assert "不买" in latest["summary"]["title"]
+
+    pt_json = json.loads((site_data / "public_track.json").read_text(encoding="utf-8"))
+    assert pt_json["all_time_peak_unit_nav"] == 1.12
+    assert pt_json["global_drawdown_pct"] == 10.71
+    assert pt_json["pause_trading_days"] == 4
+    assert pt_json["pause_events_count"] == 1
+    assert pt_json["positions"][0]["peak_price"] == 11.5
+    assert pt_json["positions"][0]["trailing_stage"] == "trailing_1"
+
