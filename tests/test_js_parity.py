@@ -1325,5 +1325,55 @@ def test_round_trip_sell_fields_open_positions_and_local_sell_return_pct_parity(
     assert es["returnPct"] < -4.0
 
 
+def test_local_account_sell_return_pct_after_dividend_and_storage_roundtrip() -> None:
+    engine_js_url = (REPO_ROOT / "site" / "js" / "engine.js").resolve().as_uri()
+    storage_js_url = (REPO_ROOT / "site" / "js" / "storage.js").resolve().as_uri()
+    account_cfg = load_account_config()
+
+    js_out = _run_node(
+        f"""
+        import * as eng from {json.dumps(engine_js_url)};
+        import * as st from {json.dumps(storage_js_url)};
+        const inp = JSON.parse(await new Response(process.stdin).text());
+        const fees = eng.buildEffectiveAccountCfg({{ commissionRate: 0.0005, commissionMin: 5.0 }}, inp.account_cfg).fees;
+
+        let acct = eng.initLocalAccount(20000.0, "2026-06-01");
+        acct = eng.applyManualBuy(acct, {{ code: "600200", name: "除权本地股", shares: 500, price: 20.00, stopLoss: 18.80, buyDate: "2026-06-01" }}, fees);
+        const origBuyNet = acct.trades[0].netAmount;
+        acct.positions[0].sellableShares = 500;
+
+        // Day 2: 1.00 cash dividend + 0.5 stock split -> 750 shares, lower avgCost, entryCostTotal MUST remain origBuyNet
+        const d2 = eng.settleLocalAccountDay(acct, {{
+          trade_date: "2026-06-02",
+          sentiment_score: 60,
+          market_regime: {{ regime: "attack", above_count: 3, total_count: 4 }},
+          benchmarks: {{ "000001": 3000 }},
+          quotes_by_code: {{
+            "600200": {{
+              open: 13.50, high: 14.20, low: 13.40, close: 14.00, prev_close: 12.67, ma10: 13.20, suspended: false,
+              corporate_actions: [{{ ex_dividend_date: "2026-06-02", cash_div_per_share: 1.00, stock_div_per_share: 0.5 }}],
+            }},
+          }},
+        }}, {{ tradeDate: "2026-06-02", feesCfg: fees, maxPositions: 1 }});
+
+        // Storage round-trip MUST preserve entryCostTotal & hadCorporateAction
+        const reloaded = st.normalizeLocalAccount(JSON.parse(JSON.stringify(d2.account)));
+        const sold = eng.applyManualSell(reloaded, {{ code: "600200", price: 13.80, sellDate: "2026-06-03" }}, fees);
+        console.log(JSON.stringify({{
+          origBuyNet,
+          posAfterDiv: reloaded.positions[0],
+          sellTrade: sold.trades[0],
+          expectedRetPct: eng.roundHalfUp((sold.trades[0].realizedPnl / origBuyNet) * 100, 2),
+        }}));
+        """,
+        {"account_cfg": account_cfg},
+    )
+
+    assert js_out["posAfterDiv"]["entryCostTotal"] == pytest.approx(js_out["origBuyNet"], abs=1e-2)
+    assert js_out["posAfterDiv"]["hadCorporateAction"] is True
+    assert js_out["sellTrade"]["returnPct"] == js_out["expectedRetPct"]
+
+
+
 
 

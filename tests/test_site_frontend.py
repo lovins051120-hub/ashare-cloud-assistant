@@ -561,3 +561,111 @@ def test_option_c_visual_trade_details_and_zero_at_sign() -> None:
     assert "-4.35%" in raw_html and "-396.00元" in raw_html
 
 
+def test_review_fixes_option_c_open_pinned_null_guard_zero_sign_exdiv_cost_and_account_labels() -> None:
+    bv_url = (SITE_DIR / "js" / "backtest_view.js").resolve().as_uri()
+    app_js = (SITE_DIR / "js" / "app.js").read_text(encoding="utf-8")
+
+    # Important #6: Account tab Chinese side labels, DIVIDEND split display, pending SELL badge-green, null guard
+    assert '"DEPOSIT": "入金"' in app_js or 'DEPOSIT: "入金"' in app_js
+    assert '"WITHDRAW": "出金"' in app_js or 'WITHDRAW: "出金"' in app_js
+    assert '"DIVIDEND": "除权"' in app_js or 'DIVIDEND: "除权"' in app_js
+    assert '"SYNC_AUDIT": "复盘"' in app_js or 'SYNC_AUDIT: "复盘"' in app_js
+    assert 'o.side === "SELL" ? "badge-green" : "badge-red"' in app_js
+    assert "function toFiniteNum(" in app_js
+
+    script = f"""
+    import {{ renderBacktestSubTab }} from {json.dumps(bv_url)};
+    import {{ renderTradePnlBarsSvg }} from {json.dumps(CHARTS_JS_URL)};
+    const idx = {{ start_date: "2026-01-01", end_date: "2026-12-25", trading_days: ["2026-01-01", "2026-12-25"], months: [] }};
+    const form = {{ capital: "50000", startDate: "2026-01-01", endDate: "2026-12-25", preset: "1y", benchmark: "000001", commissionRate: "0.0005", free5: false, maxPositions: 2, entryMode: "close_t", drawdownMode: "cooldown" }};
+    const manifest = {{ latest_trade_date: "2026-12-25", benchmarks_meta: {{ "000001": {{ name: "上证指数" }} }} }};
+
+    // Important #1: 22 closed sells + 1 open position with showAllTrades: false
+    const sells22 = Array.from({{ length: 22 }}, (_, i) => ({{
+      trade_date: `2026-03-${{String((i % 28) + 1).padStart(2, "0")}}`,
+      side: "SELL", code: `6000${{String(i).padStart(2, "0")}}`, name: `闭仓股${{i}}`,
+      shares: 100, exec_price: 11.0, buy_date: "2026-02-01", buy_price: 10.0, cost_price: 10.01,
+      fee_total: 5.5, net_amount: 1094.5, realized_pnl: 93.5, return_pct: 9.34,
+      hold_trading_days: 5, had_corporate_action: false, cash_div_received: 0,
+      trigger_source: "trailing_profit", reason: "移动止盈",
+    }}));
+    const res22 = {{
+      summary: {{
+        start_date: "2026-01-01", end_date: "2026-12-25", trading_days_count: 240,
+        benchmark_code: "000001", benchmark_name: "上证指数",
+        total_return_pct: 20.0, benchmark_return_pct: 5.0, excess_return_pct: 15.0,
+        max_drawdown_pct: 5.0, final_equity: 60000, win_rate_pct: 100.0, profit_loss_ratio: 0,
+        total_fees_paid: 100.0, fee_drag_pct: 0.2, total_buys: 23, total_sells: 22, open_positions_count: 1,
+        drawdown_mode: "cooldown", pause_events_count: 0, resume_events_count: 0,
+        currently_buy_paused: false, triggered_drawdown_pause: false, underperformed_benchmark: false,
+      }},
+      navHistory: [
+        {{ trade_date: "2026-01-01", unit_nav: 1.0, benchmarks: {{ "000001": {{ nav: 1.0, excess_pct: 0 }} }} }},
+        {{ trade_date: "2026-12-25", unit_nav: 1.2, benchmarks: {{ "000001": {{ nav: 1.05, excess_pct: 15.0 }} }} }},
+      ],
+      trades: sells22,
+      openPositions: [{{
+        code: "600888", name: "置顶持仓股", shares: 200, buy_date: "2026-12-20", buy_price: 20.00,
+        cost_price: 12.68, last_close: 13.78, unrealized_pnl: 220.0, return_pct: 5.5,
+        hold_trading_days: 4, trailing_stage: "initial", stop_loss: 12.0,
+        had_corporate_action: true, cash_div_received: 100.0,
+      }}],
+    }};
+    const html22 = renderBacktestSubTab({{ index: idx, form, result: res22, manifest, settings: {{ theme: "light" }}, showAllTrades: false, tradeViewMode: "rounds" }});
+
+    // Important #2, #3, #5: null realized_pnl, tiny -0.50 loss with 0.00% return, corporate action cost display
+    const resEdge = {{
+      ...res22,
+      summary: {{ ...res22.summary, total_sells: 3, open_positions_count: 0 }},
+      trades: [
+        {{ trade_date: "2026-04-01", side: "SELL", code: "600111", name: "空值单", shares: 100, exec_price: 10.0, net_amount: 1000.0, realized_pnl: null, trigger_source: "stop_loss", reason: "旧流水" }},
+        {{ trade_date: "2026-04-02", side: "SELL", code: "600112", name: "微亏单", shares: 1000, exec_price: 50.0, buy_date: "2026-04-01", buy_price: 50.0, cost_price: 50.0005, net_amount: 49999.5, realized_pnl: -0.50, return_pct: 0.0, hold_trading_days: 1, had_corporate_action: false, trigger_source: "breakeven_exit", reason: "保本离场" }},
+        {{ trade_date: "2026-04-03", side: "SELL", code: "600113", name: "除权单", shares: 750, exec_price: 13.78, buy_date: "2026-04-01", buy_price: 20.02, cost_price: 12.68, net_amount: 10324.8, realized_pnl: 845.0, return_pct: 8.45, hold_trading_days: 2, had_corporate_action: true, trigger_source: "close_exit", reason: "收盘跌破10日线" }},
+      ],
+      openPositions: [],
+    }};
+    const htmlEdge = renderBacktestSubTab({{ index: idx, form, result: resEdge, manifest, settings: {{ theme: "dark" }}, tradeViewMode: "rounds" }});
+
+    // SVG Important #3 & Minor #1/#2/#3
+    const svgTinyLoss = renderTradePnlBarsSvg([{{ return_pct: 0.0, realized_pnl: -0.50, name: "微亏" }}], {{ darkMode: false }});
+    const svgFlat = renderTradePnlBarsSvg([{{ return_pct: -0.001, realized_pnl: 0.0, name: "平盘" }}], {{ darkMode: false }});
+    const svg200 = renderTradePnlBarsSvg(Array.from({{ length: 200 }}, (_, i) => ({{ return_pct: i % 2 === 0 ? 4.0 : -2.0, realized_pnl: i % 2 === 0 ? 40 : -20 }})), {{ darkMode: false }});
+
+    console.log(JSON.stringify({{ html22, htmlEdge, svgTinyLoss, svgFlat, svg200 }}));
+    """
+    proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
+    out = json.loads(proc.stdout)
+
+    # Important #1: 置顶持仓股 must be visible even when 22 closed trades exist & showAllTrades=False
+    assert "置顶持仓股" in out["html22"]
+    assert "除权成本 12.68" in out["html22"]
+
+    # Important #2: null realized_pnl must NOT fabricate 0.00% or 0.00元
+    cards_edge = out["htmlEdge"].rsplit("</svg>", 1)[1]
+    null_card = cards_edge.split("空值单", 1)[1].split("bt-round-card", 1)[0]
+    assert "0.00%" not in null_card and "0.00元" not in null_card
+    assert ">--<" in null_card
+
+    # Important #3: tiny -0.50 loss with 0.00% return must NOT render "+0.00%"
+    tiny_card = cards_edge.split("微亏单", 1)[1].split("bt-round-card", 1)[0]
+    assert "+0.00%" not in tiny_card
+    assert '<div class="bt-pnl-pct down">0.00%</div>' in tiny_card
+    assert '<div class="bt-pnl-amt down">-0.50元</div>' in tiny_card
+
+    # Important #5: corporate action sell card must display 除权成本 12.68
+    exdiv_card = cards_edge.split("除权单", 1)[1]
+    assert "除权成本 12.68" in exdiv_card
+
+    # SVG checks: tiny loss uses green down color (#16A34A), flat shows 平 1 and no -0.00%
+    assert "#16A34A" in out["svgTinyLoss"] and "盈 0 · 亏 1" in out["svgTinyLoss"]
+    assert "-0.00%" not in out["svgFlat"] and "平 1" in out["svgFlat"]
+    # 200 bars must stay inside x >= 36 without overlapping
+    rects = re.findall(r'<rect x="([0-9.]+)" y="([0-9.]+)" width="([0-9.]+)"', out["svg200"])
+    bar_rects = [(float(x), float(y), float(w)) for x, y, w in rects[1:]]  # skip background rect
+    assert len(bar_rects) == 200
+    assert bar_rects[0][0] >= 35.9
+    for idx_b in range(len(bar_rects) - 1):
+        assert bar_rects[idx_b][0] + bar_rects[idx_b][2] <= bar_rects[idx_b + 1][0] + 0.05
+
+
+

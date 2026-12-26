@@ -1021,8 +1021,13 @@ export function applyManualBuy(account, params, feesCfg) {
 
   const existing = next.positions.find(p => p.code === code);
   if (existing) {
+    const prevEntryTotal =
+      Number.isFinite(Number(existing.entryCostTotal)) && Number(existing.entryCostTotal) > 0
+        ? Number(existing.entryCostTotal)
+        : roundHalfUp(Number(existing.avgCost) * Number(existing.shares), 2);
     const totShares = existing.shares + shares;
     existing.avgCost = roundHalfUp((existing.avgCost * existing.shares + net) / totShares, 4);
+    existing.entryCostTotal = roundHalfUp(prevEntryTotal + net, 2);
     existing.shares = totShares;
     existing.lastClose = price;
     existing.peakPrice = roundHalfUp(Math.max(Number(existing.peakPrice || 0), price), 2);
@@ -1038,6 +1043,8 @@ export function applyManualBuy(account, params, feesCfg) {
       shares,
       sellableShares: buyDate < next.asOfDate ? shares : 0,
       avgCost,
+      entryCostTotal: net,
+      hadCorporateAction: false,
       buyDate,
       lastClose: price,
       peakPrice: price,
@@ -1085,8 +1092,12 @@ export function applyManualSell(account, params, feesCfg) {
   const net = roundHalfUp(gross - fees.total, 2);
   const costPrice = roundHalfUp(Number(pos.avgCost), 4);
   const costBasis = Number(pos.avgCost) * shares;
+  const entryCostDenom =
+    Number.isFinite(Number(pos.entryCostTotal)) && Number(pos.entryCostTotal) > 0
+      ? Number(pos.entryCostTotal)
+      : costBasis;
   const pnl = roundHalfUp(net - costBasis, 2);
-  const returnPct = costBasis > 0 ? roundHalfUp((pnl / costBasis) * 100, 2) : 0;
+  const returnPct = entryCostDenom > 0 ? roundHalfUp((pnl / entryCostDenom) * 100, 2) : 0;
 
   next.cash = roundHalfUp(Number(next.cash) + net, 2);
   next.positions.splice(idx, 1);
@@ -1275,6 +1286,10 @@ export function settleLocalAccountDay(
       divEvent: matched,
     });
     if (adj) {
+      if (!(Number.isFinite(Number(pos.entryCostTotal)) && Number(pos.entryCostTotal) > 0)) {
+        pos.entryCostTotal = roundHalfUp(Number(pos.avgCost) * Number(pos.shares), 2);
+      }
+      pos.hadCorporateAction = true;
       next.cash = roundHalfUp(next.cash + adj.cashDivTotal, 2);
       pos.avgCost = adj.newAvgCost;
       pos.shares = adj.newShares;
@@ -1405,8 +1420,14 @@ export function settleLocalAccountDay(
       const net = roundHalfUp(gross - fees.total, 2);
       const costPrice = roundHalfUp(Number(pos.avgCost), 4);
       const costBasis = Number(pos.avgCost) * sellShares;
+      const posEntryTotal =
+        Number.isFinite(Number(pos.entryCostTotal)) && Number(pos.entryCostTotal) > 0
+          ? Number(pos.entryCostTotal)
+          : roundHalfUp(Number(pos.avgCost) * Number(pos.shares), 2);
+      const soldRatio = Number(pos.shares) > 0 ? sellShares / Number(pos.shares) : 1;
+      const entryCostDenom = roundHalfUp(posEntryTotal * soldRatio, 2);
       const pnl = roundHalfUp(net - costBasis, 2);
-      const returnPct = costBasis > 0 ? roundHalfUp((pnl / costBasis) * 100, 2) : 0;
+      const returnPct = entryCostDenom > 0 ? roundHalfUp((pnl / entryCostDenom) * 100, 2) : 0;
 
       next.cash = roundHalfUp(next.cash + net, 2);
       next.trades.unshift({
@@ -1429,6 +1450,7 @@ export function settleLocalAccountDay(
       });
       const leftover = pos.shares - sellShares;
       if (leftover > 0) {
+        pos.entryCostTotal = roundHalfUp(Math.max(0.01, posEntryTotal - entryCostDenom), 2);
         pos.shares = leftover;
         pos.sellableShares = 0;
         pos.pendingSellRollover = false;
@@ -1512,6 +1534,8 @@ export function settleLocalAccountDay(
       shares,
       sellableShares: 0,
       avgCost: avgCostNew,
+      entryCostTotal: net,
+      hadCorporateAction: false,
       buyDate: tradeDate,
       lastClose: roundHalfUp(closeP, 2),
       peakPrice: initPeak,

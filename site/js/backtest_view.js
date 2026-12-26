@@ -29,35 +29,43 @@ function esc(raw) {
     .replace(/'/g, "&#39;");
 }
 
-function fmtPct(v) {
-  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "--";
+function toFiniteNum(v) {
+  if (v === null || v === undefined || String(v).trim() === "") return null;
   const n = Number(v);
-  return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+  return Number.isFinite(n) ? n : null;
+}
+
+function fmtPct(v) {
+  const raw = toFiniteNum(v);
+  if (raw === null) return "--";
+  const n = Math.abs(raw) < 0.005 ? 0 : raw;
+  return `${n > 0 ? "+" : ""}${n.toFixed(2)}%`;
 }
 
 function pctClass(v) {
-  const n = Number(v);
-  if (!Number.isFinite(n) || n === 0) return "";
+  const n = toFiniteNum(v);
+  if (n === null || n === 0) return "";
   return n > 0 ? "up" : "down";
 }
 
 function fmtYuan(v) {
-  const n = Number(v);
-  if (!Number.isFinite(n)) return "--";
+  const n = toFiniteNum(v);
+  if (n === null) return "--";
   return `¥${n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
 function fmtSignedYuan(v) {
-  const n = Number(v);
-  if (!Number.isFinite(n)) return "--";
+  const raw = toFiniteNum(v);
+  if (raw === null) return "--";
+  const n = Math.abs(raw) < 0.005 ? 0 : raw;
   const sign = n > 0 ? "+" : n < 0 ? "-" : "";
   return `${sign}${Math.abs(n).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}元`;
 }
 
 function priceMoveClass(sellPrice, refPrice) {
-  const sp = Number(sellPrice);
-  const rp = Number(refPrice);
-  if (!Number.isFinite(sp) || !Number.isFinite(rp) || rp <= 0) return "";
+  const sp = toFiniteNum(sellPrice);
+  const rp = toFiniteNum(refPrice);
+  if (sp === null || rp === null || rp <= 0) return "";
   if (sp > rp + 1e-6) return "up";
   if (sp < rp - 1e-6) return "down";
   return "";
@@ -77,19 +85,19 @@ function classifySellBadge(t) {
   if (src === "take_profit") return { label: "止盈", cls: "badge-red" };
   if (src === "stop_loss" || reason.includes("止损")) return { label: "止损", cls: "badge-green" };
   if (src === "close_exit" && reason.includes("10日线")) {
-    return { label: "趋势离场", cls: Number(t?.realized_pnl) > 0 ? "badge-red" : "badge-green" };
+    const p = toFiniteNum(t?.realized_pnl);
+    return { label: "趋势离场", cls: p !== null && p > 0 ? "badge-red" : "badge-green" };
   }
   if (src === "rollover_sell") return { label: "顺延卖出", cls: "badge-green" };
   return { label: "卖出", cls: "badge-green" };
 }
 
 function deriveSellReturnPct(t) {
-  if (t?.return_pct !== undefined && t?.return_pct !== null && Number.isFinite(Number(t.return_pct))) {
-    return Number(t.return_pct);
-  }
-  const pnl = Number(t?.realized_pnl);
-  const net = Number(t?.net_amount);
-  if (Number.isFinite(pnl) && Number.isFinite(net)) {
+  const explicit = toFiniteNum(t?.return_pct);
+  if (explicit !== null) return explicit;
+  const pnl = toFiniteNum(t?.realized_pnl);
+  const net = toFiniteNum(t?.net_amount);
+  if (pnl !== null && net !== null) {
     const basis = net - pnl;
     if (basis > 0) return (pnl / basis) * 100;
   }
@@ -97,15 +105,15 @@ function deriveSellReturnPct(t) {
 }
 
 function getTradeRefPrice(t) {
-  const cost = Number(t?.cost_price);
-  const buy = Number(t?.buy_price);
-  if (t?.had_corporate_action && Number.isFinite(cost) && cost > 0) return cost;
-  if (Number.isFinite(buy) && buy > 0) return buy;
-  if (Number.isFinite(cost) && cost > 0) return cost;
-  const pnl = Number(t?.realized_pnl);
-  const net = Number(t?.net_amount);
-  const sh = Number(t?.shares);
-  if (Number.isFinite(pnl) && Number.isFinite(net) && Number.isFinite(sh) && sh > 0) {
+  const cost = toFiniteNum(t?.cost_price);
+  const buy = toFiniteNum(t?.buy_price);
+  if (t?.had_corporate_action && cost !== null && cost > 0) return cost;
+  if (buy !== null && buy > 0) return buy;
+  if (cost !== null && cost > 0) return cost;
+  const pnl = toFiniteNum(t?.realized_pnl);
+  const net = toFiniteNum(t?.net_amount);
+  const sh = toFiniteNum(t?.shares);
+  if (pnl !== null && net !== null && sh !== null && sh > 0) {
     const basis = net - pnl;
     if (basis > 0) return basis / sh;
   }
@@ -113,12 +121,13 @@ function getTradeRefPrice(t) {
 }
 
 function renderPnlStack(retPct, pnlYuan) {
-  const pnlNum = Number(pnlYuan);
-  const cls = Number.isFinite(pnlNum) && pnlNum !== 0 ? pctClass(pnlNum) : pctClass(retPct);
-  const pctStr = retPct !== null && Number.isFinite(Number(retPct)) ? fmtPct(retPct) : "--";
+  const pnlNum = toFiniteNum(pnlYuan);
+  const retNum = toFiniteNum(retPct);
+  const cls = pnlNum !== null && pnlNum !== 0 ? pctClass(pnlNum) : pctClass(retNum);
+  const pctStr = retNum !== null ? fmtPct(retNum) : "--";
   return `<div class="bt-pnl-stack num">
     <div class="bt-pnl-pct ${cls}">${pctStr}</div>
-    <div class="bt-pnl-amt ${cls}">${fmtSignedYuan(pnlYuan)}</div>
+    <div class="bt-pnl-amt ${cls}">${fmtSignedYuan(pnlNum)}</div>
   </div>`;
 }
 
@@ -441,7 +450,9 @@ export function renderBacktestSubTab({
     const isRounds = tradeViewMode !== "raw";
 
     const pnlBarsSvg = renderTradePnlBarsSvg(
-      sellTrades.map(t => ({ ...t, return_pct: deriveSellReturnPct(t) ?? 0 })),
+      sellTrades
+        .map(t => ({ ...t, return_pct: deriveSellReturnPct(t) }))
+        .filter(t => t.return_pct !== null),
       { darkMode: settings.theme === "dark" }
     );
 
@@ -449,25 +460,25 @@ export function renderBacktestSubTab({
     let totalDisplayCount = 0;
 
     if (isRounds) {
-      const roundItems = [];
+      // Pin active open positions ("持仓中") at top so >20 closed rounds never hide them
+      const openItems = openPositions.map(op => ({ kind: "OPEN", pos: op, retPct: toFiniteNum(op.return_pct) ?? 0 }));
+      const closedItems = [];
       for (const t of allTrades) {
         if (t.side === "SELL") {
-          roundItems.push({ kind: "SELL", trade: t, retPct: deriveSellReturnPct(t) });
+          closedItems.push({ kind: "SELL", trade: t, retPct: deriveSellReturnPct(t) });
         } else if (t.side === "RISK_PAUSE" || t.side === "RISK_RESUME") {
-          roundItems.push({ kind: t.side, trade: t });
+          closedItems.push({ kind: t.side, trade: t });
         }
       }
-      for (const op of openPositions) {
-        roundItems.push({ kind: "OPEN", pos: op, retPct: Number(op.return_pct ?? 0) });
-      }
-      totalDisplayCount = roundItems.length;
+      const roundItems = [...openItems, ...closedItems];
+      totalDisplayCount = closedItems.length;
       const maxAbsPct = Math.max(
         5,
         ...roundItems
-          .filter(it => (it.kind === "SELL" || it.kind === "OPEN") && Number.isFinite(Number(it.retPct)))
+          .filter(it => (it.kind === "SELL" || it.kind === "OPEN") && toFiniteNum(it.retPct) !== null)
           .map(it => Math.abs(Number(it.retPct)))
       );
-      const visibleItems = showAllTrades ? roundItems : roundItems.slice(0, 20);
+      const visibleItems = showAllTrades ? roundItems : [...openItems, ...closedItems.slice(0, 20)];
       tradesHtml =
         visibleItems.length > 0
           ? visibleItems
@@ -490,9 +501,15 @@ export function renderBacktestSubTab({
                   const refPx = getTradeRefPrice(op);
                   const pxCls = priceMoveClass(op.last_close, refPx);
                   const holdStr = Number(op.hold_trading_days || 0) <= 0 ? "当日开仓" : `持${Number(op.hold_trading_days)}天`;
-                  const barCls = pctClass(op.unrealized_pnl ?? op.return_pct);
+                  const opPnlNum = toFiniteNum(op.unrealized_pnl);
+                  const barCls = opPnlNum !== null && opPnlNum !== 0 ? pctClass(opPnlNum) : pctClass(op.return_pct);
                   const barW = Math.min(100, Math.max(8, Math.round((Math.abs(Number(op.return_pct || 0)) / maxAbsPct) * 100)));
                   const exBadge = op.had_corporate_action ? `<span class="badge badge-blue">含除权</span>` : "";
+                  const exCostNote =
+                    op.had_corporate_action && toFiniteNum(op.cost_price) > 0
+                      ? ` · 除权成本 ${Number(op.cost_price).toFixed(2)}`
+                      : "";
+                  const stopNote = Number(op.stop_loss || 0) > 0 ? ` · 保护止损 ${Number(op.stop_loss).toFixed(2)}` : "";
                   return `
                     <div class="bt-round-card">
                       <div class="bt-round-top">
@@ -505,11 +522,11 @@ export function renderBacktestSubTab({
                         ${renderPnlStack(op.return_pct, op.unrealized_pnl)}
                       </div>
                       <div class="bt-round-price num">
-                        ${esc(fmtShortDate(op.buy_date, isCrossYear))} 买 ${Number(op.buy_price).toFixed(2)} → 现 <span class="bt-px ${pxCls}">${Number(op.last_close).toFixed(2)}</span> · ${op.shares}股 · ${holdStr}
+                        ${esc(fmtShortDate(op.buy_date, isCrossYear))} 买 ${Number(op.buy_price).toFixed(2)} → 现 <span class="bt-px ${pxCls}">${Number(op.last_close).toFixed(2)}</span> · ${op.shares}股 · ${holdStr}${exCostNote}
                       </div>
                       <div class="bt-round-foot">
                         <div class="bt-pnl-bar-track"><div class="bt-pnl-bar ${barCls}" style="width:${barW}%"></div></div>
-                        <span class="bt-round-reason">期末按收盘价估 · 保护止损 ${Number(op.stop_loss || 0).toFixed(2)}</span>
+                        <span class="bt-round-reason">期末按收盘价估${stopNote}</span>
                       </div>
                     </div>
                   `;
@@ -519,12 +536,17 @@ export function renderBacktestSubTab({
                 const refPx = getTradeRefPrice(t);
                 const pxCls = priceMoveClass(t.exec_price, refPx);
                 const hasBuyMeta = Boolean(t.buy_date) && Number(t.buy_price) > 0;
-                const holdDays = Number(t.hold_trading_days);
-                const holdStr = Number.isFinite(holdDays) && holdDays >= 0 ? (holdDays === 0 ? " · 当日" : ` · 持${holdDays}天`) : "";
+                const holdDays = toFiniteNum(t.hold_trading_days);
+                const holdStr = holdDays !== null && holdDays >= 0 ? (holdDays === 0 ? " · 当日" : ` · 持${holdDays}天`) : "";
+                const exCostNote =
+                  t.had_corporate_action && toFiniteNum(t.cost_price) > 0
+                    ? ` · 除权成本 ${Number(t.cost_price).toFixed(2)}`
+                    : "";
                 const priceLine = hasBuyMeta
-                  ? `${esc(fmtShortDate(t.buy_date, isCrossYear))} 买 ${Number(t.buy_price).toFixed(2)} → ${esc(fmtShortDate(t.trade_date, isCrossYear))} 卖 <span class="bt-px ${pxCls}">${Number(t.exec_price).toFixed(2)}</span> · ${t.shares}股${holdStr}`
-                  : `${esc(fmtShortDate(t.trade_date, isCrossYear))} 卖 <span class="bt-px ${pxCls}">${Number(t.exec_price).toFixed(2)}</span> · ${t.shares}股`;
-                const barCls = pctClass(t.realized_pnl);
+                  ? `${esc(fmtShortDate(t.buy_date, isCrossYear))} 买 ${Number(t.buy_price).toFixed(2)} → ${esc(fmtShortDate(t.trade_date, isCrossYear))} 卖 <span class="bt-px ${pxCls}">${Number(t.exec_price).toFixed(2)}</span> · ${t.shares}股${holdStr}${exCostNote}`
+                  : `${esc(fmtShortDate(t.trade_date, isCrossYear))} 卖 <span class="bt-px ${pxCls}">${Number(t.exec_price).toFixed(2)}</span> · ${t.shares}股${exCostNote}`;
+                const tPnlNum = toFiniteNum(t.realized_pnl);
+                const barCls = tPnlNum !== null && tPnlNum !== 0 ? pctClass(tPnlNum) : pctClass(it.retPct);
                 const barW = Math.min(100, Math.max(8, Math.round((Math.abs(Number(it.retPct || 0)) / maxAbsPct) * 100)));
                 const exBadge = t.had_corporate_action ? `<span class="badge badge-blue">含除权</span>` : "";
                 return `
@@ -582,9 +604,11 @@ export function renderBacktestSubTab({
                   detailHtml = `净值 ${Number(t.exec_price).toFixed(4)}`;
                 } else if (t.side === "BUY") {
                   detailHtml = `买 ${Number(t.exec_price).toFixed(2)}元 · ${t.shares}股`;
-                } else {
+                } else if (t.side === "SELL") {
                   const pxCls = priceMoveClass(t.exec_price, getTradeRefPrice(t));
                   detailHtml = `卖 <span class="bt-px ${pxCls}">${Number(t.exec_price).toFixed(2)}元</span> · ${t.shares}股`;
+                } else {
+                  detailHtml = `${Number(t.exec_price || 0).toFixed(2)}元 · ${t.shares || 0}股`;
                 }
 
                 const rightHtml =

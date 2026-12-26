@@ -152,6 +152,11 @@ export function normalizeLocalAccount(parsed) {
         shares: Number(p.shares),
         sellableShares: isFiniteNum(p.sellableShares) && p.sellableShares >= 0 ? p.sellableShares : 0,
         avgCost,
+        entryCostTotal:
+          isFiniteNum(p.entryCostTotal) && p.entryCostTotal > 0
+            ? Number(p.entryCostTotal)
+            : Number((avgCost * Number(p.shares)).toFixed(2)),
+        hadCorporateAction: Boolean(p.hadCorporateAction || p.lastExDivDate),
         buyDate: String(p.buyDate || parsed.asOfDate || ""),
         lastClose,
         peakPrice,

@@ -122,26 +122,35 @@ function esc(raw) {
     .replace(/'/g, "&#39;");
 }
 
-function fmtPct(v) {
-  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "--";
+function toFiniteNum(v) {
+  if (v === null || v === undefined || String(v).trim() === "") return null;
   const n = Number(v);
-  return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+  return Number.isFinite(n) ? n : null;
+}
+
+function fmtPct(v) {
+  const raw = toFiniteNum(v);
+  if (raw === null) return "--";
+  const n = Math.abs(raw) < 0.005 ? 0 : raw;
+  return `${n > 0 ? "+" : ""}${n.toFixed(2)}%`;
 }
 
 function pctClass(v) {
-  const n = Number(v);
-  if (!Number.isFinite(n) || n === 0) return "";
+  const n = toFiniteNum(v);
+  if (n === null || n === 0) return "";
   return n > 0 ? "up" : "down";
 }
 
 function fmtYuan(v) {
-  const n = Number(v || 0);
+  const n = toFiniteNum(v);
+  if (n === null) return "--";
   return `¥${n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
 function fmtSignedYuan(v) {
-  const n = Number(v);
-  if (!Number.isFinite(n)) return "--";
+  const raw = toFiniteNum(v);
+  if (raw === null) return "--";
+  const n = Math.abs(raw) < 0.005 ? 0 : raw;
   const sign = n > 0 ? "+" : n < 0 ? "-" : "";
   return `${sign}${Math.abs(n).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}元`;
 }
@@ -1132,7 +1141,7 @@ function renderAccountTab() {
         ${acct.pendingOrders
           .map(
             o => `<div class="list-row num">
-              <div><span class="badge badge-red">${esc(o.side === "SELL" ? "卖出" : "买入")}</span> <span class="badge badge-blue">${o.sourceSlot === "midday" ? "午盘" : "尾盘"}</span> <strong>${esc(o.name)}</strong> ${esc(o.code)} · ${o.side === "SELL" ? "卖" : "买"} ${Number(o.refPrice).toFixed(2)}元 · ${o.shares}股</div>
+              <div><span class="badge ${o.side === "SELL" ? "badge-green" : "badge-red"}">${esc(o.side === "SELL" ? "卖出" : "买入")}</span> <span class="badge badge-blue">${o.sourceSlot === "midday" ? "午盘" : "尾盘"}</span> <strong>${esc(o.name)}</strong> ${esc(o.code)} · ${o.side === "SELL" ? "卖" : "买"} ${Number(o.refPrice).toFixed(2)}元 · ${o.shares}股</div>
               <button class="btn btn-ghost btn-sm" data-action="cancel-pending" data-code="${esc(o.code)}" type="button">撤销</button>
             </div>`
           )
@@ -1150,51 +1159,81 @@ function renderAccountTab() {
     return "";
   };
 
+  const ACCT_SIDE_LABELS = {
+    BUY: "买入",
+    SELL: "卖出",
+    DEPOSIT: "入金",
+    WITHDRAW: "出金",
+    DIVIDEND: "除权",
+    SYNC_AUDIT: "复盘",
+    RISK_PAUSE: "熔断",
+    RISK_RESUME: "重启",
+  };
+
   const tradesHtml = (acct.trades || []).slice(0, 15).map(
     t => {
       const isRisk = t.side === "RISK_PAUSE" || t.side === "RISK_RESUME";
       const isSell = t.side === "SELL";
       const isBuy = t.side === "BUY";
-      let costPrice = Number(t.costPrice);
-      if (!(Number.isFinite(costPrice) && costPrice > 0) && isSell && Number(t.shares) > 0) {
-        const derivedBasis = Number(t.netAmount) - Number(t.realizedPnl);
-        if (Number.isFinite(derivedBasis) && derivedBasis > 0) {
-          costPrice = derivedBasis / Number(t.shares);
+      const isDiv = t.side === "DIVIDEND";
+      const isCashAdj = t.side === "DEPOSIT" || t.side === "WITHDRAW";
+      const sharesNum = toFiniteNum(t.shares);
+      const execNum = toFiniteNum(t.execPrice);
+      const netNum = toFiniteNum(t.netAmount);
+      const pnlNum = toFiniteNum(t.realizedPnl);
+
+      let costPrice = toFiniteNum(t.costPrice);
+      if ((costPrice === null || costPrice <= 0) && isSell && sharesNum > 0 && netNum !== null && pnlNum !== null) {
+        const derivedBasis = netNum - pnlNum;
+        if (derivedBasis > 0) {
+          costPrice = derivedBasis / sharesNum;
         }
       }
-      let retPct = t.returnPct !== undefined && t.returnPct !== null && Number.isFinite(Number(t.returnPct)) ? Number(t.returnPct) : null;
-      if (retPct === null && isSell) {
-        const derivedBasis = Number(t.netAmount) - Number(t.realizedPnl);
-        if (Number.isFinite(derivedBasis) && derivedBasis > 0) {
-          retPct = (Number(t.realizedPnl) / derivedBasis) * 100;
+      let retPct = toFiniteNum(t.returnPct);
+      if (retPct === null && isSell && netNum !== null && pnlNum !== null) {
+        const derivedBasis = netNum - pnlNum;
+        if (derivedBasis > 0) {
+          retPct = (pnlNum / derivedBasis) * 100;
         }
       }
       const sellPxCls =
-        isSell && Number.isFinite(costPrice) && costPrice > 0
-          ? Number(t.execPrice) > costPrice + 1e-6
+        isSell && execNum !== null && costPrice !== null && costPrice > 0
+          ? execNum > costPrice + 1e-6
             ? "up"
-            : Number(t.execPrice) < costPrice - 1e-6
+            : execNum < costPrice - 1e-6
             ? "down"
             : ""
           : "";
-      const sideText = isBuy ? "买入" : isSell ? "卖出" : t.side;
+      const sideText = ACCT_SIDE_LABELS[t.side] || t.side;
+      const titleText = isRisk || t.side === "SYNC_AUDIT" ? t.name : `${sideText} ${t.name}`;
       const priceDetail = isRisk
-        ? `净值 ${Number(t.execPrice || 0).toFixed(4)}`
-        : isSell && t.shares
-        ? `卖 <span class="bt-px ${sellPxCls}">${Number(t.execPrice).toFixed(2)}元</span> · ${t.shares}股`
-        : isBuy && t.shares
-        ? `买 ${Number(t.execPrice).toFixed(2)}元 · ${t.shares}股`
-        : t.shares
-        ? `${Number(t.execPrice).toFixed(2)}元 · ${t.shares}股`
-        : fmtYuan(t.netAmount);
-      const pnlCls = pctClass(t.realizedPnl);
+        ? `净值 ${Number(execNum || 0).toFixed(4)}`
+        : isDiv
+        ? sharesNum > 0
+          ? `送转${sharesNum}股`
+          : "现金分红"
+        : isSell && sharesNum > 0 && execNum !== null
+        ? `卖 <span class="bt-px ${sellPxCls}">${execNum.toFixed(2)}元</span> · ${sharesNum}股`
+        : isBuy && sharesNum > 0 && execNum !== null
+        ? `买 ${execNum.toFixed(2)}元 · ${sharesNum}股`
+        : isCashAdj
+        ? fmtSignedYuan(netNum)
+        : sharesNum > 0 && execNum !== null
+        ? `${execNum.toFixed(2)}元 · ${sharesNum}股`
+        : fmtSignedYuan(netNum);
+      const pnlCls = pnlNum !== null && pnlNum !== 0 ? pctClass(pnlNum) : pctClass(retPct);
       const rightCol = isSell
         ? `<div class="bt-pnl-stack num">
-            ${retPct !== null ? `<div class="bt-pnl-pct ${pnlCls}">${fmtPct(retPct)}</div><div class="bt-pnl-amt ${pnlCls}">${fmtSignedYuan(t.realizedPnl)}</div>` : `<div class="bt-pnl-pct ${pnlCls}">${fmtSignedYuan(t.realizedPnl)}</div>`}
+            ${retPct !== null ? `<div class="bt-pnl-pct ${pnlCls}">${fmtPct(retPct)}</div><div class="bt-pnl-amt ${pnlCls}">${fmtSignedYuan(pnlNum)}</div>` : `<div class="bt-pnl-pct ${pnlCls}">${fmtSignedYuan(pnlNum)}</div>`}
           </div>`
+        : isDiv
+        ? `<div class="up num">${fmtSignedYuan(netNum)}</div>`
+        : isCashAdj
+        ? `<div class="${pctClass(netNum)} num">${fmtSignedYuan(netNum)}</div>`
         : `<div class="num">${priceDetail}</div>`;
+      const subPrefix = isSell || (isDiv && sharesNum > 0) ? `${priceDetail} · ` : "";
       return `<div class="list-row num">
-      <div style="min-width:0;">${slotTag(t.triggerSource)}<strong>${esc(isRisk ? t.name : `${sideText} ${t.name}`)}</strong> <span class="muted">${esc(t.tradeDate)}</span><div class="muted" style="font-size:11px;">${isSell ? `${priceDetail} · ` : ""}${esc(t.reason)}</div></div>
+      <div style="min-width:0;">${slotTag(t.triggerSource)}<strong>${esc(titleText)}</strong> <span class="muted">${esc(t.tradeDate)}</span><div class="muted" style="font-size:11px;">${subPrefix}${esc(t.reason)}</div></div>
       <div style="text-align:right;flex-shrink:0;">${rightCol}</div>
     </div>`;
     }
