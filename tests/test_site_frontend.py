@@ -163,7 +163,7 @@ def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
     assert "enableMiddayTrading" in app_js
     assert "午盘买入建议" in app_js
     assert "micro_tag" in app_js or "microstructure" in app_js
-    assert "ashare-pwa-shell-v6" in sw_js
+    assert "ashare-pwa-shell-v7" in sw_js
 
     # Sticky overlap regression guard: .capital-bar must NOT hardcode sticky top offset under variable-height .topbar
     css = (SITE_DIR / "css" / "app.css").read_text(encoding="utf-8")
@@ -207,10 +207,10 @@ def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
     assert ">2025-12-26<" in out["crossYear"] and ">2026-12-25<" in out["crossYear"]
     assert ">06-01<" in out["sameYear"] and ">08-31<" in out["sameYear"]
 
-    # Verify sw.js v6 + independent BACKTEST_CACHE + route priority before generic /data/ + old ?v= cleanup
+    # Verify sw.js v7 + independent BACKTEST_CACHE v2 + route priority before generic /data/ + old ?v= cleanup
     sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
-    assert "ashare-pwa-shell-v6" in sw_js
-    assert "ashare-backtest-pack-v1" in sw_js
+    assert "ashare-pwa-shell-v7" in sw_js
+    assert "ashare-backtest-pack-v2" in sw_js
     assert sw_js.index("/data/backtest/") < sw_js.index('url.pathname.includes("/data/")')
     assert "./js/backtest.js" in sw_js and "./js/backtest_view.js" in sw_js
 
@@ -253,3 +253,87 @@ def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
     assert len(idx_data.get("months") or []) >= 1
     for m in idx_data["months"]:
         assert (SITE_DIR / "data" / "backtest" / m["file"]).exists()
+
+
+def test_task6_expandable_params_pill_drawdown_mode_badges_and_live_views() -> None:
+    css = (SITE_DIR / "css" / "app.css").read_text(encoding="utf-8")
+    app_js = (SITE_DIR / "js" / "app.js").read_text(encoding="utf-8")
+    sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
+    bv_url = (SITE_DIR / "js" / "backtest_view.js").resolve().as_uri()
+
+    # 1. CSS pure open/close pill toggle for expandable 参数设置
+    assert ".bt-adv-summary" in css
+    assert ".bt-adv-pill-open" in css and ".bt-adv-pill-close" in css
+    assert ".bt-advanced[open]" in css
+
+    # 2. SW cache v7 / v2 synced with app.js cache eviction
+    assert 'SHELL_CACHE = "ashare-pwa-shell-v7"' in sw_js
+    assert 'BACKTEST_CACHE = "ashare-backtest-pack-v2"' in sw_js
+    assert '"ashare-backtest-pack-v2"' in app_js
+    assert '"ashare-backtest-pack-v1"' not in app_js
+
+    # 3. Render backtest view with cooldown result + RISK_PAUSE / RISK_RESUME / breakeven / trailing badges
+    bv_script = f"""
+    import {{ renderBacktestSubTab }} from {json.dumps(bv_url)};
+    const html = renderBacktestSubTab({{
+      index: {{ start_date: "2025-12-26", end_date: "2026-12-25", trading_days: ["2025-12-26", "2026-12-25"], months: [] }},
+      form: {{
+        capital: "18888", startDate: "2025-12-26", endDate: "2026-12-25", preset: "1y",
+        benchmark: "000300", commissionRate: "0.0005", free5: true, maxPositions: 2,
+        entryMode: "open_t1", drawdownMode: "cooldown",
+      }},
+      loading: false,
+      error: "",
+      result: {{
+        summary: {{
+          start_date: "2025-12-26", end_date: "2026-12-25", trading_days_count: 242,
+          benchmark_code: "000300", benchmark_name: "沪深300",
+          total_return_pct: 12.34, benchmark_return_pct: -5.0, excess_return_pct: 17.34,
+          max_drawdown_pct: 16.2, final_equity: 21218.78,
+          win_rate_pct: 52.0, profit_loss_ratio: 1.65,
+          total_fees_paid: 88.5, fee_drag_pct: 0.47,
+          total_buys: 12, total_sells: 12, open_positions_count: 0,
+          drawdown_mode: "cooldown", pause_events_count: 1, resume_events_count: 1,
+          currently_buy_paused: false, triggered_drawdown_pause: true,
+          underperformed_benchmark: false,
+        }},
+        navHistory: [
+          {{ trade_date: "2025-12-26", unit_nav: 1.0, benchmarks: {{ "000300": {{ nav: 1.0, excess_pct: 0 }} }} }},
+          {{ trade_date: "2026-12-25", unit_nav: 1.1234, benchmarks: {{ "000300": {{ nav: 0.95, excess_pct: 17.34 }} }} }},
+        ],
+        trades: [
+          {{ trade_date: "2026-01-10", side: "BUY", code: "600584", name: "长电科技", shares: 200, exec_price: 48.0, fee_total: 4.9, net_amount: -9604.9, realized_pnl: 0, trigger_source: "open_t1", reason: "代理分90 次日开盘" }},
+          {{ trade_date: "2026-01-15", side: "SELL", code: "600584", name: "长电科技", shares: 200, exec_price: 48.1, fee_total: 9.7, net_amount: 9610.3, realized_pnl: 5.4, trigger_source: "breakeven_exit", reason: "盘中触及保本线" }},
+          {{ trade_date: "2026-01-22", side: "SELL", code: "002281", name: "光迅科技", shares: 100, exec_price: 98.0, fee_total: 10.0, net_amount: 9790.0, realized_pnl: 1500.0, trigger_source: "trailing_profit", reason: "盘中触及移动止盈" }},
+          {{ trade_date: "2026-02-10", side: "RISK_PAUSE", code: "RISK", name: "回撤熔断", shares: 0, exec_price: 0.98, fee_total: 0, net_amount: 0, realized_pnl: 0, trigger_source: "risk_pause", reason: "回撤超15%触发熔断" }},
+          {{ trade_date: "2026-03-05", side: "RISK_RESUME", code: "RISK", name: "冷静期重启", shares: 0, exec_price: 1.02, fee_total: 0, net_amount: 0, realized_pnl: 0, trigger_source: "risk_resume", reason: "冷静满10交易日自动重启" }},
+        ],
+      }},
+      showAllTrades: false,
+      advancedOpen: false,
+      manifest: {{ latest_trade_date: "2026-12-25", benchmarks_meta: {{ "000300": {{ name: "沪深300" }} }} }},
+      settings: {{ theme: "dark" }},
+    }});
+    console.log(html);
+    """
+    proc = subprocess.run(["node", "--input-type=module", "-e", bv_script], capture_output=True, text=True, encoding="utf-8", check=True)
+    html = proc.stdout
+    assert "调参数 ▾" in html and "收起 ▴" in html
+    assert 'id="backtest-drawdown-select"' in html
+    assert ">冷静期重启<" in html and ">严格锁死<" in html and ">关闭熔断<" in html
+    # Zero parentheses in form labels, options, summary, and buttons
+    form_chunk = html.split('<form id="backtest-form"', 1)[1].split("</form>", 1)[0]
+    assert "(" not in form_chunk and ")" not in form_chunk and "（" not in form_chunk and "）" not in form_chunk
+    # Trade badges + cooldown summary alert
+    assert ">保本<" in html and ">移动止盈<" in html and ">熔断<" in html and ">重启<" in html
+    assert "冷静期自动重启 1 次" in html
+
+    # 4. Live views in app.js wire drawdownMode, riskCfg replay, 4-index trend regime, trailing stages & cooldown progress
+    assert "backtest-drawdown-select" in app_js
+    assert "drawdownMode" in app_js
+    assert "riskCfg: cfg.risk" in app_js
+    assert "站上20日线" in app_js
+    assert "移动止盈" in app_js and "已保本" in app_js and "高位锁利" in app_js
+    assert "已冷静" in app_js
+    assert "global_drawdown_pct" in app_js and "globalDrawdownPct" in app_js
+    assert "8%回撤预警" in app_js

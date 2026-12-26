@@ -14,6 +14,12 @@ const DEFAULT_BENCH_NAMES = Object.freeze({
   "000688": "科创50",
 });
 
+const DRAWDOWN_MODE_LABELS = Object.freeze({
+  cooldown: "冷静期重启",
+  lock: "严格锁死",
+  off: "关闭熔断",
+});
+
 function esc(raw) {
   return String(raw ?? "")
     .replace(/&/g, "&amp;")
@@ -120,7 +126,9 @@ export function renderBacktestSubTab({
   const wanStr = Number.isFinite(rateNum) ? `万${(rateNum * 10000).toFixed(1).replace(/\.0$/, "")}` : "万5";
   const minFeeStr = f.free5 ? "免5" : "5元起";
   const maxPos = Number(f.maxPositions) === 1 ? 1 : 2;
-  const advSummary = `${benchName} · ${entryLabel} · ${wanStr} · ${minFeeStr} · 最多${maxPos}只`;
+  const drawdownMode = f.drawdownMode === "lock" ? "lock" : f.drawdownMode === "off" ? "off" : "cooldown";
+  const ddLabel = DRAWDOWN_MODE_LABELS[drawdownMode] || "冷静期重启";
+  const advSummary = `${benchName} · ${entryLabel} · ${wanStr} · ${minFeeStr} · 最多${maxPos}只 · ${ddLabel}`;
 
   const presetItems = [
     { key: "1m", label: "近1月" },
@@ -177,7 +185,14 @@ export function renderBacktestSubTab({
         </div>
 
         <details class="bt-advanced" id="backtest-advanced" ${advancedOpen ? "open" : ""}>
-          <summary>参数设置：${esc(advSummary)}</summary>
+          <summary class="bt-adv-summary">
+            <span class="bt-adv-left">
+              <span class="bt-adv-title">参数设置</span>
+              <span class="bt-adv-meta">${esc(advSummary)}</span>
+            </span>
+            <span class="bt-adv-pill bt-adv-pill-open">调参数 ▾</span>
+            <span class="bt-adv-pill bt-adv-pill-close">收起 ▴</span>
+          </summary>
           <div class="bt-advanced-body">
             <div class="bt-two-col">
               <div class="field">
@@ -205,11 +220,23 @@ export function renderBacktestSubTab({
                 </select>
               </div>
             </div>
-            <div class="field row-inline">
-              <input id="backtest-free5" name="free5" type="checkbox" ${f.free5 ? "checked" : ""} style="width:auto;" />
-              <label for="backtest-free5" style="margin:0;">免5佣金</label>
+            <div class="bt-two-col">
+              <div class="field">
+                <label for="backtest-drawdown-select">风控熔断</label>
+                <select id="backtest-drawdown-select" name="drawdownMode">
+                  <option value="cooldown" ${drawdownMode === "cooldown" ? "selected" : ""}>冷静期重启</option>
+                  <option value="lock" ${drawdownMode === "lock" ? "selected" : ""}>严格锁死</option>
+                  <option value="off" ${drawdownMode === "off" ? "selected" : ""}>关闭熔断</option>
+                </select>
+              </div>
+              <div class="field" style="display:flex;align-items:flex-end;">
+                <div class="row-inline" style="padding:8px 0;">
+                  <input id="backtest-free5" name="free5" type="checkbox" ${f.free5 ? "checked" : ""} style="width:auto;" />
+                  <label for="backtest-free5" style="margin:0;">免5佣金</label>
+                </div>
+              </div>
             </div>
-            <div class="signal-foot">情绪区间、代理打分门槛、止损止盈与 15% 熔断均按实盘规则锁定，防止过度调参。</div>
+            <div class="signal-foot">四指数20日线趋势门控、阶梯移动止盈与10日线趋势离场均按实盘规则同步锁定，防止过度调参。</div>
           </div>
         </details>
 
@@ -246,8 +273,21 @@ export function renderBacktestSubTab({
   } else {
     const s = result.summary;
     const alerts = [];
-    if (s.triggered_drawdown_pause) {
-      alerts.push(`<div class="alert-banner" style="margin:0 0 8px;">触发 15% 回撤熔断：回撤超限后自动暂停新开仓，守住本金底线。</div>`);
+    const pauseCnt = Number(s.pause_events_count ?? (s.triggered_drawdown_pause ? 1 : 0));
+    const resumeCnt = Number(s.resume_events_count ?? 0);
+    if (pauseCnt > 0) {
+      if (s.drawdown_mode === "lock") {
+        alerts.push(`<div class="alert-banner" style="margin:0 0 8px;">触发 15% 回撤熔断：已按严格锁死模式暂停后续新开仓，守住本金底线。</div>`);
+      } else {
+        const tail = s.currently_buy_paused ? "，期末仍处于冷静期" : "";
+        alerts.push(
+          `<div class="alert-banner" style="margin:0 0 8px;">触发 15% 回撤熔断 ${pauseCnt} 次，冷静期自动重启 ${resumeCnt} 次${tail}。</div>`
+        );
+      }
+    } else if (s.drawdown_mode === "off") {
+      alerts.push(
+        `<div class="alert-banner warn" style="margin:0 0 8px;">当前为关闭熔断对比模式：不启用 8% 缩仓与 15% 停买，仅保留四指数趋势门控与个股止损。</div>`
+      );
     }
     if (s.underperformed_benchmark) {
       alerts.push(
@@ -272,19 +312,55 @@ export function renderBacktestSubTab({
       displayTrades.length > 0
         ? displayTrades
             .map(t => {
-              const sideLabel = t.side === "BUY" ? "买入" : t.side === "SELL" ? "卖出" : "除权";
-              const badgeCls = t.side === "BUY" ? "badge-red" : t.side === "SELL" ? "badge-green" : "badge-blue";
+              let sideLabel = "卖出";
+              let badgeCls = "badge-green";
+              if (t.side === "BUY") {
+                sideLabel = "买入";
+                badgeCls = "badge-red";
+              } else if (t.side === "SELL") {
+                if (t.trigger_source === "breakeven_exit") {
+                  sideLabel = "保本";
+                  badgeCls = "badge-blue";
+                } else if (t.trigger_source === "trailing_profit") {
+                  sideLabel = "移动止盈";
+                  badgeCls = "badge-red";
+                } else {
+                  sideLabel = "卖出";
+                  badgeCls = "badge-green";
+                }
+              } else if (t.side === "DIVIDEND") {
+                sideLabel = "除权";
+                badgeCls = "badge-blue";
+              } else if (t.side === "RISK_PAUSE") {
+                sideLabel = "熔断";
+                badgeCls = "badge-warn";
+              } else if (t.side === "RISK_RESUME") {
+                sideLabel = "重启";
+                badgeCls = "badge-blue";
+              }
+
+              const detailText =
+                t.side === "DIVIDEND"
+                  ? `送转${t.shares}股`
+                  : t.side === "RISK_PAUSE" || t.side === "RISK_RESUME"
+                  ? `净值 ${Number(t.exec_price).toFixed(4)}`
+                  : `${t.shares}股 @ ${Number(t.exec_price).toFixed(2)}`;
+
               const pnlPart =
                 t.side === "SELL"
                   ? `<span class="${pctClass(t.realized_pnl)} num">${t.realized_pnl >= 0 ? "+" : ""}${Number(t.realized_pnl).toFixed(2)}元</span>`
                   : t.side === "DIVIDEND"
                   ? `<span class="up num">+${Number(t.net_amount).toFixed(2)}元</span>`
+                  : t.side === "RISK_PAUSE"
+                  ? `<span class="down">暂停新买</span>`
+                  : t.side === "RISK_RESUME"
+                  ? `<span class="up">恢复开仓</span>`
                   : `<span class="muted num">费${Number(t.fee_total).toFixed(2)}元</span>`;
               return `
                 <div class="list-row">
                   <div style="min-width:0;">
-                    <div><span class="badge ${badgeCls}">${sideLabel}</span> <strong>${esc(t.name)}</strong> <span class="muted num">${esc(t.code)}</span></div>
-                    <div class="signal-foot num">${esc(t.trade_date)} · ${t.side === "DIVIDEND" ? `送转${t.shares}股` : `${t.shares}股 @ ${Number(t.exec_price).toFixed(2)}`} · ${esc(t.reason)}</div>
+                    <div><span class="badge ${badgeCls}">${sideLabel}</span> <strong>${esc(t.name)}</strong> ${t.side === "RISK_PAUSE" || t.side === "RISK_RESUME" ? "" : `<span class="muted num">${esc(t.code)}</span>`}</div>
+                    <div class="signal-foot num">${esc(t.trade_date)} · ${detailText} · ${esc(t.reason)}</div>
                   </div>
                   <div style="text-align:right;flex-shrink:0;">${pnlPart}</div>
                 </div>

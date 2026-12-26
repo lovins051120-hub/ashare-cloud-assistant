@@ -153,7 +153,7 @@ function pruneEvictedBacktestCache(index) {
   if (typeof caches === "undefined" || !index || !Array.isArray(index.months)) return;
   const activeFiles = new Set(index.months.map(m => String(m.file || "")));
   caches
-    .open("ashare-backtest-pack-v1")
+    .open("ashare-backtest-pack-v2")
     .then(cache =>
       cache.keys().then(keys =>
         Promise.all(
@@ -195,6 +195,7 @@ function syncBacktestFormFromAccountSettings({ overwriteCapital = true } = {}) {
     free5: Number(s.commissionMin ?? 5.0) <= 0,
     maxPositions: Number(s.maxPositions) === 1 ? 1 : 2,
     entryMode: prev.entryMode === "open_t1" ? "open_t1" : "close_t",
+    drawdownMode: prev.drawdownMode === "lock" ? "lock" : prev.drawdownMode === "off" ? "off" : "cooldown",
   };
 }
 
@@ -309,6 +310,7 @@ async function runLocalBacktest({ resetShowAll = true, skipLoadingToggle = false
       benchmarkCode: f.benchmark || "000001",
       benchmarkNames: benchNames,
       entryMode: f.entryMode === "open_t1" ? "open_t1" : "close_t",
+      drawdownMode: f.drawdownMode === "lock" ? "lock" : f.drawdownMode === "off" ? "off" : "cooldown",
       userSettings: {
         benchmark: f.benchmark || "000001",
         commissionRate: Number(f.commissionRate ?? 0.0005),
@@ -371,6 +373,7 @@ async function runMultiDayCatchup() {
     feesCfg: cfg.fees,
     maxPositions: cfg.max_positions,
     maxDrawdownPausePct: cfg.risk.max_drawdown_pause_pct,
+    riskCfg: cfg.risk,
   });
   if (res.settledDates.length > 0) {
     state.account = res.account;
@@ -461,8 +464,9 @@ function renderTopBars() {
     );
   }
   if (state.account?.buyPaused) {
+    const coolDays = Number(state.account.pauseTradingDays || 0);
     alerts.push(
-      `<div class="alert-banner">【个人账本15%熔断】${esc(state.account.pauseReason || "回撤超15%已暂停新买")}，请到“账本”页复盘后手动解锁。</div>`
+      `<div class="alert-banner">【个人账本15%熔断】${esc(state.account.pauseReason || "回撤超15%已暂停新买")}，已冷静 ${coolDays}/10 交易日（满10天且大盘回归进攻期自动重启，也可到“账本”页提前复盘解锁）。</div>`
     );
   }
   if (state.manifest?.calendar_renewal_warning) {
@@ -535,6 +539,35 @@ function renderTopBars() {
       })
       .join("");
   }
+}
+
+function formatRegimeBadge(marketRegime) {
+  if (!marketRegime || !marketRegime.regime) return "";
+  const above = Number(marketRegime.above_ma20_count ?? 0);
+  const total = Number(marketRegime.valid_index_count ?? 4);
+  if (marketRegime.regime === "attack") {
+    return `<span class="badge badge-red">进攻期 · ${above}/${total}站上20日线</span>`;
+  }
+  if (marketRegime.regime === "caution") {
+    return `<span class="badge badge-warn">偏弱观望 · ${above}/${total}站上20日线</span>`;
+  }
+  return `<span class="badge badge-green">退潮空头 · ${above}/${total}站上20日线</span>`;
+}
+
+function formatTrailingStageBadge(stage) {
+  if (stage === "trailing_2") return `<span class="badge badge-red">高位锁利</span>`;
+  if (stage === "trailing_1") return `<span class="badge badge-red">移动止盈</span>`;
+  if (stage === "breakeven") return `<span class="badge badge-blue">已保本</span>`;
+  return `<span class="badge">初始止损</span>`;
+}
+
+function formatProfitRuleCell(item, prefix = "") {
+  const tp = Number(item?.take_profit || 0);
+  if (tp > 0) {
+    return `${prefix}止盈价：<span class="up">${tp.toFixed(2)}</span>`;
+  }
+  const be = Number(item?.breakeven_trigger_price || 0);
+  return `${prefix}移动止盈：<span class="up">${be > 0 ? `${be.toFixed(2)}保本` : "涨6%保本·10日线"}</span>`;
 }
 
 function renderTodayTab() {
@@ -671,7 +704,7 @@ function renderTodayTab() {
                       <div>参考价：<strong>${Number(c.ref_price).toFixed(2)}</strong></div>
                       <div>追高上限：${Number(c.max_buy_price).toFixed(2)}</div>
                       <div>止损价：<span class="down">${Number(c.stop_loss).toFixed(2)}</span></div>
-                      <div>止盈价：<span class="up">${Number(c.take_profit).toFixed(2)}</span></div>
+                      <div>${formatProfitRuleCell(c)}</div>
                     </div>
                     ${isMiddayCard ? fmtMicroLine(c) : ""}
                     <div class="signal-foot">放弃：${esc(c.abandon_rule)}</div>
@@ -702,8 +735,9 @@ function renderTodayTab() {
                 <div>参考价：<strong>${Number(sig.ref_price).toFixed(2)}</strong></div>
                 <div>追高上限：${Number(sig.max_buy_price).toFixed(2)}</div>
                 <div>止损价：<span class="down">${Number(sig.stop_loss).toFixed(2)}</span></div>
-                <div>止盈价：<span class="up">${Number(sig.take_profit).toFixed(2)}</span></div>
+                <div>${formatProfitRuleCell(sig)}</div>
               </div>
+              <div class="signal-foot">保护规则：涨6%自动上移保本，涨10%/20%阶梯移动止盈，收盘跌破10日线离场。</div>
               ${isMiddayCard ? fmtMicroLine(sig) : ""}
               <div class="signal-foot">放弃条件：${esc(sig.abandon_rule)}</div>
               <div class="signal-foot">理由：${esc(sig.reason)}</div>
@@ -773,7 +807,7 @@ function renderTodayTab() {
                     <div>参考价：<strong>${Number(c.ref_price || c.price || 0).toFixed(2)}</strong></div>
                     <div>追高上限：${Number(c.max_buy_price || 0).toFixed(2)}</div>
                     <div>参考止损：<span class="down">${Number(c.stop_loss || 0).toFixed(2)}</span></div>
-                    <div>参考止盈：<span class="up">${Number(c.take_profit || 0).toFixed(2)}</span></div>
+                    <div>${formatProfitRuleCell(c, "参考")}</div>
                   </div>
                   ${isMiddayCard ? fmtMicroLine(c) : ""}
                   ${c.missing_conditions && c.missing_conditions.length > 0 ? `<div class="signal-foot down">未买原因：${esc(c.missing_conditions.join("；"))}</div>` : ""}
@@ -831,12 +865,19 @@ function renderTodayTab() {
     }
   </div>`;
 
+  const regimeBadgeHtml = formatRegimeBadge(card.market_regime);
+  const defensiveBadgeHtml = evalRes.defensiveSingleSlot
+    ? `<span class="badge badge-warn">8%回撤预警 · 缩至1只</span>`
+    : "";
+
   return `
     ${guideHtml}
     <div class="card">
       <div class="card-header">
         <div>
           <span class="badge badge-blue">${esc(SLOT_SHORT_LABELS[card.slot] || card.slot)}</span>
+          ${regimeBadgeHtml}
+          ${defensiveBadgeHtml}
           ${verTag ? `<span class="badge badge-warn">${esc(verTag)}</span>` : ""}
         </div>
         <span class="muted num">${esc(card.data_time || "")}</span>
@@ -939,6 +980,8 @@ function renderAccountTab() {
   const benchInfo = lastNavRow?.benchmarks?.[benchCode];
   const excessPct = benchInfo ? benchInfo.excess_pct : 0;
   const ddPct = Number(acct.currentDrawdownPct || 0) * 100;
+  const globalDdPct = Number(acct.globalDrawdownPct ?? acct.currentDrawdownPct ?? 0) * 100;
+  const coolDays = Number(acct.pauseTradingDays || 0);
 
   const evalRes = eng.evaluateUserSignals({
     slot: getActiveCard()?.slot || "premarket",
@@ -959,17 +1002,24 @@ function renderAccountTab() {
               ? `<span class="badge badge-warn">超跟踪范围·需手更价</span>`
               : `<span class="badge badge-blue">自动跟踪</span>`;
           const pnlPct = ((p.lastClose - p.avgCost) / Math.max(p.avgCost, 0.01)) * 100;
+          const peakPrice = Number(p.peakPrice || p.lastClose || p.avgCost || 0);
+          const stageTag = formatTrailingStageBadge(p.trailingStage);
+          const profitCell =
+            Number(p.takeProfit || 0) > 0
+              ? `<div>止盈：<span class="up">${Number(p.takeProfit).toFixed(2)}</span></div>`
+              : `<div>最高价：<span class="up">${peakPrice.toFixed(2)}</span></div>`;
           return `<div class="signal-item">
             <div class="signal-top">
-              <strong>${esc(p.name)} (${esc(p.code)}) ${statusTag}</strong>
+              <strong>${esc(p.name)} (${esc(p.code)}) ${stageTag} ${statusTag}</strong>
               <span class="num ${pctClass(pnlPct)}"><strong>${fmtPct(pnlPct)}</strong></span>
             </div>
             <div class="signal-grid num">
               <div>持仓：${p.shares}股（可卖${p.sellableShares}）</div>
               <div>成本/现价：${Number(p.avgCost).toFixed(2)} / ${Number(p.lastClose).toFixed(2)}</div>
-              <div>止损：<span class="down">${Number(p.stopLoss).toFixed(2)}</span></div>
-              <div>止盈：<span class="up">${Number(p.takeProfit).toFixed(2)}</span></div>
+              <div>保护止损：<span class="down">${Number(p.stopLoss).toFixed(2)}</span></div>
+              ${profitCell}
             </div>
+            ${Number(p.takeProfit || 0) <= 0 ? `<div class="signal-foot">移动保护：涨6%保本 · 涨10%/20%移动止盈 · 破10日线离场</div>` : ""}
             <div class="signal-actions">
               <button class="btn btn-ghost btn-sm" data-action="manual-update-price" data-code="${esc(p.code)}" type="button">更新现价</button>
               <button class="btn btn-primary btn-sm" data-action="manual-sell-modal" data-code="${esc(p.code)}" type="button">卖出平仓</button>
@@ -992,16 +1042,32 @@ function renderAccountTab() {
       </div>`
     : "";
 
-  const slotTag = src => (src === "midday" ? '<span class="badge badge-blue">午盘</span> ' : src === "close_decision" ? '<span class="badge">尾盘</span> ' : "");
+  const slotTag = src => {
+    if (src === "midday") return '<span class="badge badge-blue">午盘</span> ';
+    if (src === "close_decision") return '<span class="badge">尾盘</span> ';
+    if (src === "breakeven_exit") return '<span class="badge badge-blue">保本</span> ';
+    if (src === "trailing_profit") return '<span class="badge badge-red">移动止盈</span> ';
+    if (src === "risk_pause") return '<span class="badge badge-warn">熔断</span> ';
+    if (src === "risk_resume") return '<span class="badge badge-blue">重启</span> ';
+    return "";
+  };
 
   const tradesHtml = (acct.trades || []).slice(0, 15).map(
-    t => `<div class="list-row num">
-      <div>${slotTag(t.triggerSource)}<strong>${esc(t.side)} ${esc(t.name)}</strong> <span class="muted">${esc(t.tradeDate)}</span><div class="muted" style="font-size:11px;">${esc(t.reason)}</div></div>
+    t => {
+      const isRisk = t.side === "RISK_PAUSE" || t.side === "RISK_RESUME";
+      const rightMain = isRisk
+        ? `净值 ${Number(t.execPrice || 0).toFixed(4)}`
+        : t.shares
+        ? `${t.shares}股 @ ${Number(t.execPrice).toFixed(2)}`
+        : fmtYuan(t.netAmount);
+      return `<div class="list-row num">
+      <div>${slotTag(t.triggerSource)}<strong>${esc(isRisk ? t.name : `${t.side} ${t.name}`)}</strong> <span class="muted">${esc(t.tradeDate)}</span><div class="muted" style="font-size:11px;">${esc(t.reason)}</div></div>
       <div style="text-align:right;">
-        <div>${t.shares ? `${t.shares}股 @ ${Number(t.execPrice).toFixed(2)}` : fmtYuan(t.netAmount)}</div>
+        <div>${rightMain}</div>
         ${t.side === "SELL" ? `<div class="${pctClass(t.realizedPnl)}" style="font-size:11px;">盈亏 ${fmtYuan(t.realizedPnl)}</div>` : ""}
       </div>
-    </div>`
+    </div>`;
+    }
   ).join("") || `<div class="muted">暂无交易流水</div>`;
 
   return `
@@ -1016,8 +1082,10 @@ function renderAccountTab() {
         <div class="metric-box"><div class="metric-label">相对${esc(benchName)}</div><div class="metric-val ${pctClass(excessPct)}">${fmtPct(excessPct)}</div></div>
       </div>
       ${excessPct < 0 ? `<div class="signal-foot down">提示：当前累计收益跑输${esc(benchName)}（${fmtPct(excessPct)}），注意控制出手频率。</div>` : ""}
-      <div class="signal-foot num" style="margin-top:8px;">当前回撤 ${ddPct.toFixed(2)}% / 15% 熔断线</div>
+      <div class="signal-foot num" style="margin-top:8px;">本轮回撤 ${ddPct.toFixed(2)}% / 15% 熔断线 · 全程回撤 ${globalDdPct.toFixed(2)}%</div>
       <div class="progress-track"><div class="progress-fill ${ddPct > 15 ? "danger" : ""}" style="width:${Math.min(100, (ddPct / 15) * 100).toFixed(1)}%"></div></div>
+      ${evalRes.defensiveSingleSlot && !acct.buyPaused ? `<div class="signal-foot up">8%回撤预警：本轮回撤达8%，新买缩至最多1只（单只可全仓）。</div>` : ""}
+      ${acct.buyPaused ? `<div class="signal-foot up">已冷静 ${coolDays}/10 交易日：满10交易日且大盘回归进攻期、情绪≥50自动重启，也可点击下方提前复盘解锁。</div>` : ""}
       <div class="signal-actions" style="flex-wrap:wrap;">
         <button class="btn btn-ghost btn-sm" id="btn-deposit" type="button">追加本金</button>
         <button class="btn btn-ghost btn-sm" id="btn-withdraw" type="button">转出资金</button>
@@ -1057,7 +1125,21 @@ function renderVerifyTab() {
     })}`;
   }
 
-  const pt = state.publicTrack || { unit_nav: 1.0, drawdown_pct: 0, nav_history: [], positions: [], recent_trades: [] };
+  const pt = state.publicTrack || { unit_nav: 1.0, drawdown_pct: 0, global_drawdown_pct: 0, nav_history: [], positions: [], recent_trades: [] };
+  const ptGlobalDd = Number(pt.global_drawdown_pct ?? pt.drawdown_pct ?? 0);
+  const ptPositionsHtml = (pt.positions || []).length
+    ? `<div style="margin-top:8px;">${pt.positions
+        .map(
+          p => `<div class="list-row num">
+            <div><strong>${esc(p.name)}</strong> <span class="muted">${esc(p.code)}</span> ${formatTrailingStageBadge(p.trailing_stage)}</div>
+            <div>止损 ${Number(p.stop_loss || 0).toFixed(2)} · 最高 ${Number(p.peak_price || p.last_close || 0).toFixed(2)}</div>
+          </div>`
+        )
+        .join("")}</div>`
+    : "";
+  const ptPauseHtml = pt.buy_paused
+    ? `<div class="alert-banner" style="margin:8px 0 0;">公开验证账处于15%回撤冷静期：已冷静 ${Number(pt.pause_trading_days || 0)}/10 交易日，满10天且大盘回归进攻期自动重启。</div>`
+    : "";
   const ver = state.manifest?.verification || { verified: false, tag: "【未验证】", span_days: 0, snapshot_days: 0, min_days: 180, min_snapshots: 120 };
   const benchCode = state.settings.benchmark || "000001";
   const benchMeta = state.manifest?.benchmarks_meta || {};
@@ -1092,9 +1174,11 @@ function renderVerifyTab() {
       </div>
       <div class="metrics-grid num">
         <div class="metric-box"><div class="metric-label">策略单位净值</div><div class="metric-val ${pt.unit_nav >= 1 ? "up" : "down"}">${Number(pt.unit_nav).toFixed(4)}</div></div>
-        <div class="metric-box"><div class="metric-label">当前回撤</div><div class="metric-val">${Number(pt.drawdown_pct || 0).toFixed(2)}%</div></div>
+        <div class="metric-box"><div class="metric-label">本轮 / 全程回撤</div><div class="metric-val">${Number(pt.drawdown_pct || 0).toFixed(2)}% / ${ptGlobalDd.toFixed(2)}%</div></div>
         <div class="metric-box"><div class="metric-label">相对${esc(benchName)}</div><div class="metric-val ${pctClass(excess)}">${fmtPct(excess)}</div></div>
       </div>
+      ${ptPauseHtml}
+      ${ptPositionsHtml}
       <div style="margin-top:10px;">${svg}</div>
       <div class="signal-foot">${esc(pt.fee_note || "")}</div>
       <div style="margin-top:10px;">
@@ -1114,9 +1198,9 @@ function renderVerifyTab() {
     <div class="card">
       <div class="card-header"><span class="card-title">公开规则说明书（只读透明）</span><span class="badge">MIT 开源</span></div>
       <div class="signal-foot">1. <strong>标的池</strong>：仅沪深主板（60/00开头），剔除 ST、上市不足60交易日、停牌、近5日均额不足1亿、换手不足1.5%、近30天减持/立案/退市、未来30天解禁≥2%与最新预亏。</div>
-      <div class="signal-foot">2. <strong>情绪与板块</strong>：大盘情绪 0–100（涨跌广度25 + 涨跌停炸板昨涨30 + 连板晋级15 + U型量比20 + 两融10）；东财板块四阶段互斥判定（退潮 &gt; 过热 &gt; 走强 &gt; 刚启动）。</div>
-      <div class="signal-foot">3. <strong>11:35 午盘 + 14:30 尾盘双引擎协同</strong>：午盘增设 4 道大盘闸门（情绪 58–82、炸板率≤35%、20日量比≥0.9）及早盘防骗炮排雷（站稳分时均价 VWAP、高点回落≤2.5%、得分≥76），满足时按全仓规则 13:00 午后挂单，未满仓部分由 14:30 尾盘衔接；午盘单 20:30 结算严防未来函数，绝不因下午破5日线事后逃单。</div>
-      <div class="signal-foot">4. <strong>动态算仓</strong>：云端导出前15只合规主板股，手机端先按你的本金剔除买不起一手，再取前5只做整手感知顺序贪心分配，严守 T+1、真实手续费与 15% 回撤熔断。</div>
+      <div class="signal-foot">2. <strong>四指数趋势与情绪板块</strong>：上证、沪深300、创业板指、科创50 至少 2/4 站上 20 日线为进攻期，低于 2/4 暂停新开仓；大盘情绪 0–100，东财板块四阶段互斥判定（退潮 &gt; 过热 &gt; 走强 &gt; 刚启动）。</div>
+      <div class="signal-foot">3. <strong>11:35 午盘 + 14:30 尾盘协同 &amp; 阶梯移动止盈</strong>：初始止损收窄至 -6%~-3%，取消固定 +8% 封顶与 10 天硬退；盘后按最高价自动阶梯抬高保护线（+6% 保本，+10% 移动止盈，+20% 高位锁利），收盘跌破 10 日线离场。</div>
+      <div class="signal-foot">4. <strong>弹性分仓与冷静期重启</strong>：单槽允许全仓，双槽 50% 参考线放宽至 65% 不强拆；本轮回撤达 8% 缩至最多 1 只（单只可全仓），超 15% 暂停新买并进入 10 交易日冷静期，满期且大盘回归进攻期、情绪≥50 自动重启，全程最高净值永不重置。</div>
     </div>
   `;
 }
@@ -1199,8 +1283,8 @@ function openManualBuyModal(prefill = {}) {
       <div class="field"><label>股票名称</label><input name="name" value="${esc(prefill.name || "")}" /></div>
       <div class="field"><label>股数（100整数倍）</label><input name="shares" type="number" step="100" min="100" required value="${esc(prefill.shares || 100)}" /></div>
       <div class="field"><label>实际买入价（元）</label><input name="price" type="number" step="0.01" min="0.01" required value="${esc(prefill.price || "")}" /></div>
-      <div class="field"><label>止损价（留空默认-5%）</label><input name="stopLoss" type="number" step="0.01" value="${esc(prefill.stopLoss || "")}" /></div>
-      <div class="field"><label>止盈价（留空默认+8%）</label><input name="takeProfit" type="number" step="0.01" value="${esc(prefill.takeProfit || "")}" /></div>
+      <div class="field"><label>止损价 · 留空默认-5%</label><input name="stopLoss" type="number" step="0.01" value="${esc(prefill.stopLoss || "")}" /></div>
+      <div class="field"><label>止盈价 · 留空启用移动止盈</label><input name="takeProfit" type="number" step="0.01" value="${esc(prefill.takeProfit || "")}" /></div>
       <input type="hidden" name="boardCode" value="${esc(prefill.boardCode || "")}" />
       <input type="hidden" name="boardName" value="${esc(prefill.boardName || "")}" />
       <input type="hidden" name="buyDate" value="${esc(prefill.buyDate || today)}" />
@@ -1406,7 +1490,7 @@ function wireEvents() {
           shares: sig.shares,
           price: sig.ref_price,
           stopLoss: sig.stop_loss,
-          takeProfit: sig.take_profit,
+          takeProfit: Number(sig.take_profit) > 0 ? sig.take_profit : "",
           boardCode: sig.board_code,
           boardName: sig.board_name,
           buyDate: card.target_trade_date,
@@ -1605,7 +1689,8 @@ function wireEvents() {
       id === "backtest-bench-select" ||
       id === "backtest-entry-select" ||
       id === "backtest-free5" ||
-      id === "backtest-maxpos-select"
+      id === "backtest-maxpos-select" ||
+      id === "backtest-drawdown-select"
     ) {
       // Explicitly excludes <input type="number"> so tapping between capital & commission never loses focus!
       initBacktestFormIfNeeded(state.backtestIndex);
@@ -1623,6 +1708,8 @@ function wireEvents() {
         state.backtestForm.free5 = Boolean(e.target.checked);
       } else if (id === "backtest-maxpos-select") {
         state.backtestForm.maxPositions = Number(e.target.value) === 1 ? 1 : 2;
+      } else if (id === "backtest-drawdown-select") {
+        state.backtestForm.drawdownMode = e.target.value === "lock" ? "lock" : e.target.value === "off" ? "off" : "cooldown";
       }
       if (String(state.backtestForm.capital || "").trim()) {
         await runLocalBacktest({ resetShowAll: true });
