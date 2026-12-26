@@ -423,3 +423,41 @@ def test_backtest_run_animation_and_user_capital_default_sync() -> None:
     for key in ("loadingHtml", "doneHtml", "noAccHtml"):
         form_chunk = out[key].split('<form id="backtest-form"', 1)[1].split("</form>", 1)[0]
         assert "(" not in form_chunk and ")" not in form_chunk and "（" not in form_chunk and "）" not in form_chunk
+
+
+def test_trade_pnl_bars_svg_handles_edge_cases() -> None:
+    script = f"""
+    import {{ renderTradePnlBarsSvg }} from {json.dumps(CHARTS_JS_URL)};
+    const s0 = renderTradePnlBarsSvg([], {{ darkMode: false }});
+    const s1Pos = renderTradePnlBarsSvg([{{ return_pct: 12.34, realized_pnl: 1234, name: "光迅科技", trade_date: "2026-01-22" }}], {{ darkMode: false }});
+    const s1Neg = renderTradePnlBarsSvg([{{ return_pct: -5.10, realized_pnl: -510, name: "长电科技", trade_date: "2026-01-25" }}], {{ darkMode: true }});
+    const sZero = renderTradePnlBarsSvg([{{ return_pct: 0.0, realized_pnl: 0, name: "平盘股", trade_date: "2026-02-01" }}], {{ darkMode: false }});
+    const sAllWin = renderTradePnlBarsSvg([
+      {{ return_pct: 3.2, realized_pnl: 320 }},
+      {{ return_pct: 18.5, realized_pnl: 1850 }},
+      {{ return_pct: 7.4, realized_pnl: 740 }},
+    ], {{ darkMode: false }});
+    const sAllLoss = renderTradePnlBarsSvg([
+      {{ return_pct: -2.1, realized_pnl: -210 }},
+      {{ return_pct: -6.8, realized_pnl: -680 }},
+    ], {{ darkMode: true }});
+    const s55 = renderTradePnlBarsSvg(
+      Array.from({{ length: 55 }}, (_, i) => ({{ return_pct: i % 3 === 0 ? (i % 15) + 1.5 : -((i % 6) + 0.8), realized_pnl: i % 3 === 0 ? 500 : -200 }})),
+      {{ darkMode: true }}
+    );
+    console.log(JSON.stringify({{ s0, s1Pos, s1Neg, sZero, sAllWin, sAllLoss, s55 }}));
+    """
+    proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, encoding="utf-8", check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip())
+    assert out["s0"] == ""
+    for key in ("s1Pos", "s1Neg", "sZero", "sAllWin", "sAllLoss", "s55"):
+        svg = out[key]
+        assert "<svg" in svg and "</svg>" in svg, key
+        assert "NaN" not in svg and "undefined" not in svg, key
+        assert "(" not in svg and ")" not in svg and "（" not in svg and "）" not in svg, key
+    assert "最高 +12.34%" in out["s1Pos"] and "盈 1 · 亏 0" in out["s1Pos"]
+    assert "最差 -5.10%" in out["s1Neg"] and "盈 0 · 亏 1" in out["s1Neg"]
+    assert "最高 +18.50%" in out["sAllWin"]
+    assert "最差 -6.80%" in out["sAllLoss"]
+

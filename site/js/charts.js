@@ -109,3 +109,99 @@ export function renderNavComparisonSvg(navHistory, benchmarkCode = "000001", ben
     </g>
   </svg>`;
 }
+
+export function renderTradePnlBarsSvg(sellTrades, options = {}) {
+  const rows = Array.isArray(sellTrades) ? sellTrades : [];
+  if (rows.length === 0) return "";
+
+  const dark = Boolean(options.darkMode);
+  const bg = dark ? "#181F29" : "#F8FAFC";
+  const grid = dark ? "#283241" : "#E5E7EB";
+  const text = dark ? "#9CA3AF" : "#6B7280";
+  const upColor = dark ? "#FF5252" : "#E53935";
+  const downColor = dark ? "#22C55E" : "#16A34A";
+  const flatColor = dark ? "#64748B" : "#94A3B8";
+
+  const vals = rows.map(t => {
+    const v = Number(t?.return_pct);
+    return Number.isFinite(v) ? v : 0;
+  });
+  const winCount = rows.filter((t, i) => {
+    const p = Number(t?.realized_pnl);
+    return Number.isFinite(p) ? p > 0 : vals[i] > 0;
+  }).length;
+  const lossCount = rows.filter((t, i) => {
+    const p = Number(t?.realized_pnl);
+    return Number.isFinite(p) ? p < 0 : vals[i] < 0;
+  }).length;
+
+  const maxV = Math.max(...vals);
+  const minV = Math.min(...vals);
+  const fmtSignedPct = v => `${v > 0 ? "+" : ""}${v.toFixed(2)}%`;
+
+  let hi = Math.max(maxV, 0);
+  let lo = Math.min(minV, 0);
+  if (hi === 0 && lo === 0) {
+    hi = 5;
+    lo = -5;
+  } else {
+    const span = Math.max(hi - lo, 2);
+    hi = hi > 0 ? hi * 1.15 : span * 0.16;
+    lo = lo < 0 ? lo * 1.15 : -span * 0.16;
+  }
+  const denom = Math.max(hi - lo, 1e-6);
+
+  const width = 360;
+  const height = 116;
+  const padL = 36;
+  const padR = 12;
+  const padT = 28;
+  const padB = 12;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+
+  const yAt = v => padT + ((hi - v) / denom) * plotH;
+  const y0 = yAt(0);
+  const n = vals.length;
+  const step = plotW / n;
+  const gap = n > 30 ? 1 : n > 12 ? 2 : 4;
+  const barW = Math.max(2, Math.min(18, step - gap));
+  const rx = barW >= 6 ? 2 : 1;
+
+  const barsXml = vals
+    .map((v, i) => {
+      const cx = padL + (i + 0.5) * step;
+      const x = cx - barW / 2;
+      const name = escXml(rows[i]?.name || rows[i]?.code || "");
+      const td = escXml(rows[i]?.trade_date || "");
+      const tip = `${name} ${td} ${fmtSignedPct(v)}`.trim();
+      if (v > 0) {
+        const yTop = yAt(v);
+        const h = Math.max(2.5, y0 - yTop);
+        const yDraw = Math.min(yTop, y0 - h);
+        return `<rect x="${x.toFixed(1)}" y="${yDraw.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="${rx}" fill="${upColor}"><title>${tip}</title></rect>`;
+      }
+      if (v < 0) {
+        const yBot = yAt(v);
+        const h = Math.max(2.5, yBot - y0);
+        return `<rect x="${x.toFixed(1)}" y="${y0.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="${rx}" fill="${downColor}"><title>${tip}</title></rect>`;
+      }
+      return `<rect x="${x.toFixed(1)}" y="${(y0 - 1).toFixed(1)}" width="${barW.toFixed(1)}" height="2" rx="1" fill="${flatColor}"><title>${tip}</title></rect>`;
+    })
+    .join("");
+
+  const maxColor = maxV > 0 ? upColor : maxV < 0 ? downColor : text;
+  const minColor = minV < 0 ? downColor : minV > 0 ? upColor : text;
+
+  return `<svg viewBox="0 0 ${width} ${height}" style="width:100%;height:auto;display:block;" role="img" aria-label="逐笔盈亏柱状图">
+    <rect x="0.5" y="0.5" width="${width - 1}" height="${height - 1}" rx="10" fill="${bg}" stroke="${grid}" stroke-width="1"/>
+    <text x="10" y="17" fill="${maxColor}" font-size="10.5" font-weight="700">最高 ${fmtSignedPct(maxV)}</text>
+    <text x="106" y="17" fill="${minColor}" font-size="10.5" font-weight="700">最差 ${fmtSignedPct(minV)}</text>
+    <text x="${width - 10}" y="17" text-anchor="end" fill="${text}" font-size="10.5" font-weight="600">盈 ${winCount} · 亏 ${lossCount}</text>
+    <line x1="${padL}" y1="${padT}" x2="${width - padR}" y2="${padT}" stroke="${grid}" stroke-width="0.6"/>
+    <line x1="${padL}" y1="${y0.toFixed(1)}" x2="${width - padR}" y2="${y0.toFixed(1)}" stroke="${grid}" stroke-dasharray="3 2" stroke-width="1"/>
+    <line x1="${padL}" y1="${(padT + plotH).toFixed(1)}" x2="${width - padR}" y2="${(padT + plotH).toFixed(1)}" stroke="${grid}" stroke-width="0.6"/>
+    <text x="${padL - 5}" y="${(y0 + 3).toFixed(1)}" text-anchor="end" fill="${text}" font-size="9.5">0%</text>
+    ${barsXml}
+  </svg>`;
+}
