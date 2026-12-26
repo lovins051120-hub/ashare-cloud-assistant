@@ -598,9 +598,14 @@ export function initLocalAccount(capital, asOfDate, lastSettledDate = "") {
     totalSharesUnits: cap,
     unitNav: 1.0,
     peakUnitNav: 1.0,
+    allTimePeakUnitNav: 1.0,
     currentDrawdownPct: 0.0,
+    globalDrawdownPct: 0.0,
     buyPaused: false,
     pauseReason: "",
+    pauseTradingDays: 0,
+    pauseEventsCount: 0,
+    resumeEventsCount: 0,
     unlockedAt: null,
     benchmarkBaseCloses: {},
     positions: [],
@@ -608,6 +613,26 @@ export function initLocalAccount(capital, asOfDate, lastSettledDate = "") {
     trades: [],
     navHistory: [],
   };
+}
+
+function ensureLocalRiskFields(account) {
+  const unitNav = Number(account.unitNav || 1.0);
+  const peakNav = Number(account.peakUnitNav || 1.0);
+  const allTime = Math.max(Number(account.allTimePeakUnitNav || 0), peakNav, unitNav);
+  account.allTimePeakUnitNav = Number(allTime.toFixed(6));
+  account.globalDrawdownPct = allTime > 0 ? Number(Math.max(0, (allTime - unitNav) / allTime).toFixed(6)) : 0.0;
+  if (!Number.isFinite(Number(account.pauseTradingDays))) account.pauseTradingDays = 0;
+  if (!Number.isFinite(Number(account.pauseEventsCount))) account.pauseEventsCount = 0;
+  if (!Number.isFinite(Number(account.resumeEventsCount))) account.resumeEventsCount = 0;
+}
+
+function ensureLocalPosTrailingFields(pos) {
+  if (!Number.isFinite(Number(pos.peakPrice)) || Number(pos.peakPrice) <= 0) {
+    pos.peakPrice = roundHalfUp(Math.max(Number(pos.avgCost || 0), Number(pos.lastClose || 0)), 2);
+  }
+  if (!pos.trailingStage) {
+    pos.trailingStage = "initial";
+  }
 }
 
 function recomputeLocalNav(account, priceByCode = null, maxDrawdownPausePct = 0.15, updatePause = false) {
@@ -623,17 +648,23 @@ function recomputeLocalNav(account, priceByCode = null, maxDrawdownPausePct = 0.
   const unitNav = units > 0 ? Number((totalEquity / units).toFixed(6)) : 1.0;
   const peakUnitNav = Math.max(Number(account.peakUnitNav || 1.0), unitNav);
   const ddPct = peakUnitNav > 0 ? Number(Math.max(0, (peakUnitNav - unitNav) / peakUnitNav).toFixed(6)) : 0.0;
+  const allTimePeak = Math.max(Number(account.allTimePeakUnitNav || 0), peakUnitNav, unitNav);
+  const globalDd = allTimePeak > 0 ? Number(Math.max(0, (allTimePeak - unitNav) / allTimePeak).toFixed(6)) : 0.0;
 
   account.cash = cash;
   account.unitNav = unitNav;
   account.peakUnitNav = peakUnitNav;
+  account.allTimePeakUnitNav = Number(allTimePeak.toFixed(6));
   account.currentDrawdownPct = ddPct;
+  account.globalDrawdownPct = globalDd;
 
   if (updatePause && ddPct > maxDrawdownPausePct && !account.buyPaused) {
     account.buyPaused = true;
+    account.pauseTradingDays = 0;
+    account.pauseEventsCount = Number(account.pauseEventsCount || 0) + 1;
     account.pauseReason = `个人模拟账净值回撤${(ddPct * 100).toFixed(2)}%超15%红线，已暂停新买入`;
   }
-  return { cash, marketValue, totalEquity, unitNav, peakUnitNav, drawdownPct: ddPct };
+  return { cash, marketValue, totalEquity, unitNav, peakUnitNav, allTimePeakUnitNav: allTimePeak, drawdownPct: ddPct, globalDrawdownPct: globalDd };
 }
 
 function isMiddayRetreatSellConfirmed(quote) {
@@ -713,12 +744,25 @@ export function evaluateUserSignals({
     if (isTradingSlot && sellable > 0 && !suspended && !gates.sell_cutoff_hit && !sameDayPendingSellCodes.has(pos.code)) {
       let reason = "";
       let actionLabel = "卖出";
+      const stage = String(pos.trailingStage || "initial");
+      const ma10Q = Number(q?.ma10 || 0);
       if (pos.stopLoss > 0 && livePrice <= pos.stopLoss) {
-        reason = `现价${livePrice.toFixed(2)}跌破止损价${pos.stopLoss.toFixed(2)}`;
-        actionLabel = "止损";
+        if (stage === "trailing_1" || stage === "trailing_2") {
+          actionLabel = "移动止盈";
+          reason = `现价${livePrice.toFixed(2)}触发移动止盈线${pos.stopLoss.toFixed(2)}`;
+        } else if (stage === "breakeven") {
+          actionLabel = "保本离场";
+          reason = `现价${livePrice.toFixed(2)}触发保本线${pos.stopLoss.toFixed(2)}`;
+        } else {
+          actionLabel = "止损";
+          reason = `现价${livePrice.toFixed(2)}跌破止损价${pos.stopLoss.toFixed(2)}`;
+        }
       } else if (pos.takeProfit > 0 && livePrice >= pos.takeProfit) {
         reason = `现价${livePrice.toFixed(2)}达到止盈价${pos.takeProfit.toFixed(2)}`;
         actionLabel = "止盈";
+      } else if (!isMidday && ma10Q > 0 && livePrice < ma10Q) {
+        reason = `现价${livePrice.toFixed(2)}跌破10日线${ma10Q.toFixed(2)}`;
+        actionLabel = "破10日线";
       } else if (pos.boardCode && boardsMap[pos.boardCode]) {
         const b = boardsMap[pos.boardCode];
         const boardWeak = b.stage === "退潮" || (!b.in_top20 && Number(b.excess_pct) < -0.5);
@@ -783,7 +827,18 @@ export function evaluateUserSignals({
   }
   const affordableTop5 = affordableAll.slice(0, 5);
 
-  const slotsLeft = Math.max(maxPositions - positions.length - sameDayPendingBuys.length, 0);
+  const regimeObj = latestData?.market_regime || gates.market_regime || null;
+  const regimeStr = String(regimeObj?.regime || "attack");
+  const regEff = resolveEffectiveMaxPositions({
+    baseMaxPositions: maxPositions,
+    regime: regimeStr,
+    liveCycleDd: liveDrawdownPct,
+    buyPaused: hasAccount && Boolean(localAccount.buyPaused),
+    drawdownMode: "cooldown",
+    riskCfg: accountCfg.risk,
+  });
+  const effMaxPositions = regEff.effective_max_positions;
+  const slotsLeft = Math.max(effMaxPositions - positions.length - sameDayPendingBuys.length, 0);
   const blockedReasons = [];
   if (!hasAccount) {
     blockedReasons.push("尚未填写个人本金（填写后自动计算买几百股）");
@@ -795,15 +850,18 @@ export function evaluateUserSignals({
   }
   if (liveBuyPaused) {
     blockedReasons.push(`个人账本回撤${(liveDrawdownPct * 100).toFixed(1)}%超15%暂停新买入`);
-  }
-  if (hasAccount && slotsLeft <= 0) {
-    blockedReasons.push(`当前已满仓（持仓+挂单${positions.length + sameDayPendingBuys.length}/${maxPositions}只）`);
+  } else if (hasAccount && effMaxPositions <= 0 && regEff.blocked_reason) {
+    blockedReasons.push(regEff.blocked_reason);
+  } else if (hasAccount && slotsLeft <= 0) {
+    blockedReasons.push(`当前已满仓（持仓+挂单${positions.length + sameDayPendingBuys.length}/${effMaxPositions}只）`);
   }
   if (isTradingSlot && gates.buy_cutoff_hit) {
     blockedReasons.push(isMidday ? "已超过午盘买入截止线(12:55)" : "已超过尾盘买入截止线(14:45)");
   }
   if (isTradingSlot && (gates.market_ok === false || gates.sentiment_ok === false)) {
-    blockedReasons.push(...(gates.blocked_reasons || ["大盘未满足开仓门槛"]));
+    for (const r of gates.blocked_reasons || ["大盘未满足开仓门槛"]) {
+      if (!blockedReasons.includes(r)) blockedReasons.push(r);
+    }
   }
 
   const heldCodes = new Set([...positions.map(p => p.code), ...pendingBuyCodes]);
@@ -892,6 +950,8 @@ export function evaluateUserSignals({
     liveUnitNav,
     liveDrawdownPct,
     liveBuyPaused,
+    effectiveMaxPositions: effMaxPositions,
+    defensiveSingleSlot: Boolean(regEff.defensive_single_slot),
     postCutoffMode,
     aMin,
   };
@@ -926,7 +986,7 @@ export function applyManualBuy(account, params, feesCfg) {
   }
 
   const sl = params.stopLoss > 0 ? roundHalfUp(params.stopLoss, 2) : roundHalfUp(price * 0.95, 2);
-  const tp = params.takeProfit > 0 ? roundHalfUp(params.takeProfit, 2) : roundHalfUp(price * 1.08, 2);
+  const tp = params.takeProfit > 0 ? roundHalfUp(params.takeProfit, 2) : 0.0;
   if (sl >= price) throw new Error("止损价必须低于买入价");
 
   next.cash = roundHalfUp(Number(next.cash) - net, 2);
@@ -939,6 +999,8 @@ export function applyManualBuy(account, params, feesCfg) {
     existing.avgCost = roundHalfUp((existing.avgCost * existing.shares + net) / totShares, 4);
     existing.shares = totShares;
     existing.lastClose = price;
+    existing.peakPrice = roundHalfUp(Math.max(Number(existing.peakPrice || 0), price), 2);
+    existing.trailingStage = existing.trailingStage || "initial";
     existing.stopLoss = sl;
     existing.takeProfit = tp;
   } else {
@@ -952,6 +1014,8 @@ export function applyManualBuy(account, params, feesCfg) {
       avgCost,
       buyDate,
       lastClose: price,
+      peakPrice: price,
+      trailingStage: "initial",
       stopLoss: sl,
       takeProfit: tp,
       pendingSellRollover: false,
@@ -1099,8 +1163,10 @@ export function applyUnlockDrawdown(account, reason, asOfDate) {
   const clean = String(reason || "").trim();
   if (!clean) throw new Error("请填写人工复盘说明后再解除熔断");
   const next = structuredClone(account);
+  ensureLocalRiskFields(next);
   next.buyPaused = false;
   next.pauseReason = "";
+  next.pauseTradingDays = 0;
   next.peakUnitNav = next.unitNav;
   next.currentDrawdownPct = 0;
   next.unlockedAt = asOfDate;
@@ -1132,12 +1198,24 @@ export function applyUnlockDrawdown(account, reason, asOfDate) {
 export function settleLocalAccountDay(
   account,
   eodSettlement,
-  { tradeDate, feesCfg, maxPositions = 2, maxDrawdownPausePct = 0.15 }
+  { tradeDate, feesCfg, maxPositions = 2, maxDrawdownPausePct = 0.15, riskCfg = null, strategyCfg = {} }
 ) {
   if (!eodSettlement || typeof eodSettlement !== "object") {
     return { account: structuredClone(account), settled: false };
   }
   const next = structuredClone(account);
+  ensureLocalRiskFields(next);
+  for (const pos of next.positions) {
+    ensureLocalPosTrailingFields(pos);
+  }
+  const wasPausedBeforeEod = Boolean(next.buyPaused);
+  const effRisk = riskCfg || DEFAULT_ACCOUNT_CFG.risk;
+  const effMaxDd = Number(effRisk.max_drawdown_pause_pct ?? maxDrawdownPausePct ?? 0.15);
+  const cooldownDays = Number(effRisk.cooldown_trading_days ?? 10);
+  const resumeMinSent = Number(effRisk.resume_min_sentiment ?? 50.0);
+  const resumeReqAttack = Boolean(effRisk.resume_require_attack_regime ?? true);
+  const ma10ExitEnabled = strategyCfg?.ma10_exit_enabled !== false;
+
   const slip = Number(feesCfg.slippage_one_way_pct ?? 0.0010);
   const fMax = Number(feesCfg.max_roundtrip_fee_pct ?? 0.0040);
   const aMin = calcMinEconomicAmount(feesCfg);
@@ -1161,6 +1239,7 @@ export function settleLocalAccountDay(
       prevClose: q.prev_close,
       stopLoss: pos.stopLoss,
       takeProfit: pos.takeProfit,
+      peakPrice: pos.peakPrice,
       divEvent: matched,
     });
     if (adj) {
@@ -1170,6 +1249,7 @@ export function settleLocalAccountDay(
       if (pos.buyDate < tradeDate) pos.sellableShares = adj.newShares;
       pos.stopLoss = adj.newStopLoss;
       pos.takeProfit = adj.newTakeProfit;
+      if (adj.newPeakPrice > 0) pos.peakPrice = adj.newPeakPrice;
       pos.lastClose = adj.newLastClose;
       pos.lastExDivDate = tradeDate;
       next.trades.unshift({
@@ -1197,8 +1277,9 @@ export function settleLocalAccountDay(
       .map(o => [o.code, o])
   );
 
-  // 1. Settle SELLs (auto fixed stop-loss/take-profit + user-confirmed pending SELLs)
+  // 1. Settle SELLs (auto trailing/stop-loss/take-profit/MA10 + user-confirmed pending SELLs)
   const keptPositions = [];
+  const eodHighCloseByCode = new Map();
   for (const pos of next.positions) {
     const q = quotes[pos.code];
     if (!q) {
@@ -1240,16 +1321,18 @@ export function settleLocalAccountDay(
         reason = pos.rolloverReason || "前日跌停顺延开盘卖出";
       } else if (pos.stopLoss > 0 && openP <= pos.stopLoss) {
         rawSellPrice = openP;
-        triggerSource = "stop_loss";
-        reason = `跳空低开(${openP.toFixed(2)}<=止损${pos.stopLoss.toFixed(2)})`;
+        const cls = classifyStopExit(pos.trailingStage, { isGapOpen: true });
+        triggerSource = cls.triggerSource;
+        reason = `${cls.reason}(${openP.toFixed(2)}<=触发线${pos.stopLoss.toFixed(2)})`;
       } else if (pos.takeProfit > 0 && openP >= pos.takeProfit) {
         rawSellPrice = openP;
         triggerSource = "take_profit";
         reason = `高开越过止盈(${openP.toFixed(2)}>=止盈${pos.takeProfit.toFixed(2)})`;
       } else if (pos.stopLoss > 0 && lowP <= pos.stopLoss) {
         rawSellPrice = pos.stopLoss;
-        triggerSource = "stop_loss";
-        reason = `盘中最低${lowP.toFixed(2)}触及止损价${pos.stopLoss.toFixed(2)}`;
+        const cls = classifyStopExit(pos.trailingStage, { isGapOpen: false });
+        triggerSource = cls.triggerSource;
+        reason = `${cls.reason}(最低${lowP.toFixed(2)}<=触发线${pos.stopLoss.toFixed(2)})`;
       } else if (pos.takeProfit > 0 && highP >= pos.takeProfit) {
         rawSellPrice = pos.takeProfit;
         triggerSource = "take_profit";
@@ -1263,6 +1346,16 @@ export function settleLocalAccountDay(
           rawSellPrice = Number(sellOrder.refPrice);
           triggerSource = sellSlot;
           reason = sellOrder.reason || (sellSlot === "midday" ? "确认午盘信号卖出" : "确认尾盘信号卖出");
+        }
+      } else if (ma10ExitEnabled && Number(q.ma10 || 0) > 0 && closeP < Number(q.ma10)) {
+        const ma10V = Number(q.ma10);
+        if (closedLD) {
+          pos.pendingSellRollover = true;
+          pos.rolloverReason = `收盘${closeP.toFixed(2)}跌破10日线${ma10V.toFixed(2)}，封跌停顺延`;
+        } else {
+          rawSellPrice = closeP;
+          triggerSource = "close_exit";
+          reason = `收盘${closeP.toFixed(2)}跌破10日线${ma10V.toFixed(2)}`;
         }
       }
     }
@@ -1304,6 +1397,7 @@ export function settleLocalAccountDay(
       }
     } else {
       pos.lastClose = roundHalfUp(closeP, 2);
+      eodHighCloseByCode.set(pos.code, { highP, closeP });
       keptPositions.push(pos);
     }
   }
@@ -1359,6 +1453,17 @@ export function settleLocalAccountDay(
     const fees = calcBuyFee(gross, feesCfg);
     const net = roundHalfUp(gross + fees.total, 2);
     next.cash = roundHalfUp(next.cash - net, 2);
+    const avgCostNew = roundHalfUp(net / shares, 4);
+    const initPeak = roundHalfUp(Math.max(execPrice, closeP), 2);
+    const initSl = Number(order.stopLoss || roundHalfUp(execPrice * 0.95, 2));
+    const initTp = order.takeProfit !== undefined && order.takeProfit !== null ? Number(order.takeProfit) : 0.0;
+    const trNew = updateTrailingStop({
+      avgCost: avgCostNew,
+      peakPrice: initPeak,
+      currentStopLoss: initSl,
+      currentStage: "initial",
+      strategyCfg,
+    });
     next.positions.push({
       code: order.code,
       name: order.name,
@@ -1366,11 +1471,13 @@ export function settleLocalAccountDay(
       boardName: order.boardName || "",
       shares,
       sellableShares: 0,
-      avgCost: roundHalfUp(net / shares, 4),
+      avgCost: avgCostNew,
       buyDate: tradeDate,
       lastClose: roundHalfUp(closeP, 2),
-      stopLoss: Number(order.stopLoss || roundHalfUp(execPrice * 0.95, 2)),
-      takeProfit: Number(order.takeProfit || roundHalfUp(execPrice * 1.08, 2)),
+      peakPrice: initPeak,
+      trailingStage: trNew.trailing_stage,
+      stopLoss: trNew.stop_loss,
+      takeProfit: initTp,
       pendingSellRollover: false,
       rolloverReason: "",
       trackingStatus: "tracked",
@@ -1395,8 +1502,84 @@ export function settleLocalAccountDay(
 
   next.pendingOrders = (next.pendingOrders || []).filter(o => o.tradeDate > tradeDate);
 
-  // 3. NAV, drawdown pause, and 5-benchmark anchoring
-  const metrics = recomputeLocalNav(next, null, maxDrawdownPausePct, true);
+  // 2.5 Strictly causal EOD trailing stop ratchet for surviving positions held from BEFORE today
+  for (const pos of next.positions) {
+    if (pos.buyDate < tradeDate && eodHighCloseByCode.has(pos.code)) {
+      const { highP, closeP } = eodHighCloseByCode.get(pos.code);
+      pos.peakPrice = roundHalfUp(Math.max(Number(pos.peakPrice || pos.avgCost), highP, closeP), 2);
+      const tr = updateTrailingStop({
+        avgCost: pos.avgCost,
+        peakPrice: pos.peakPrice,
+        currentStopLoss: pos.stopLoss,
+        currentStage: pos.trailingStage || "initial",
+        strategyCfg,
+      });
+      pos.stopLoss = tr.stop_loss;
+      pos.trailingStage = tr.trailing_stage;
+    }
+  }
+
+  // 3. NAV, drawdown pause + 10-day cooldown auto-restart, and 5-benchmark anchoring
+  const metrics = recomputeLocalNav(next, null, effMaxDd, false);
+  const regimeStr = String(eodSettlement.market_regime?.regime || "");
+  const sentVal = eodSettlement.sentiment_score;
+  const hasSent = sentVal !== undefined && sentVal !== null && Number.isFinite(Number(sentVal));
+
+  if (!wasPausedBeforeEod) {
+    if (metrics.drawdownPct > effMaxDd) {
+      next.buyPaused = true;
+      next.pauseTradingDays = 0;
+      next.pauseEventsCount = Number(next.pauseEventsCount || 0) + 1;
+      next.pauseReason = `个人模拟账净值回撤${(metrics.drawdownPct * 100).toFixed(2)}%超15%红线，进入${cooldownDays}交易日冷静期`;
+      next.trades.unshift({
+        tradeId: `${tradeDate}:RISK_PAUSE`,
+        tradeDate,
+        side: "RISK_PAUSE",
+        code: "RISK",
+        name: "回撤熔断",
+        shares: 0,
+        execPrice: roundHalfUp(metrics.unitNav, 4),
+        commission: 0,
+        transferFee: 0,
+        stampDuty: 0,
+        netAmount: 0,
+        realizedPnl: 0,
+        triggerSource: "risk_pause",
+        reason: next.pauseReason,
+      });
+    }
+  } else {
+    next.pauseTradingDays = Number(next.pauseTradingDays || 0) + 1;
+    const regimeOk = !resumeReqAttack || regimeStr === "attack";
+    const sentOk = hasSent && Number(sentVal) >= resumeMinSent;
+    if (next.pauseTradingDays >= cooldownDays && regimeOk && sentOk) {
+      next.buyPaused = false;
+      next.pauseTradingDays = 0;
+      next.pauseReason = "";
+      next.peakUnitNav = metrics.unitNav;
+      next.currentDrawdownPct = 0.0;
+      next.unlockedAt = tradeDate;
+      next.resumeEventsCount = Number(next.resumeEventsCount || 0) + 1;
+      metrics.peakUnitNav = metrics.unitNav;
+      metrics.drawdownPct = 0.0;
+      next.trades.unshift({
+        tradeId: `${tradeDate}:RISK_RESUME`,
+        tradeDate,
+        side: "RISK_RESUME",
+        code: "RISK",
+        name: "冷静期重启",
+        shares: 0,
+        execPrice: roundHalfUp(metrics.unitNav, 4),
+        commission: 0,
+        transferFee: 0,
+        stampDuty: 0,
+        netAmount: 0,
+        realizedPnl: 0,
+        triggerSource: "risk_resume",
+        reason: `冷静满${cooldownDays}交易日且大盘回归进攻期，自动重启开仓`,
+      });
+    }
+  }
   const bCloses = eodSettlement.benchmark_closes || {};
   const bPrevs = eodSettlement.benchmark_prev_closes || {};
   const benchmarks = {};

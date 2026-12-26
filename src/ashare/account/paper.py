@@ -12,9 +12,12 @@ from ashare.engine.screener import (
     calc_buy_fee,
     calc_min_economic_amount,
     calc_sell_fee,
+    classify_stop_exit,
     evaluate_midday_market_gates,
     is_midday_retreat_sell_confirmed,
+    resolve_effective_max_positions,
     roundtrip_fee_pct,
+    update_trailing_stop,
 )
 from ashare.sources.market import calc_limit_prices, round_half_up
 
@@ -110,6 +113,31 @@ def nav_path(account_dir: Path = DEFAULT_ACCOUNT_DIR) -> Path:
     return account_dir / "nav_history.csv"
 
 
+def _ensure_position_trailing_fields(pos: dict[str, Any]) -> None:
+    """Migrate legacy positions missing peak_price / trailing_stage."""
+    if not pos.get("peak_price") or float(pos.get("peak_price") or 0.0) <= 0:
+        pos["peak_price"] = round_half_up(
+            max(float(pos.get("avg_cost") or 0.0), float(pos.get("last_close") or 0.0)),
+            2,
+        )
+    if not pos.get("trailing_stage"):
+        pos["trailing_stage"] = "initial"
+
+
+def _ensure_account_risk_fields(state: dict[str, Any]) -> None:
+    """Migrate legacy accounts missing immutable all_time_peak_unit_nav & cooldown counters."""
+    unit_nav = float(state.get("unit_nav") or 1.0)
+    peak_nav = float(state.get("peak_unit_nav") or 1.0)
+    all_time_peak = max(float(state.get("all_time_peak_unit_nav") or 0.0), peak_nav, unit_nav)
+    state["all_time_peak_unit_nav"] = round(all_time_peak, 6)
+    state["global_drawdown_pct"] = (
+        round(max(0.0, (all_time_peak - unit_nav) / all_time_peak), 6) if all_time_peak > 0 else 0.0
+    )
+    state.setdefault("pause_trading_days", 0)
+    state.setdefault("pause_events_count", 0)
+    state.setdefault("resume_events_count", 0)
+
+
 def init_account_state(initial_capital: float, *, as_of_date: str) -> dict[str, Any]:
     """Create a brand-new empty paper account state for an arbitrary custom capital."""
     cap = round_half_up(initial_capital, 2)
@@ -125,9 +153,14 @@ def init_account_state(initial_capital: float, *, as_of_date: str) -> dict[str, 
         "total_shares_units": cap,
         "unit_nav": 1.0,
         "peak_unit_nav": 1.0,
+        "all_time_peak_unit_nav": 1.0,
         "current_drawdown_pct": 0.0,
+        "global_drawdown_pct": 0.0,
         "buy_paused": False,
         "pause_reason": "",
+        "pause_trading_days": 0,
+        "pause_events_count": 0,
+        "resume_events_count": 0,
         "unlocked_at": None,
         "benchmark_base_closes": {},
         "positions": [],
@@ -358,6 +391,8 @@ def apply_corporate_actions(
             pos["stop_loss"] = round_half_up(float(pos["stop_loss"]) * ex_factor, 2)
         if float(pos.get("take_profit") or 0.0) > 0:
             pos["take_profit"] = round_half_up(float(pos["take_profit"]) * ex_factor, 2)
+        if float(pos.get("peak_price") or 0.0) > 0:
+            pos["peak_price"] = round_half_up(float(pos["peak_price"]) * ex_factor, 2)
         if prev_close > 0:
             pos["last_close"] = round_half_up(prev_close, 2)
         pos["last_ex_div_date"] = target_trade_date
@@ -411,8 +446,15 @@ def _recompute_equity_and_nav(
     state["unit_nav"] = unit_nav
     state["peak_unit_nav"] = peak_nav
     state["current_drawdown_pct"] = dd_pct
+    all_time_peak = max(float(state.get("all_time_peak_unit_nav") or 0.0), peak_nav, unit_nav)
+    state["all_time_peak_unit_nav"] = round(all_time_peak, 6)
+    state["global_drawdown_pct"] = (
+        round(max(0.0, (all_time_peak - unit_nav) / all_time_peak), 6) if all_time_peak > 0 else 0.0
+    )
     if update_drawdown_pause and dd_pct > max_drawdown_pause_pct and not state.get("buy_paused"):
         state["buy_paused"] = True
+        state["pause_trading_days"] = 0
+        state["pause_events_count"] = int(state.get("pause_events_count") or 0) + 1
         state["pause_reason"] = f"单位净值回撤{dd_pct*100:.2f}%超过{max_drawdown_pause_pct*100:.0f}%红线，自动暂停新买入"
 
     return {
@@ -461,6 +503,8 @@ def settle_afterhours(
     dividend_events_by_code: Mapping[str, list[dict[str, Any]]] | None = None,
     dividend_fetcher: Callable[[str], list[dict[str, Any]]] | None = None,
     account_dir: Path | None = None,
+    market_regime: Mapping[str, Any] | None = None,
+    sentiment_score: float | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
     """Run deterministic 20:30 EOD settlement: corporate actions -> SELLs -> BUYs -> NAV & persistence."""
@@ -481,10 +525,21 @@ def settle_afterhours(
     f_max = float(fees_cfg["max_roundtrip_fee_pct"])
     lot_size = int(cfg.get("lot_size", 100))
     max_positions = int(cfg.get("max_positions", 2))
-    max_dd_pct = float((cfg.get("risk") or {}).get("max_drawdown_pause_pct", 0.15))
+    risk_cfg = cfg.get("risk") or {}
+    strategy_cfg = settings.get("strategy") or {}
+    ma10_exit_enabled = bool(strategy_cfg.get("ma10_exit_enabled", True))
+    max_dd_pct = float(risk_cfg.get("max_drawdown_pause_pct", 0.15))
+    cooldown_days = int(risk_cfg.get("cooldown_trading_days", 10))
+    resume_min_sent = float(risk_cfg.get("resume_min_sentiment", 50.0))
+    resume_req_attack = bool(risk_cfg.get("resume_require_attack_regime", True))
     a_min = calc_min_economic_amount(fees_cfg)
     st_change_date = str((cfg.get("rules") or {}).get("st_limit_change_date") or "2026-07-06")
     default_bench = str((settings.get("benchmark") or {}).get("default") or "000001")
+
+    _ensure_account_risk_fields(state)
+    for pos in state.get("positions") or []:
+        _ensure_position_trailing_fields(pos)
+    was_paused_before_eod = bool(state.get("buy_paused", False))
 
     existing_trades = load_trades_csv(account_dir) if account_dir is not None else []
     zt_set = {str(c).strip() for c in zt_codes if c}
@@ -520,6 +575,7 @@ def settle_afterhours(
     # 1. Settle ALL SELLs strictly BEFORE BUYs
     remaining_positions: list[dict[str, Any]] = []
     suspended_codes: list[str] = []
+    eod_high_close_by_code: dict[str, tuple[float, float]] = {}
 
     for pos in list(state.get("positions") or []):
         code = str(pos["code"])
@@ -576,8 +632,8 @@ def settle_afterhours(
                 sell_reason = str(pos.get("rollover_reason") or "前日跌停顺延，次日开盘优先卖出")
             elif stop_loss > 0 and open_p <= stop_loss:
                 raw_sell_price = open_p
-                trigger_source = "stop_loss"
-                sell_reason = f"跳空低开({open_p:.2f}<=止损{stop_loss:.2f})开盘止损"
+                trigger_source, base_reason = classify_stop_exit(str(pos.get("trailing_stage") or "initial"), is_gap_open=True)
+                sell_reason = f"{base_reason}({open_p:.2f}<=触发线{stop_loss:.2f})"
             elif take_profit > 0 and open_p >= take_profit:
                 raw_sell_price = open_p
                 trigger_source = "take_profit"
@@ -585,8 +641,8 @@ def settle_afterhours(
             elif stop_loss > 0 and low_p <= stop_loss:
                 # Conservative rule: if both stop_loss and take_profit touched intraday, stop_loss triggers first.
                 raw_sell_price = stop_loss
-                trigger_source = "stop_loss"
-                sell_reason = f"盘中最低{low_p:.2f}触及止损价{stop_loss:.2f}"
+                trigger_source, base_reason = classify_stop_exit(str(pos.get("trailing_stage") or "initial"), is_gap_open=False)
+                sell_reason = f"{base_reason}(最低{low_p:.2f}<=触发线{stop_loss:.2f})"
             elif take_profit > 0 and high_p >= take_profit:
                 raw_sell_price = take_profit
                 trigger_source = "take_profit"
@@ -600,6 +656,15 @@ def settle_afterhours(
                     raw_sell_price = float(sell_order["ref_price"])
                     trigger_source = "close_decision"
                     sell_reason = str(sell_order.get("reason") or "14:30尾盘信号卖出")
+            elif ma10_exit_enabled and float(bar.get("ma10") or 0.0) > 0 and close_p < float(bar["ma10"]):
+                ma10_v = float(bar["ma10"])
+                if closed_limit_down:
+                    pos["pending_sell_rollover"] = True
+                    pos["rollover_reason"] = f"收盘{close_p:.2f}跌破10日线{ma10_v:.2f}，封跌停顺延"
+                else:
+                    raw_sell_price = close_p
+                    trigger_source = "close_exit"
+                    sell_reason = f"收盘{close_p:.2f}跌破10日线{ma10_v:.2f}"
 
         if raw_sell_price is not None:
             slipped = round_half_up(raw_sell_price * (1.0 - slip), 2)
@@ -645,6 +710,7 @@ def settle_afterhours(
                 remaining_positions.append(pos)
         else:
             pos["last_close"] = round_half_up(close_p, 2)
+            eod_high_close_by_code[code] = (high_p, close_p)
             remaining_positions.append(pos)
 
     state["positions"] = remaining_positions
@@ -739,6 +805,16 @@ def settle_afterhours(
         state["cash"] = round_half_up(float(state["cash"]) - net_amount, 2)
         avg_cost = round_half_up(net_amount / shares, 4)
 
+        init_peak = round_half_up(max(exec_price, close_p), 2)
+        init_sl = float(order.get("stop_loss") or round_half_up(exec_price * 0.95, 2))
+        init_tp = float(order["take_profit"]) if order.get("take_profit") is not None else 0.0
+        tr_new = update_trailing_stop(
+            avg_cost=avg_cost,
+            peak_price=init_peak,
+            current_stop_loss=init_sl,
+            current_stage="initial",
+            strategy_cfg=strategy_cfg,
+        )
         state["positions"].append(
             {
                 "code": code,
@@ -750,8 +826,10 @@ def settle_afterhours(
                 "avg_cost": avg_cost,
                 "buy_date": target_trade_date,
                 "last_close": round_half_up(close_p, 2),
-                "stop_loss": float(order.get("stop_loss") or round_half_up(exec_price * 0.95, 2)),
-                "take_profit": float(order.get("take_profit") or round_half_up(exec_price * 1.08, 2)),
+                "peak_price": init_peak,
+                "trailing_stage": tr_new["trailing_stage"],
+                "stop_loss": tr_new["stop_loss"],
+                "take_profit": init_tp,
                 "abandon_rule": str(order.get("abandon_rule") or ""),
                 "pending_sell_rollover": False,
                 "rollover_reason": "",
@@ -781,12 +859,95 @@ def settle_afterhours(
     # Clear pending_orders after settlement (rollover SELLs live safely on positions)
     state["pending_orders"] = []
 
-    # 3. Mark-to-market, unitized NAV, 15% drawdown pause, and benchmark comparison
+    # 2.5 Strictly causal EOD trailing stop ratchet for surviving positions held from BEFORE today
+    for pos in state["positions"]:
+        if str(pos.get("buy_date", "")) < target_trade_date and str(pos["code"]) in eod_high_close_by_code:
+            hi_p, cl_p = eod_high_close_by_code[str(pos["code"])]
+            pos["peak_price"] = round_half_up(
+                max(float(pos.get("peak_price") or pos["avg_cost"]), hi_p, cl_p),
+                2,
+            )
+            tr = update_trailing_stop(
+                avg_cost=float(pos["avg_cost"]),
+                peak_price=float(pos["peak_price"]),
+                current_stop_loss=float(pos.get("stop_loss") or 0.0),
+                current_stage=str(pos.get("trailing_stage") or "initial"),
+                strategy_cfg=strategy_cfg,
+            )
+            pos["stop_loss"] = tr["stop_loss"]
+            pos["trailing_stage"] = tr["trailing_stage"]
+
+    # 3. Mark-to-market, unitized NAV, 15% drawdown pause & 10-day cooldown auto-restart
     metrics = _recompute_equity_and_nav(
         state,
         max_drawdown_pause_pct=max_dd_pct,
-        update_drawdown_pause=True,
+        update_drawdown_pause=False,
     )
+    dd_pct_now = metrics["drawdown_pct"]
+    unit_nav_now = metrics["unit_nav"]
+    regime_str = str((market_regime or {}).get("regime") or "")
+    if not was_paused_before_eod:
+        if dd_pct_now > max_dd_pct:
+            state["buy_paused"] = True
+            state["pause_trading_days"] = 0
+            state["pause_events_count"] = int(state.get("pause_events_count") or 0) + 1
+            state["pause_reason"] = f"单位净值回撤{dd_pct_now*100:.2f}%超过15%红线，进入{cooldown_days}交易日冷静期"
+            tid = _next_audit_trade_id(existing_trades + trades_today, target_trade_date, "RISK_PAUSE")
+            trades_today.append(
+                {
+                    "trade_id": tid,
+                    "trade_date": target_trade_date,
+                    "side": "RISK_PAUSE",
+                    "code": "RISK",
+                    "name": "回撤熔断",
+                    "shares": 0,
+                    "exec_price": round(unit_nav_now, 4),
+                    "gross_amount": 0.0,
+                    "commission": 0.0,
+                    "transfer_fee": 0.0,
+                    "stamp_duty": 0.0,
+                    "slippage_cost": 0.0,
+                    "net_amount": 0.0,
+                    "realized_pnl": 0.0,
+                    "trigger_source": "risk_pause",
+                    "reason": state["pause_reason"],
+                }
+            )
+    else:
+        state["pause_trading_days"] = int(state.get("pause_trading_days") or 0) + 1
+        regime_ok = (not resume_req_attack) or (regime_str == "attack")
+        sent_ok = (sentiment_score is not None) and (float(sentiment_score) >= resume_min_sent)
+        if state["pause_trading_days"] >= cooldown_days and regime_ok and sent_ok:
+            state["buy_paused"] = False
+            state["pause_trading_days"] = 0
+            state["pause_reason"] = ""
+            state["peak_unit_nav"] = unit_nav_now
+            state["current_drawdown_pct"] = 0.0
+            state["unlocked_at"] = target_trade_date
+            state["resume_events_count"] = int(state.get("resume_events_count") or 0) + 1
+            metrics["peak_unit_nav"] = unit_nav_now
+            metrics["drawdown_pct"] = 0.0
+            tid = _next_audit_trade_id(existing_trades + trades_today, target_trade_date, "RISK_RESUME")
+            trades_today.append(
+                {
+                    "trade_id": tid,
+                    "trade_date": target_trade_date,
+                    "side": "RISK_RESUME",
+                    "code": "RISK",
+                    "name": "冷静期重启",
+                    "shares": 0,
+                    "exec_price": round(unit_nav_now, 4),
+                    "gross_amount": 0.0,
+                    "commission": 0.0,
+                    "transfer_fee": 0.0,
+                    "stamp_duty": 0.0,
+                    "slippage_cost": 0.0,
+                    "net_amount": 0.0,
+                    "realized_pnl": 0.0,
+                    "trigger_source": "risk_resume",
+                    "reason": f"冷静满{cooldown_days}交易日且大盘回归进攻期，自动重启开仓",
+                }
+            )
     benchmark_nav, excess_return_pct = _anchor_benchmarks_and_excess(
         state,
         benchmark_closes=benchmark_closes,
@@ -1098,8 +1259,10 @@ def apply_unlock_drawdown(
         raise PaperAccountError("解除回撤熔断必须提供人工复盘说明 (--reason)。")
 
     cur_nav = float(state.get("unit_nav") or 1.0)
+    _ensure_account_risk_fields(state)
     state["buy_paused"] = False
     state["pause_reason"] = ""
+    state["pause_trading_days"] = 0
     state["unlocked_at"] = now_beijing().strftime("%Y-%m-%d %H:%M:%S+08:00")
     state["peak_unit_nav"] = cur_nav
     state["current_drawdown_pct"] = 0.0
@@ -1145,9 +1308,14 @@ def init_public_track_state(*, as_of_date: str) -> dict[str, Any]:
         "cash_weight": 1.0,
         "unit_nav": 1.0,
         "peak_unit_nav": 1.0,
+        "all_time_peak_unit_nav": 1.0,
         "current_drawdown_pct": 0.0,
+        "global_drawdown_pct": 0.0,
         "buy_paused": False,
         "pause_reason": "",
+        "pause_trading_days": 0,
+        "pause_events_count": 0,
+        "resume_events_count": 0,
         "unlocked_at": None,
         "benchmark_base_closes": {},
         "positions": [],
@@ -1335,6 +1503,8 @@ def _apply_public_corporate_actions(
             pos["stop_loss"] = round_half_up(float(pos["stop_loss"]) * ex_factor, 2)
         if float(pos.get("take_profit") or 0.0) > 0:
             pos["take_profit"] = round_half_up(float(pos["take_profit"]) * ex_factor, 2)
+        if float(pos.get("peak_price") or 0.0) > 0:
+            pos["peak_price"] = round_half_up(float(pos["peak_price"]) * ex_factor, 2)
         if prev_close > 0:
             pos["last_close"] = round_half_up(prev_close, 2)
         pos["last_ex_div_date"] = target_trade_date
@@ -1370,6 +1540,7 @@ def select_public_track_orders(
     live_position_quotes: Mapping[str, Mapping[str, Any]],
     account_cfg: Mapping[str, Any],
     settings_cfg: Mapping[str, Any],
+    market_regime: Mapping[str, Any] | None = None,
     force: bool = False,
     slot: str = "close_decision",
 ) -> dict[str, Any]:
@@ -1415,14 +1586,27 @@ def select_public_track_orders(
             continue
         stop_loss = float(pos.get("stop_loss") or 0.0)
         take_profit = float(pos.get("take_profit") or 0.0)
+        stage = str(pos.get("trailing_stage") or "initial")
+        ma10_q = float(q.get("ma10") or 0.0)
+        ma10_enabled = bool(strategy_cfg.get("ma10_exit_enabled", True))
         sell_reason = ""
         action_label = "卖出"
         if stop_loss > 0 and live_px <= stop_loss:
-            sell_reason = f"现价{live_px:.2f}跌破止损价{stop_loss:.2f}"
-            action_label = "止损"
+            if stage in ("trailing_1", "trailing_2"):
+                action_label = "移动止盈"
+                sell_reason = f"现价{live_px:.2f}触发移动止盈线{stop_loss:.2f}"
+            elif stage == "breakeven":
+                action_label = "保本离场"
+                sell_reason = f"现价{live_px:.2f}触发保本线{stop_loss:.2f}"
+            else:
+                action_label = "止损"
+                sell_reason = f"现价{live_px:.2f}跌破止损价{stop_loss:.2f}"
         elif take_profit > 0 and live_px >= take_profit:
             sell_reason = f"现价{live_px:.2f}达到止盈价{take_profit:.2f}"
             action_label = "止盈"
+        elif (not is_midday) and ma10_enabled and ma10_q > 0 and live_px < ma10_q:
+            sell_reason = f"现价{live_px:.2f}跌破10日线{ma10_q:.2f}"
+            action_label = "破10日线"
         else:
             bk = str(pos.get("board_code") or "").strip()
             if bk and bk in board_lookup:
@@ -1465,15 +1649,28 @@ def select_public_track_orders(
     live_dd = max(0.0, (eff_peak - live_nav) / eff_peak) if eff_peak > 0 else 0.0
     live_buy_paused = bool(state.get("buy_paused", False)) or (live_dd > max_dd_pct)
 
-    slots_left = max(max_positions - len(positions) - len(pending_buy_orders), 0)
+    regime_str = str((market_regime or {}).get("regime") or "attack")
+    reg_eff = resolve_effective_max_positions(
+        base_max_positions=max_positions,
+        regime=regime_str,
+        live_cycle_dd=live_dd,
+        buy_paused=bool(state.get("buy_paused", False)),
+        drawdown_mode="cooldown",
+        risk_cfg=account_cfg.get("risk"),
+    )
+    eff_max_positions = int(reg_eff["effective_max_positions"])
+    eff_slot_weight = 1.00 if reg_eff["defensive_single_slot"] else slot_weight
+    slots_left = max(eff_max_positions - len(positions) - len(pending_buy_orders), 0)
     reserved_w = sum(live_nav * float(o.get("slot_weight") or slot_weight) for o in pending_buy_orders)
     available_cash_w = max(0.0, cash_w - reserved_w)
 
     blocked: list[str] = []
     if live_buy_paused:
         blocked.append(f"公开验证账回撤{live_dd*100:.1f}%超15%熔断")
-    if slots_left <= 0:
-        blocked.append(f"公开验证账已满仓({len(positions) + len(pending_buy_orders)}/{max_positions}只)")
+    elif eff_max_positions <= 0 and reg_eff["blocked_reason"]:
+        blocked.append(reg_eff["blocked_reason"])
+    elif slots_left <= 0:
+        blocked.append(f"公开验证账已满仓({len(positions) + len(pending_buy_orders)}/{eff_max_positions}只)")
     if buy_cutoff_hit:
         blocked.append(f"已超过{'午盘' if is_midday else '尾盘'}买入截止线({buy_cutoff})")
 
@@ -1518,18 +1715,19 @@ def select_public_track_orders(
                     "name": str(cand.get("name") or code),
                     "board_code": bk,
                     "board_name": str(cand.get("board_name") or ""),
-                    "slot_weight": slot_weight,
+                    "slot_weight": eff_slot_weight,
                     "score": float(cand.get("score") or 0.0),
                     "ma5": float(cand.get("ma5") or 0.0),
                     "ref_price": round_half_up(float(cand["ref_price"]), 2),
                     "max_buy_price": float(cand["max_buy_price"]),
                     "stop_loss": float(cand["stop_loss"]),
-                    "take_profit": float(cand["take_profit"]),
+                    "take_profit": float(cand.get("take_profit") or 0.0),
+                    "breakeven_trigger_price": float(cand.get("breakeven_trigger_price") or round_half_up(float(cand["ref_price"]) * 1.06, 2)),
                     "abandon_rule": str(cand.get("abandon_rule") or ""),
                     "reason": str(cand.get("reason") or ""),
                 }
             )
-            available_cash_w = max(0.0, available_cash_w - live_nav * slot_weight)
+            available_cash_w = max(0.0, available_cash_w - live_nav * eff_slot_weight)
             if bk:
                 occupied_boards.add(bk)
 
@@ -1542,6 +1740,8 @@ def select_public_track_orders(
         "live_unit_nav": round(live_nav, 4),
         "live_drawdown_pct": round(live_dd, 4),
         "live_buy_paused": live_buy_paused,
+        "effective_max_positions": eff_max_positions,
+        "defensive_single_slot": bool(reg_eff["defensive_single_slot"]),
     }
 
 
@@ -1558,6 +1758,8 @@ def settle_public_verification_track(
     dividend_events_by_code: Mapping[str, list[dict[str, Any]]] | None = None,
     dividend_fetcher: Callable[[str], list[dict[str, Any]]] | None = None,
     track_dir: Path | None = None,
+    market_regime: Mapping[str, Any] | None = None,
+    sentiment_score: float | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
     """Settle capital-agnostic 1.0000 unit-NAV public verification track with proportional fees & 5 benchmarks."""
@@ -1585,8 +1787,19 @@ def settle_public_verification_track(
 
     max_positions = int(site_cfg.get("public_track_max_positions", 2))
     default_slot_weight = float(site_cfg.get("public_track_slot_weight", 0.50))
-    max_dd_pct = float((cfg.get("risk") or {}).get("max_drawdown_pause_pct", 0.15))
+    risk_cfg = cfg.get("risk") or {}
+    strategy_cfg = settings.get("strategy") or {}
+    ma10_exit_enabled = bool(strategy_cfg.get("ma10_exit_enabled", True))
+    max_dd_pct = float(risk_cfg.get("max_drawdown_pause_pct", 0.15))
+    cooldown_days = int(risk_cfg.get("cooldown_trading_days", 10))
+    resume_min_sent = float(risk_cfg.get("resume_min_sentiment", 50.0))
+    resume_req_attack = bool(risk_cfg.get("resume_require_attack_regime", True))
     st_change_date = str((cfg.get("rules") or {}).get("st_limit_change_date") or "2026-07-06")
+
+    _ensure_account_risk_fields(state)
+    for pos in state.get("positions") or []:
+        _ensure_position_trailing_fields(pos)
+    was_paused_before_eod = bool(state.get("buy_paused", False))
 
     existing_trades = load_public_track_trades(track_dir) if track_dir is not None else []
     zt_set = {str(c).strip() for c in zt_codes if c}
@@ -1622,6 +1835,7 @@ def settle_public_verification_track(
     # 1. Settle SELLs strictly before BUYs
     remaining_positions: list[dict[str, Any]] = []
     suspended_codes: list[str] = []
+    eod_high_close_by_code: dict[str, tuple[float, float]] = {}
 
     for pos in list(state.get("positions") or []):
         code = str(pos["code"])
@@ -1665,16 +1879,16 @@ def settle_public_verification_track(
                 sell_reason = str(pos.get("rollover_reason") or "前日跌停顺延，次日开盘优先卖出")
             elif stop_loss > 0 and open_p <= stop_loss:
                 raw_sell_price = open_p
-                trigger_source = "stop_loss"
-                sell_reason = f"跳空低开({open_p:.2f}<=止损{stop_loss:.2f})开盘止损"
+                trigger_source, base_reason = classify_stop_exit(str(pos.get("trailing_stage") or "initial"), is_gap_open=True)
+                sell_reason = f"{base_reason}({open_p:.2f}<=触发线{stop_loss:.2f})"
             elif take_profit > 0 and open_p >= take_profit:
                 raw_sell_price = open_p
                 trigger_source = "take_profit"
                 sell_reason = f"高开越过止盈({open_p:.2f}>=止盈{take_profit:.2f})开盘止盈"
             elif stop_loss > 0 and low_p <= stop_loss:
                 raw_sell_price = stop_loss
-                trigger_source = "stop_loss"
-                sell_reason = f"盘中最低{low_p:.2f}触及止损价{stop_loss:.2f}"
+                trigger_source, base_reason = classify_stop_exit(str(pos.get("trailing_stage") or "initial"), is_gap_open=False)
+                sell_reason = f"{base_reason}(最低{low_p:.2f}<=触发线{stop_loss:.2f})"
             elif take_profit > 0 and high_p >= take_profit:
                 raw_sell_price = take_profit
                 trigger_source = "take_profit"
@@ -1688,6 +1902,15 @@ def settle_public_verification_track(
                     raw_sell_price = float(sell_order["ref_price"])
                     trigger_source = sell_slot
                     sell_reason = str(sell_order.get("reason") or f"{'11:35午盘' if sell_slot == 'midday' else '14:30尾盘'}信号卖出")
+            elif ma10_exit_enabled and float(bar.get("ma10") or 0.0) > 0 and close_p < float(bar["ma10"]):
+                ma10_v = float(bar["ma10"])
+                if closed_limit_down:
+                    pos["pending_sell_rollover"] = True
+                    pos["rollover_reason"] = f"收盘{close_p:.2f}跌破10日线{ma10_v:.2f}，封跌停顺延"
+                else:
+                    raw_sell_price = close_p
+                    trigger_source = "close_exit"
+                    sell_reason = f"收盘{close_p:.2f}跌破10日线{ma10_v:.2f}"
 
         if raw_sell_price is not None:
             slipped = round_half_up(raw_sell_price * (1.0 - slip), 2)
@@ -1717,6 +1940,7 @@ def settle_public_verification_track(
             )
         else:
             pos["last_close"] = round_half_up(close_p, 2)
+            eod_high_close_by_code[code] = (high_p, close_p)
             remaining_positions.append(pos)
 
     state["positions"] = remaining_positions
@@ -1801,6 +2025,16 @@ def settle_public_verification_track(
         avg_cost = round(exec_price * (1.0 + buy_fee_rate), 6)
         wshares = round(alloc / avg_cost, 8)
         state["cash_weight"] = round(max(0.0, float(state["cash_weight"]) - alloc), 8)
+        init_peak = round_half_up(max(exec_price, close_p), 2)
+        init_sl = float(order.get("stop_loss") or round_half_up(exec_price * 0.95, 2))
+        init_tp = float(order["take_profit"]) if order.get("take_profit") is not None else 0.0
+        tr_new = update_trailing_stop(
+            avg_cost=avg_cost,
+            peak_price=init_peak,
+            current_stop_loss=init_sl,
+            current_stage="initial",
+            strategy_cfg=strategy_cfg,
+        )
         state["positions"].append(
             {
                 "code": code,
@@ -1812,8 +2046,10 @@ def settle_public_verification_track(
                 "avg_cost": avg_cost,
                 "buy_date": target_trade_date,
                 "last_close": round_half_up(close_p, 2),
-                "stop_loss": float(order.get("stop_loss") or round_half_up(exec_price * 0.95, 2)),
-                "take_profit": float(order.get("take_profit") or round_half_up(exec_price * 1.08, 2)),
+                "peak_price": init_peak,
+                "trailing_stage": tr_new["trailing_stage"],
+                "stop_loss": tr_new["stop_loss"],
+                "take_profit": init_tp,
                 "abandon_rule": str(order.get("abandon_rule") or ""),
                 "pending_sell_rollover": False,
                 "rollover_reason": "",
@@ -1837,20 +2073,93 @@ def settle_public_verification_track(
 
     state["pending_orders"] = []
 
-    # 3. Recompute unit_nav, 15% drawdown pause, and all 5 benchmark NAVs/excess returns
+    # 2.5 Strictly causal EOD trailing stop ratchet for surviving positions held from BEFORE today
+    for pos in state["positions"]:
+        if str(pos.get("buy_date", "")) < target_trade_date and str(pos["code"]) in eod_high_close_by_code:
+            hi_p, cl_p = eod_high_close_by_code[str(pos["code"])]
+            pos["peak_price"] = round_half_up(
+                max(float(pos.get("peak_price") or pos["avg_cost"]), hi_p, cl_p),
+                2,
+            )
+            tr = update_trailing_stop(
+                avg_cost=float(pos["avg_cost"]),
+                peak_price=float(pos["peak_price"]),
+                current_stop_loss=float(pos.get("stop_loss") or 0.0),
+                current_stage=str(pos.get("trailing_stage") or "initial"),
+                strategy_cfg=strategy_cfg,
+            )
+            pos["stop_loss"] = tr["stop_loss"]
+            pos["trailing_stage"] = tr["trailing_stage"]
+
+    # 3. Recompute unit_nav, 15% drawdown pause, 10-day cooldown auto-restart, and all 5 benchmark NAVs/excess returns
     market_w = round(sum(float(p["weight_shares"]) * float(p["last_close"]) for p in state["positions"]), 8)
     cash_w = round(float(state["cash_weight"]), 8)
     unit_nav = round(cash_w + market_w, 6)
     peak_nav = max(float(state.get("peak_unit_nav") or 1.0), unit_nav)
     dd_pct = round(max(0.0, (peak_nav - unit_nav) / peak_nav), 6) if peak_nav > 0 else 0.0
+    all_time_peak = max(float(state.get("all_time_peak_unit_nav") or 0.0), peak_nav, unit_nav)
+    global_dd = round(max(0.0, (all_time_peak - unit_nav) / all_time_peak), 6) if all_time_peak > 0 else 0.0
 
     state["cash_weight"] = cash_w
     state["unit_nav"] = unit_nav
     state["peak_unit_nav"] = peak_nav
+    state["all_time_peak_unit_nav"] = round(all_time_peak, 6)
     state["current_drawdown_pct"] = dd_pct
-    if dd_pct > max_dd_pct and not state.get("buy_paused"):
-        state["buy_paused"] = True
-        state["pause_reason"] = f"公开验证净值回撤{dd_pct*100:.2f}%超过15%红线，自动暂停新买入"
+    state["global_drawdown_pct"] = global_dd
+
+    regime_str = str((market_regime or {}).get("regime") or "")
+    if not was_paused_before_eod:
+        if dd_pct > max_dd_pct:
+            state["buy_paused"] = True
+            state["pause_trading_days"] = 0
+            state["pause_events_count"] = int(state.get("pause_events_count") or 0) + 1
+            state["pause_reason"] = f"公开验证净值回撤{dd_pct*100:.2f}%超过15%红线，进入{cooldown_days}交易日冷静期"
+            tid = _next_audit_trade_id(existing_trades + trades_today, target_trade_date, "RISK_PAUSE")
+            trades_today.append(
+                {
+                    "trade_id": tid,
+                    "trade_date": target_trade_date,
+                    "side": "RISK_PAUSE",
+                    "code": "RISK",
+                    "name": "回撤熔断",
+                    "slot_weight": 0.0,
+                    "exec_price": round(unit_nav, 4),
+                    "fee_rate_pct": 0.0,
+                    "realized_return_pct": 0.0,
+                    "trigger_source": "risk_pause",
+                    "reason": state["pause_reason"],
+                }
+            )
+    else:
+        state["pause_trading_days"] = int(state.get("pause_trading_days") or 0) + 1
+        regime_ok = (not resume_req_attack) or (regime_str == "attack")
+        sent_ok = (sentiment_score is not None) and (float(sentiment_score) >= resume_min_sent)
+        if state["pause_trading_days"] >= cooldown_days and regime_ok and sent_ok:
+            state["buy_paused"] = False
+            state["pause_trading_days"] = 0
+            state["pause_reason"] = ""
+            state["peak_unit_nav"] = unit_nav
+            state["current_drawdown_pct"] = 0.0
+            state["unlocked_at"] = target_trade_date
+            state["resume_events_count"] = int(state.get("resume_events_count") or 0) + 1
+            peak_nav = unit_nav
+            dd_pct = 0.0
+            tid = _next_audit_trade_id(existing_trades + trades_today, target_trade_date, "RISK_RESUME")
+            trades_today.append(
+                {
+                    "trade_id": tid,
+                    "trade_date": target_trade_date,
+                    "side": "RISK_RESUME",
+                    "code": "RISK",
+                    "name": "冷静期重启",
+                    "slot_weight": 0.0,
+                    "exec_price": round(unit_nav, 4),
+                    "fee_rate_pct": 0.0,
+                    "realized_return_pct": 0.0,
+                    "trigger_source": "risk_resume",
+                    "reason": f"冷静满{cooldown_days}交易日且大盘回归进攻期，自动重启开仓",
+                }
+            )
 
     bases = state.setdefault("benchmark_base_closes", {})
     prev_map = benchmark_prev_closes or {}
@@ -1912,8 +2221,10 @@ def unlock_public_track_drawdown(
         raise PaperAccountError("解除公开验证账熔断必须填写复盘说明 (--unlock-reason)。")
 
     cur_nav = float(state.get("unit_nav") or 1.0)
+    _ensure_account_risk_fields(state)
     state["buy_paused"] = False
     state["pause_reason"] = ""
+    state["pause_trading_days"] = 0
     state["unlocked_at"] = now_beijing().strftime("%Y-%m-%d %H:%M:%S+08:00")
     state["peak_unit_nav"] = cur_nav
     state["current_drawdown_pct"] = 0.0

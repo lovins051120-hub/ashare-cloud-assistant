@@ -821,3 +821,128 @@ def test_task2_primitives_js_parity() -> None:
     assert js_out["adj"]["newPeakPrice"] == py_adj["new_peak_price"]
     assert js_out["cls"] == py_cls
 
+
+def test_task3_local_account_trailing_ma10_defensive_and_cooldown_js_parity() -> None:
+    account_cfg = load_account_config()
+    js_out = _run_node(
+        f"""
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        const input = JSON.parse(await new Response(process.stdin).text());
+
+        // 1. Legacy position migration + causal EOD trailing stop ratchet + next-day trailing_profit
+        let acct = eng.initLocalAccount(20000, "2026-12-10", "2026-12-10");
+        acct.cash = 10000;
+        acct.positions = [{{
+          code: "600101", name: "趋势龙", boardCode: "BK1", boardName: "半导体",
+          shares: 1000, sellableShares: 1000, avgCost: 10.00, buyDate: "2026-12-09",
+          lastClose: 10.00, stopLoss: 9.50, takeProfit: 0.0,
+          pendingSellRollover: false, rolloverReason: "", trackingStatus: "tracked"
+        }}];
+        const s1 = eng.settleLocalAccountDay(acct, {{
+          trade_date: "2026-12-11",
+          market_regime: {{ regime: "attack", regime_code: 2 }},
+          sentiment_score: 65,
+          quotes_by_code: {{
+            "600101": {{ open: 10.10, high: 11.20, low: 10.30, close: 11.10, prev_close: 10.00, ma10: 10.00, limit_down: 9.00, limit_up: 11.00, suspended: false, corporate_actions: [] }}
+          }},
+          zt_codes: [], boards_by_code: {{}},
+          benchmark_closes: {{ "000001": 3400 }}, benchmark_prev_closes: {{ "000001": 3400 }},
+        }}, {{ tradeDate: "2026-12-11", feesCfg: input.account_cfg.fees, maxPositions: 2, riskCfg: input.account_cfg.risk }});
+
+        const s2 = eng.settleLocalAccountDay(s1.account, {{
+          trade_date: "2026-12-14",
+          market_regime: {{ regime: "attack", regime_code: 2 }},
+          sentiment_score: 65,
+          quotes_by_code: {{
+            "600101": {{ open: 10.90, high: 10.95, low: 10.35, close: 10.50, prev_close: 11.10, ma10: 10.20, limit_down: 9.99, limit_up: 12.21, suspended: false, corporate_actions: [] }}
+          }},
+          zt_codes: [], boards_by_code: {{}},
+          benchmark_closes: {{ "000001": 3400 }}, benchmark_prev_closes: {{ "000001": 3400 }},
+        }}, {{ tradeDate: "2026-12-14", feesCfg: input.account_cfg.fees, maxPositions: 2, riskCfg: input.account_cfg.risk }});
+
+        // 2. evaluateUserSignals: 8% drawdown caps slots to 1 (full cash allowed, Option B), caution blocks buys, MA10 sell alert fires
+        let acctDef = eng.initLocalAccount(10000, "2026-12-10", "2026-12-10");
+        acctDef.cash = 9000;
+        acctDef.unitNav = 0.90;
+        acctDef.peakUnitNav = 1.00;
+        acctDef.allTimePeakUnitNav = 1.00;
+        acctDef.currentDrawdownPct = 0.10;
+        const cands2 = [
+          {{ code: "600201", name: "龙A", board_code: "BK1", board_name: "半导体", board_stage: "走强", score: 90, ma5: 10.0, price: 10.20, ref_price: 10.20, prev_close: 10.0, max_buy_price: 10.35, stop_loss: 9.80, take_profit: 0.0, breakeven_trigger_price: 10.81, abandon_rule: "破5日线放弃", reason: "强", qualifies_public_rules: true, rule_block_reasons: [] }},
+          {{ code: "600202", name: "龙B", board_code: "BK2", board_name: "电力", board_stage: "走强", score: 88, ma5: 10.0, price: 10.20, ref_price: 10.20, prev_close: 10.0, max_buy_price: 10.35, stop_loss: 9.80, take_profit: 0.0, breakeven_trigger_price: 10.81, abandon_rule: "破5日线放弃", reason: "强", qualifies_public_rules: true, rule_block_reasons: [] }},
+        ];
+        const evDef = eng.evaluateUserSignals({{
+          slot: "close_decision",
+          latestData: {{ slot: "close_decision", target_trade_date: "2026-12-11", sentiment: {{ score: 65 }}, market_regime: {{ regime: "attack", regime_code: 2 }}, candidates: cands2, decision_gates: {{ market_ok: true, sentiment_ok: true, buy_cutoff_hit: false, sell_cutoff_hit: false, blocked_reasons: [] }} }},
+          trackedQuotes: {{ is_closed: false, quotes_by_code: {{}}, boards_by_code: {{}} }},
+          localAccount: acctDef,
+          userSettings: {{ benchmark: "000001", commissionRate: 0.0005, commissionMin: 5.0, maxPositions: 2 }},
+          accountDefaults: input.account_cfg,
+        }});
+        const evCaut = eng.evaluateUserSignals({{
+          slot: "close_decision",
+          latestData: {{ slot: "close_decision", target_trade_date: "2026-12-11", sentiment: {{ score: 65 }}, market_regime: {{ regime: "caution", regime_code: 1 }}, candidates: cands2, decision_gates: {{ market_ok: false, sentiment_ok: true, buy_cutoff_hit: false, sell_cutoff_hit: false, blocked_reasons: ["仅1/4核心指数站上20日线"] }} }},
+          trackedQuotes: {{ is_closed: false, quotes_by_code: {{}}, boards_by_code: {{}} }},
+          localAccount: acctDef,
+          userSettings: {{ benchmark: "000001", commissionRate: 0.0005, commissionMin: 5.0, maxPositions: 2 }},
+          accountDefaults: input.account_cfg,
+        }});
+
+        // 3. 15% RISK_PAUSE -> 10 trading days cooldown -> RISK_RESUME preserving allTimePeakUnitNav
+        let acctCd = eng.initLocalAccount(10000, "2026-11-30", "2026-11-30");
+        acctCd.cash = 8000;
+        let cd = eng.settleLocalAccountDay(acctCd, {{
+          trade_date: "2026-12-01", market_regime: {{ regime: "attack", regime_code: 2 }}, sentiment_score: 60,
+          quotes_by_code: {{}}, zt_codes: [], boards_by_code: {{}},
+          benchmark_closes: {{ "000001": 3400 }}, benchmark_prev_closes: {{ "000001": 3400 }},
+        }}, {{ tradeDate: "2026-12-01", feesCfg: input.account_cfg.fees, maxPositions: 2, riskCfg: input.account_cfg.risk }}).account;
+        const pausedDay0 = cd.pauseTradingDays;
+        for (let i = 2; i <= 10; i += 1) {{
+          const d = `2026-12-${{String(i).padStart(2, "0")}}`;
+          cd = eng.settleLocalAccountDay(cd, {{
+            trade_date: d, market_regime: {{ regime: "attack", regime_code: 2 }}, sentiment_score: 60,
+            quotes_by_code: {{}}, zt_codes: [], boards_by_code: {{}},
+            benchmark_closes: {{ "000001": 3400 }}, benchmark_prev_closes: {{ "000001": 3400 }},
+          }}, {{ tradeDate: d, feesCfg: input.account_cfg.fees, maxPositions: 2, riskCfg: input.account_cfg.risk }}).account;
+        }}
+        const pausedAfter9 = cd.buyPaused;
+        cd = eng.settleLocalAccountDay(cd, {{
+          trade_date: "2026-12-11", market_regime: {{ regime: "attack", regime_code: 2 }}, sentiment_score: 55,
+          quotes_by_code: {{}}, zt_codes: [], boards_by_code: {{}},
+          benchmark_closes: {{ "000001": 3400 }}, benchmark_prev_closes: {{ "000001": 3400 }},
+        }}, {{ tradeDate: "2026-12-11", feesCfg: input.account_cfg.fees, maxPositions: 2, riskCfg: input.account_cfg.risk }}).account;
+
+        console.log(JSON.stringify({{
+          d1Pos: s1.account.positions[0],
+          d2PosLen: s2.account.positions.length,
+          d2Trigger: s2.account.trades[0]?.triggerSource,
+          defBuyCodes: evDef.buySignals.map(b => b.code),
+          defBuyShares: evDef.buySignals[0]?.shares || 0,
+          cautBuyCodes: evCaut.buySignals.map(b => b.code),
+          pausedDay0,
+          pausedAfter9,
+          resumedPaused: cd.buyPaused,
+          resumedPeak: cd.peakUnitNav,
+          resumedAllTimePeak: cd.allTimePeakUnitNav,
+          resumedTopSide: cd.trades[0]?.side,
+        }}));
+        """,
+        {"account_cfg": account_cfg},
+    )
+
+    assert js_out["d1Pos"]["peakPrice"] == 11.20
+    assert js_out["d1Pos"]["trailingStage"] == "trailing_1"
+    assert js_out["d1Pos"]["stopLoss"] == 10.42
+    assert js_out["d2PosLen"] == 0
+    assert js_out["d2Trigger"] == "trailing_profit"
+    assert js_out["defBuyCodes"] == ["600201"]
+    assert js_out["defBuyShares"] == 800  # Full cash ~9000 -> 800 shares @ 10.21 (Option B, NO 50% cap!)
+    assert js_out["cautBuyCodes"] == []
+    assert js_out["pausedDay0"] == 0
+    assert js_out["pausedAfter9"] is True
+    assert js_out["resumedPaused"] is False
+    assert js_out["resumedPeak"] == pytest.approx(0.80, abs=1e-4)
+    assert js_out["resumedAllTimePeak"] == pytest.approx(1.00, abs=1e-4)
+    assert js_out["resumedTopSide"] == "RISK_RESUME"
+
+

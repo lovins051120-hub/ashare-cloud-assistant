@@ -1176,6 +1176,7 @@ def generate_close_decision_signals(
     live_position_quotes: Mapping[str, Mapping[str, Any]],
     account_cfg: Mapping[str, Any],
     settings_cfg: Mapping[str, Any],
+    market_regime: Mapping[str, Any] | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
     """Generate 11:35 midday or 14:30 close_decision SELL & BUY signals with drawdown guard & dual cutoffs.
@@ -1267,12 +1268,25 @@ def generate_close_decision_signals(
 
         sell_reason = ""
         sell_action = "卖出"
+        stage = str(pos.get("trailing_stage") or "initial")
+        ma10_q = float(q.get("ma10") or 0.0)
+        ma10_enabled = bool(strategy_cfg.get("ma10_exit_enabled", True))
         if stop_loss > 0 and live_price <= stop_loss:
-            sell_reason = f"现价{live_price:.2f}跌破止损价{stop_loss:.2f}"
-            sell_action = "止损"
+            if stage in ("trailing_1", "trailing_2"):
+                sell_action = "移动止盈"
+                sell_reason = f"现价{live_price:.2f}触发移动止盈线{stop_loss:.2f}"
+            elif stage == "breakeven":
+                sell_action = "保本离场"
+                sell_reason = f"现价{live_price:.2f}触发保本线{stop_loss:.2f}"
+            else:
+                sell_action = "止损"
+                sell_reason = f"现价{live_price:.2f}跌破止损价{stop_loss:.2f}"
         elif take_profit > 0 and live_price >= take_profit:
             sell_reason = f"现价{live_price:.2f}达到止盈价{take_profit:.2f}"
             sell_action = "止盈"
+        elif (not is_midday) and ma10_enabled and ma10_q > 0 and live_price < ma10_q:
+            sell_reason = f"现价{live_price:.2f}跌破10日线{ma10_q:.2f}"
+            sell_action = "破10日线"
         else:
             bk = str(pos.get("board_code") or "").strip()
             if bk:
@@ -1332,12 +1346,24 @@ def generate_close_decision_signals(
     # BUY decision gates (strictly uses settled cash & slots_left; never recycles same-day SELL proceeds)
     buy_blocked_reasons: list[str] = []
     min_stock_score = float(m_cfg.get("min_stock_score", 76)) if is_midday else float(strategy_cfg.get("min_stock_score", 72))
-    slots_left = max(max_positions - len(positions) - len(pending_buy_orders), 0)
+    regime_str = str((market_regime or {}).get("regime") or "attack")
+    reg_eff = resolve_effective_max_positions(
+        base_max_positions=max_positions,
+        regime=regime_str,
+        live_cycle_dd=live_dd_pct,
+        buy_paused=bool(account_state.get("buy_paused", False)),
+        drawdown_mode="cooldown",
+        risk_cfg=account_cfg.get("risk"),
+    )
+    eff_max_positions = int(reg_eff["effective_max_positions"])
+    slots_left = max(eff_max_positions - len(positions) - len(pending_buy_orders), 0)
 
     if live_buy_paused:
         buy_blocked_reasons.append(f"回撤熔断中（当前回撤{live_dd_pct*100:.1f}%，超15%暂停新买入）")
-    if slots_left <= 0:
-        buy_blocked_reasons.append(f"当前已满仓（持仓+挂单{len(positions) + len(pending_buy_orders)}/{max_positions}只）")
+    elif eff_max_positions <= 0 and reg_eff["blocked_reason"]:
+        buy_blocked_reasons.append(reg_eff["blocked_reason"])
+    elif slots_left <= 0:
+        buy_blocked_reasons.append(f"当前已满仓（持仓+挂单{len(positions) + len(pending_buy_orders)}/{eff_max_positions}只）")
     if buy_cutoff_hit:
         label = "午盘" if is_midday else "尾盘"
         buy_blocked_reasons.append(f"已超过{label}买入截止线({buy_cutoff})，禁止生成新买单")
@@ -1433,6 +1459,7 @@ def generate_close_decision_signals(
                         "max_buy_price": levels["max_buy_price"],
                         "stop_loss": levels["stop_loss"],
                         "take_profit": levels["take_profit"],
+                        "breakeven_trigger_price": levels["breakeven_trigger_price"],
                         "abandon_rule": levels["abandon_rule"],
                         "reason": reason_txt,
                         "rt_fee_pct": sizing["rt_fee_pct"],
@@ -1471,6 +1498,8 @@ def generate_close_decision_signals(
         "live_unit_nav": round(live_unit_nav, 4),
         "live_drawdown_pct": round(live_dd_pct, 4),
         "live_buy_paused": live_buy_paused,
+        "effective_max_positions": eff_max_positions,
+        "defensive_single_slot": bool(reg_eff["defensive_single_slot"]),
         "buy_cutoff_hit": buy_cutoff_hit,
         "sell_cutoff_hit": sell_cutoff_hit,
     }

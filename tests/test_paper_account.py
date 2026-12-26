@@ -822,3 +822,189 @@ def test_public_track_midday_and_close_decision_coexistence_and_no_lookahead() -
     )
     # 600102 already queued at midday -> NOT duplicated; 600101 retreats at 14:30
     assert [s["code"] for s in sel_cls_sell["sell_signals"]] == ["600101"]
+
+
+def test_public_track_and_paper_trailing_ma10_defensive_1slot_and_cooldown_restart(tmp_path: Path) -> None:
+    from ashare.account.paper import (
+        init_public_track_state,
+        select_public_track_orders,
+        settle_public_verification_track,
+    )
+
+    cfg = load_account_config()
+    settings = load_settings()
+
+    # 1. Legacy position migration (no peak_price / trailing_stage) + causal EOD trailing ratchet + next-day trailing_profit
+    st = init_public_track_state(as_of_date="2026-12-10")
+    st["cash_weight"] = 0.50
+    st["positions"] = [
+        {
+            "code": "600101",
+            "name": "主升浪龙头",
+            "board_code": "BK1",
+            "board_name": "半导体",
+            "weight_shares": 0.05,
+            "sellable": True,
+            "avg_cost": 10.00,
+            "buy_date": "2026-12-09",
+            "last_close": 10.00,
+            "stop_loss": 9.50,
+            "take_profit": 0.0,
+            "pending_sell_rollover": False,
+            "rollover_reason": "",
+        }
+    ]
+    # Day 1: surges to high 11.20 (+12% -> trailing_1 stop = max(10.20, 11.20*0.93=10.42) = 10.42 at EOD for NEXT day)
+    # Intraday low 10.30 MUST NOT trigger today's newly ratcheted 10.42 (strictly causal!)
+    res_d1 = settle_public_verification_track(
+        st,
+        target_trade_date="2026-12-11",
+        daily_bars_by_code={
+            "600101": {"open": 10.10, "high": 11.20, "low": 10.30, "close": 11.10, "prev_close": 10.00, "ma10": 10.00, "volume_lots": 50000, "amount_yuan": 5e8}
+        },
+        benchmark_closes={"000001": 3400.0},
+        benchmark_prev_closes={"000001": 3400.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        market_regime={"regime": "attack", "regime_code": 2},
+        sentiment_score=65.0,
+    )
+    assert len(st["positions"]) == 1
+    assert st["positions"][0]["peak_price"] == 11.20
+    assert st["positions"][0]["trailing_stage"] == "trailing_1"
+    assert st["positions"][0]["stop_loss"] == 10.42
+    assert res_d1["trades_today"] == []
+
+    # Day 2: dips intraday to 10.35 <= 10.42 -> exits as trailing_profit!
+    res_d2 = settle_public_verification_track(
+        st,
+        target_trade_date="2026-12-14",
+        daily_bars_by_code={
+            "600101": {"open": 10.90, "high": 10.95, "low": 10.35, "close": 10.50, "prev_close": 11.10, "ma10": 10.20, "volume_lots": 50000, "amount_yuan": 5e8}
+        },
+        benchmark_closes={"000001": 3400.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        market_regime={"regime": "attack", "regime_code": 2},
+        sentiment_score=65.0,
+    )
+    assert st["positions"] == []
+    assert res_d2["trades_today"][0]["trigger_source"] == "trailing_profit"
+
+    # 2. MA10 close exit
+    st_ma = init_public_track_state(as_of_date="2026-12-10")
+    st_ma["cash_weight"] = 0.50
+    st_ma["positions"] = [
+        {
+            "code": "600102", "name": "破线股", "board_code": "BK1", "board_name": "半导体",
+            "weight_shares": 0.05, "sellable": True, "avg_cost": 10.00, "buy_date": "2026-12-09",
+            "last_close": 10.00, "peak_price": 10.20, "trailing_stage": "initial",
+            "stop_loss": 9.40, "take_profit": 0.0, "pending_sell_rollover": False, "rollover_reason": "",
+        }
+    ]
+    res_ma = settle_public_verification_track(
+        st_ma,
+        target_trade_date="2026-12-11",
+        daily_bars_by_code={
+            "600102": {"open": 9.95, "high": 10.00, "low": 9.60, "close": 9.65, "prev_close": 10.00, "ma10": 9.80, "volume_lots": 50000, "amount_yuan": 5e8}
+        },
+        benchmark_closes={"000001": 3400.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        market_regime={"regime": "attack", "regime_code": 2},
+        sentiment_score=60.0,
+    )
+    assert st_ma["positions"] == []
+    assert res_ma["trades_today"][0]["trigger_source"] == "close_exit"
+    assert "10日线" in res_ma["trades_today"][0]["reason"]
+
+    # 3. 4-index caution/bear blocks buys; 8% drawdown caps public_track to 1 slot with 1.00 weight (Option B)
+    cand_pair = [
+        {
+            "code": "600201", "name": "龙A", "board_code": "BK1", "board_name": "半导体",
+            "board_stage": "走强", "score": 90.0, "ma5": 10.0, "ref_price": 10.20, "prev_close": 10.0,
+            "headroom_to_limit": 0.08, "max_buy_price": 10.35, "stop_loss": 9.80, "take_profit": 0.0,
+            "breakeven_trigger_price": 10.81, "abandon_rule": "破5日线放弃", "reason": "半导体走强",
+            "qualifies_public_rules": True, "rule_block_reasons": [],
+        },
+        {
+            "code": "600202", "name": "龙B", "board_code": "BK2", "board_name": "电力",
+            "board_stage": "走强", "score": 88.0, "ma5": 10.0, "ref_price": 10.20, "prev_close": 10.0,
+            "headroom_to_limit": 0.08, "max_buy_price": 10.35, "stop_loss": 9.80, "take_profit": 0.0,
+            "breakeven_trigger_price": 10.81, "abandon_rule": "破5日线放弃", "reason": "电力走强",
+            "qualifies_public_rules": True, "rule_block_reasons": [],
+        },
+    ]
+    st_def = init_public_track_state(as_of_date="2026-12-10")
+    st_def["cash_weight"] = 0.90
+    st_def["unit_nav"] = 0.90
+    st_def["peak_unit_nav"] = 1.00
+    st_def["all_time_peak_unit_nav"] = 1.00
+    st_def["current_drawdown_pct"] = 0.10
+
+    sel_caut = select_public_track_orders(
+        state=st_def, target_trade_date="2026-12-11", now_time_bj="14:30:00",
+        sentiment={"score": 65.0}, public_candidates=cand_pair, board_lookup={},
+        live_position_quotes={}, account_cfg=cfg, settings_cfg=settings,
+        market_regime={"regime": "caution", "regime_code": 1},
+    )
+    assert sel_caut["buy_signals"] == []
+    assert any("20日线" in r for r in sel_caut["buy_blocked_reasons"])
+
+    sel_def = select_public_track_orders(
+        state=st_def, target_trade_date="2026-12-11", now_time_bj="14:30:00",
+        sentiment={"score": 65.0}, public_candidates=cand_pair, board_lookup={},
+        live_position_quotes={}, account_cfg=cfg, settings_cfg=settings,
+        market_regime={"regime": "attack", "regime_code": 2},
+    )
+    assert [o["code"] for o in sel_def["buy_signals"]] == ["600201"]
+    assert sel_def["buy_signals"][0]["slot_weight"] == 1.00
+
+    # 4. 15% drawdown pause -> trigger day pause_trading_days=0 -> 9 days stays paused -> day 10 caution stays paused -> day 11 low sentiment stays paused -> day 12 attack + sentiment>=50 auto RISK_RESUME resetting cycle peak while preserving all_time_peak_unit_nav!
+    st_cd = init_public_track_state(as_of_date="2026-11-30")
+    st_cd["cash_weight"] = 0.80
+    st_cd["unit_nav"] = 0.80
+    st_cd["peak_unit_nav"] = 1.00
+    st_cd["all_time_peak_unit_nav"] = 1.00
+    res_p0 = settle_public_verification_track(
+        st_cd, target_trade_date="2026-12-01", daily_bars_by_code={}, benchmark_closes={"000001": 3400.0},
+        account_cfg=cfg, settings_cfg=settings, market_regime={"regime": "attack", "regime_code": 2}, sentiment_score=60.0,
+    )
+    assert st_cd["buy_paused"] is True
+    assert st_cd["pause_trading_days"] == 0
+    assert st_cd["pause_events_count"] == 1
+    assert any(t["side"] == "RISK_PAUSE" for t in res_p0["trades_today"])
+
+    for d_i in range(2, 11):  # 9 trading days (days 1..9)
+        settle_public_verification_track(
+            st_cd, target_trade_date=f"2026-12-{d_i:02d}", daily_bars_by_code={}, benchmark_closes={"000001": 3400.0},
+            account_cfg=cfg, settings_cfg=settings, market_regime={"regime": "attack", "regime_code": 2}, sentiment_score=65.0,
+        )
+    assert st_cd["buy_paused"] is True
+    assert st_cd["pause_trading_days"] == 9
+
+    settle_public_verification_track(
+        st_cd, target_trade_date="2026-12-11", daily_bars_by_code={}, benchmark_closes={"000001": 3400.0},
+        account_cfg=cfg, settings_cfg=settings, market_regime={"regime": "caution", "regime_code": 1}, sentiment_score=65.0,
+    )
+    assert st_cd["buy_paused"] is True
+    assert st_cd["pause_trading_days"] == 10
+
+    settle_public_verification_track(
+        st_cd, target_trade_date="2026-12-12", daily_bars_by_code={}, benchmark_closes={"000001": 3400.0},
+        account_cfg=cfg, settings_cfg=settings, market_regime={"regime": "attack", "regime_code": 2}, sentiment_score=48.0,
+    )
+    assert st_cd["buy_paused"] is True
+
+    res_resume = settle_public_verification_track(
+        st_cd, target_trade_date="2026-12-13", daily_bars_by_code={}, benchmark_closes={"000001": 3400.0},
+        account_cfg=cfg, settings_cfg=settings, market_regime={"regime": "attack", "regime_code": 2}, sentiment_score=52.0,
+    )
+    assert st_cd["buy_paused"] is False
+    assert st_cd["pause_trading_days"] == 0
+    assert st_cd["resume_events_count"] == 1
+    assert st_cd["peak_unit_nav"] == pytest.approx(0.80, abs=1e-6)
+    assert st_cd["all_time_peak_unit_nav"] == pytest.approx(1.00, abs=1e-6)
+    assert st_cd["global_drawdown_pct"] == pytest.approx(0.20, abs=1e-4)
+    assert any(t["side"] == "RISK_RESUME" for t in res_resume["trades_today"])
+
