@@ -846,7 +846,10 @@ def run_pack_backtest_simulation(
         gross = round_half_up(sellable * exec_px, 2)
         f = calc_sell_fee(gross, fees_cfg)
         net_amt = round_half_up(gross - f["total"], 2)
+        cost_price = round_half_up(float(pos["avg_cost"]), 4)
         pnl = round_half_up(net_amt - pos["avg_cost"] * sellable, 2)
+        entry_cost_total = float(pos.get("entry_cost_total") or round_half_up(cost_price * sellable, 2))
+        ret_pct = round_half_up((pnl / entry_cost_total) * 100.0, 2) if entry_cost_total > 0 else 0.0
         state["cash"] = round_half_up(state["cash"] + net_amt, 2)
         total_fees_paid = round_half_up(total_fees_paid + f["total"], 2)
         trades.append(
@@ -858,10 +861,17 @@ def run_pack_backtest_simulation(
                 "name": _stock_name(code),
                 "shares": sellable,
                 "exec_price": exec_px,
+                "buy_date": str(pos["buy_date"]),
+                "buy_price": round_half_up(float(pos.get("entry_price") or cost_price), 2),
+                "cost_price": cost_price,
                 "gross_amount": gross,
                 "fee_total": f["total"],
                 "net_amount": net_amt,
                 "realized_pnl": pnl,
+                "return_pct": ret_pct,
+                "hold_trading_days": int(pos.get("hold_days", 0)),
+                "had_corporate_action": bool(pos.get("had_corporate_action", False)),
+                "cash_div_received": round_half_up(float(pos.get("cash_div_received", 0.0)), 2),
                 "trigger_source": trigger_src,
                 "reason": sell_reason,
             }
@@ -922,6 +932,10 @@ def run_pack_backtest_simulation(
                     pos["peak_price"] = adj["new_peak_price"]
                 pos["last_close"] = adj["new_last_close"]
                 pos["last_ex_div_date"] = td
+                pos["had_corporate_action"] = True
+                pos["cash_div_received"] = round_half_up(
+                    float(pos.get("cash_div_received", 0.0)) + float(adj["cash_div_total"]), 2
+                )
                 reason_txt = (
                     "除权缺口兜底调整"
                     if adj["is_gap_fallback"]
@@ -1082,6 +1096,10 @@ def run_pack_backtest_simulation(
                         "shares": shares,
                         "sellable_shares": 0,
                         "avg_cost": round_half_up(net_amt / shares, 4),
+                        "entry_price": exec_px,
+                        "entry_cost_total": net_amt,
+                        "had_corporate_action": False,
+                        "cash_div_received": 0.0,
                         "buy_date": td,
                         "hold_days": 0,
                         "last_close": round_half_up(close_p, 2),
@@ -1261,6 +1279,10 @@ def run_pack_backtest_simulation(
                             "shares": shares,
                             "sellable_shares": 0,
                             "avg_cost": round_half_up(net_amt / shares, 4),
+                            "entry_price": exec_px,
+                            "entry_cost_total": net_amt,
+                            "had_corporate_action": False,
+                            "cash_div_received": 0.0,
                             "buy_date": td,
                             "hold_days": 0,
                             "last_close": round_half_up(raw_close, 2),
@@ -1470,12 +1492,42 @@ def run_pack_backtest_simulation(
         "total_fees_paid": total_fees_paid,
         "fee_drag_pct": fee_drag_pct,
     }
+    open_positions: list[dict[str, Any]] = []
+    for pos in state["positions"]:
+        op_code = str(pos["code"])
+        op_shares = int(pos["shares"])
+        op_last_close = round_half_up(float(pos["last_close"]), 2)
+        op_cost_price = round_half_up(float(pos["avg_cost"]), 4)
+        op_entry_cost_total = float(pos.get("entry_cost_total") or round_half_up(op_cost_price * op_shares, 2))
+        op_mtm_val = round_half_up(op_shares * op_last_close, 2)
+        op_unrealized_pnl = round_half_up(op_mtm_val - float(pos["avg_cost"]) * op_shares, 2)
+        op_ret_pct = round_half_up((op_unrealized_pnl / op_entry_cost_total) * 100.0, 2) if op_entry_cost_total > 0 else 0.0
+        open_positions.append(
+            {
+                "code": op_code,
+                "name": _stock_name(op_code),
+                "shares": op_shares,
+                "buy_date": str(pos["buy_date"]),
+                "buy_price": round_half_up(float(pos.get("entry_price") or op_cost_price), 2),
+                "cost_price": op_cost_price,
+                "last_close": op_last_close,
+                "unrealized_pnl": op_unrealized_pnl,
+                "return_pct": op_ret_pct,
+                "hold_trading_days": int(pos.get("hold_days", 0)),
+                "trailing_stage": str(pos.get("trailing_stage", "initial")),
+                "stop_loss": round_half_up(float(pos.get("stop_loss", 0.0)), 2),
+                "had_corporate_action": bool(pos.get("had_corporate_action", False)),
+                "cash_div_received": round_half_up(float(pos.get("cash_div_received", 0.0)), 2),
+            }
+        )
+
     return {
         **summary,
         "summary": summary,
         "daily_signals": daily_signals,
         "trades": trades,
         "nav_curve": nav_curve,
+        "open_positions": open_positions,
     }
 
 

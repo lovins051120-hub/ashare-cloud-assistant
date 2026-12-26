@@ -1228,4 +1228,102 @@ def test_review_fixes_storage_roundtrip_one_word_ld_ma10_and_sparse_pack_strateg
     assert js_out["jsLd"]["trades"] == py_ld["trades"]
 
 
+def test_round_trip_sell_fields_open_positions_and_local_sell_return_pct_parity() -> None:
+    from ashare.backtest.engine import BENCHMARK_TO_BS_CODE, build_effective_account_cfg, run_pack_backtest_simulation
+    from ashare.config import load_settings
+
+    backtest_js_url = (REPO_ROOT / "site" / "js" / "backtest.js").resolve().as_uri()
+    engine_js_url = (REPO_ROOT / "site" / "js" / "engine.js").resolve().as_uri()
+    account_cfg = load_account_config()
+    settings = load_settings()
+
+    days = ["2026-06-01", "2026-06-02", "2026-06-03", "2026-06-04"]
+    pack = {
+        "schema_version": 1,
+        "max_hold_trading_days": 0,
+        "strategy": settings["strategy"],
+        "days": days,
+        "sentiment": [65.0, 65.0, 65.0, 65.0],
+        "market_regime": [2, 2, 2, 2],
+        "benchmarks": {bc: [3000.0, 3010.0, 3020.0, 3030.0] for bc in BENCHMARK_TO_BS_CODE},
+        "stocks": {"600200": "除权测试股", "600201": "尾日开仓股"},
+        "daily_candidates": [
+            [["600200", 88.0, 19.8, 20.30, 19.00, 0.0]],
+            [],
+            [],
+            [["600201", 86.0, 9.9, 10.20, 9.50, 0.0]],
+        ],
+        "bars": {
+            "600200": [
+                [0, 19.90, 20.10, 19.85, 20.00, 19.80, 19.60, 1],
+                [1, 13.50, 14.20, 13.40, 14.00, 12.67, 13.20, 1],
+                [2, 14.00, 14.05, 13.70, 13.80, 14.00, 14.10, 1],
+                [3, 13.80, 13.90, 13.60, 13.75, 13.80, 14.00, 1],
+            ],
+            "600201": [
+                [3, 10.00, 10.10, 9.90, 10.00, 9.95, 9.80, 1],
+            ],
+        },
+        "dividends": {
+            "600200": [[1, 1.00, 0.5]],
+        },
+    }
+    eff_cfg = build_effective_account_cfg(account_cfg, max_positions=1)
+    py_res = run_pack_backtest_simulation(
+        pack, initial_capital=20000.0, entry_mode="close_t", account_cfg=eff_cfg, settings_cfg=settings
+    )
+
+    js_out = _run_node(
+        f"""
+        import * as bt from {json.dumps(backtest_js_url)};
+        import * as eng from {json.dumps(engine_js_url)};
+        const inp = JSON.parse(await new Response(process.stdin).text());
+        const jsRes = bt.runBacktestFromPack(inp.pack, {{
+          initialCapital: 20000.0,
+          entryMode: "close_t",
+          userSettings: {{ maxPositions: 1, commissionRate: 0.0005, commissionMin: 5.0 }},
+          accountDefaults: inp.account_cfg,
+        }});
+        const fees = eng.buildEffectiveAccountCfg({{ commissionRate: 0.0005, commissionMin: 5.0 }}, inp.account_cfg).fees;
+        let acct = eng.initLocalAccount(20000.0, "2026-06-01");
+        acct = eng.applyManualBuy(acct, {{ code: "600519", name: "测试A", shares: 500, price: 20.00, buyDate: "2026-06-01" }}, fees);
+        const manualSold = eng.applyManualSell(acct, {{ code: "600519", price: 22.00, sellDate: "2026-06-02" }}, fees);
+
+        let acct2 = eng.initLocalAccount(20000.0, "2026-06-01");
+        acct2 = eng.applyManualBuy(acct2, {{ code: "600519", name: "测试A", shares: 500, price: 20.00, stopLoss: 19.00, buyDate: "2026-06-01" }}, fees);
+        acct2.positions[0].sellableShares = 500;
+        const eodSold = eng.settleLocalAccountDay(acct2, {{
+          trade_date: "2026-06-02",
+          sentiment_score: 55,
+          market_regime: {{ regime: "attack", above_count: 3, total_count: 4 }},
+          benchmarks: {{ "000001": 3000 }},
+          quotes_by_code: {{ "600519": {{ open: 19.50, high: 19.60, low: 18.80, close: 18.90, prev_close: 20.00, ma10: 19.80, suspended: false }} }},
+        }}, {{ tradeDate: "2026-06-02", feesCfg: fees, maxPositions: 1 }});
+
+        console.log(JSON.stringify({{
+          jsRes,
+          manualSellTrade: manualSold.trades[0],
+          eodSellTrade: eodSold.account.trades[0],
+        }}));
+        """,
+        {"pack": pack, "account_cfg": account_cfg},
+    )
+
+    assert js_out["jsRes"]["ok"] is True
+    assert js_out["jsRes"]["trades"] == py_res["trades"]
+    assert js_out["jsRes"]["openPositions"] == py_res["open_positions"]
+    assert len(js_out["jsRes"]["openPositions"]) == 1
+
+    ms = js_out["manualSellTrade"]
+    assert ms["side"] == "SELL"
+    assert ms["costPrice"] > 20.0
+    assert ms["returnPct"] > 9.0
+
+    es = js_out["eodSellTrade"]
+    assert es["side"] == "SELL"
+    assert es["costPrice"] > 20.0
+    assert es["returnPct"] < -4.0
+
+
+
 

@@ -1083,7 +1083,10 @@ export function applyManualSell(account, params, feesCfg) {
   const gross = roundHalfUp(shares * price, 2);
   const fees = calcSellFee(gross, feesCfg);
   const net = roundHalfUp(gross - fees.total, 2);
-  const pnl = roundHalfUp(net - Number(pos.avgCost) * shares, 2);
+  const costPrice = roundHalfUp(Number(pos.avgCost), 4);
+  const costBasis = Number(pos.avgCost) * shares;
+  const pnl = roundHalfUp(net - costBasis, 2);
+  const returnPct = costBasis > 0 ? roundHalfUp((pnl / costBasis) * 100, 2) : 0;
 
   next.cash = roundHalfUp(Number(next.cash) + net, 2);
   next.positions.splice(idx, 1);
@@ -1096,11 +1099,13 @@ export function applyManualSell(account, params, feesCfg) {
     name: pos.name,
     shares,
     execPrice: price,
+    costPrice,
     commission: fees.commission,
     transferFee: fees.transfer_fee,
     stampDuty: fees.stamp_duty,
     netAmount: net,
     realizedPnl: pnl,
+    returnPct,
     triggerSource: params.triggerSource || "manual",
     reason: String(params.reason || "手动确认卖出"),
   });
@@ -1398,7 +1403,10 @@ export function settleLocalAccountDay(
       const gross = roundHalfUp(sellShares * execPrice, 2);
       const fees = calcSellFee(gross, feesCfg);
       const net = roundHalfUp(gross - fees.total, 2);
-      const pnl = roundHalfUp(net - pos.avgCost * sellShares, 2);
+      const costPrice = roundHalfUp(Number(pos.avgCost), 4);
+      const costBasis = Number(pos.avgCost) * sellShares;
+      const pnl = roundHalfUp(net - costBasis, 2);
+      const returnPct = costBasis > 0 ? roundHalfUp((pnl / costBasis) * 100, 2) : 0;
 
       next.cash = roundHalfUp(next.cash + net, 2);
       next.trades.unshift({
@@ -1409,11 +1417,13 @@ export function settleLocalAccountDay(
         name: pos.name,
         shares: sellShares,
         execPrice,
+        costPrice,
         commission: fees.commission,
         transferFee: fees.transfer_fee,
         stampDuty: fees.stamp_duty,
         netAmount: net,
         realizedPnl: pnl,
+        returnPct,
         triggerSource,
         reason,
       });

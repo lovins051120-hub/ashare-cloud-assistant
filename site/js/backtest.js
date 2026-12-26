@@ -422,7 +422,10 @@ export function runBacktestFromPack(
     const gross = roundHalfUp(sellable * execPx, 2);
     const f = calcSellFee(gross, feesCfg);
     const netAmt = roundHalfUp(gross - f.total, 2);
+    const costPrice = roundHalfUp(Number(pos.avg_cost), 4);
     const pnl = roundHalfUp(netAmt - pos.avg_cost * sellable, 2);
+    const entryCostTotal = Number(pos.entry_cost_total || roundHalfUp(costPrice * sellable, 2));
+    const retPct = entryCostTotal > 0 ? roundHalfUp((pnl / entryCostTotal) * 100.0, 2) : 0.0;
     state.cash = roundHalfUp(state.cash + netAmt, 2);
     totalFeesPaid = roundHalfUp(totalFeesPaid + f.total, 2);
     trades.push({
@@ -433,10 +436,17 @@ export function runBacktestFromPack(
       name: stockName(code),
       shares: sellable,
       exec_price: execPx,
+      buy_date: String(pos.buy_date),
+      buy_price: roundHalfUp(Number(pos.entry_price || costPrice), 2),
+      cost_price: costPrice,
       gross_amount: gross,
       fee_total: f.total,
       net_amount: netAmt,
       realized_pnl: pnl,
+      return_pct: retPct,
+      hold_trading_days: Number(pos.hold_days || 0),
+      had_corporate_action: Boolean(pos.had_corporate_action),
+      cash_div_received: roundHalfUp(Number(pos.cash_div_received || 0.0), 2),
       trigger_source: triggerSrc,
       reason: sellReason,
     });
@@ -498,6 +508,8 @@ export function runBacktestFromPack(
         if (adj.newPeakPrice > 0) pos.peak_price = adj.newPeakPrice;
         pos.last_close = adj.newLastClose;
         pos.last_ex_div_date = td;
+        pos.had_corporate_action = true;
+        pos.cash_div_received = roundHalfUp(Number(pos.cash_div_received || 0.0) + Number(adj.cashDivTotal || 0.0), 2);
         const reasonTxt = adj.isGapFallback
           ? "除权缺口兜底调整"
           : `除权调整 派${adj.cashPerShare.toFixed(4)}元/股 送转${adj.stockPerShare.toFixed(4)}股/股`;
@@ -651,6 +663,10 @@ export function runBacktestFromPack(
           shares,
           sellable_shares: 0,
           avg_cost: roundHalfUp(netAmt / shares, 4),
+          entry_price: execPx,
+          entry_cost_total: netAmt,
+          had_corporate_action: false,
+          cash_div_received: 0.0,
           buy_date: td,
           hold_days: 0,
           last_close: roundHalfUp(closeP, 2),
@@ -829,6 +845,10 @@ export function runBacktestFromPack(
             shares,
             sellable_shares: 0,
             avg_cost: roundHalfUp(netAmt / shares, 4),
+            entry_price: execPx,
+            entry_cost_total: netAmt,
+            had_corporate_action: false,
+            cash_div_received: 0.0,
             buy_date: td,
             hold_days: 0,
             last_close: roundHalfUp(rawClose, 2),
@@ -1040,5 +1060,32 @@ export function runBacktestFromPack(
     fee_drag_pct: feeDragPct,
   };
 
-  return { ok: true, error: "", summary, navHistory, trades };
+  const openPositions = state.positions.map(pos => {
+    const opCode = String(pos.code);
+    const opShares = Number(pos.shares);
+    const opLastClose = roundHalfUp(Number(pos.last_close), 2);
+    const opCostPrice = roundHalfUp(Number(pos.avg_cost), 4);
+    const opEntryCostTotal = Number(pos.entry_cost_total || roundHalfUp(opCostPrice * opShares, 2));
+    const opMtmVal = roundHalfUp(opShares * opLastClose, 2);
+    const opUnrealizedPnl = roundHalfUp(opMtmVal - Number(pos.avg_cost) * opShares, 2);
+    const opRetPct = opEntryCostTotal > 0 ? roundHalfUp((opUnrealizedPnl / opEntryCostTotal) * 100.0, 2) : 0.0;
+    return {
+      code: opCode,
+      name: stockName(opCode),
+      shares: opShares,
+      buy_date: String(pos.buy_date),
+      buy_price: roundHalfUp(Number(pos.entry_price || opCostPrice), 2),
+      cost_price: opCostPrice,
+      last_close: opLastClose,
+      unrealized_pnl: opUnrealizedPnl,
+      return_pct: opRetPct,
+      hold_trading_days: Number(pos.hold_days || 0),
+      trailing_stage: String(pos.trailing_stage || "initial"),
+      stop_loss: roundHalfUp(Number(pos.stop_loss || 0.0), 2),
+      had_corporate_action: Boolean(pos.had_corporate_action),
+      cash_div_received: roundHalfUp(Number(pos.cash_div_received || 0.0), 2),
+    };
+  });
+
+  return { ok: true, error: "", summary, navHistory, trades, openPositions };
 }

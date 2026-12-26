@@ -717,3 +717,76 @@ def test_backtest_regime_trailing_no_lookahead_ma10_carry_over_and_drawdown_mode
     assert r_of["summary"]["pause_events_count"] == 0
     assert any(t["side"] == "BUY" and t["code"] == "600102" and t["trade_date"] == dd_days[5] for t in r_of["trades"])
 
+
+def test_round_trip_sell_return_pct_corporate_action_and_open_positions() -> None:
+    from ashare.backtest.engine import run_pack_backtest_simulation
+    from ashare.engine.screener import round_half_up
+
+    days = ["2026-06-01", "2026-06-02", "2026-06-03", "2026-06-04"]
+    pack = {
+        "schema_version": 1,
+        "max_hold_trading_days": 0,
+        "strategy": load_settings()["strategy"],
+        "days": days,
+        "sentiment": [65.0, 65.0, 65.0, 65.0],
+        "market_regime": [2, 2, 2, 2],
+        "benchmarks": {bc: [3000.0, 3010.0, 3020.0, 3030.0] for bc in BENCHMARK_TO_BS_CODE},
+        "stocks": {"600200": "除权测试股", "600201": "尾日开仓股"},
+        "daily_candidates": [
+            [["600200", 88.0, 19.8, 20.30, 19.00, 0.0]],
+            [],
+            [],
+            [["600201", 86.0, 9.9, 10.20, 9.50, 0.0]],
+        ],
+        "bars": {
+            "600200": [
+                # Day 0: buy at close 20.00 (+0.1% slip -> 20.02)
+                [0, 19.90, 20.10, 19.85, 20.00, 19.80, 19.60, 1],
+                # Day 1: ex-dividend (1.00 cash + 0.5 stock split -> pre_close 12.67), rallies to 14.00
+                [1, 13.50, 14.20, 13.40, 14.00, 12.67, 13.20, 1],
+                # Day 2: dips below MA10 (14.10) at close 13.80 -> exits at close with profit!
+                [2, 14.00, 14.05, 13.70, 13.80, 14.00, 14.10, 1],
+                [3, 13.80, 13.90, 13.60, 13.75, 13.80, 14.00, 1],
+            ],
+            "600201": [
+                [3, 10.00, 10.10, 9.90, 10.00, 9.95, 9.80, 1],
+            ],
+        },
+        "dividends": {
+            "600200": [[1, 1.00, 0.5]],
+        },
+    }
+    cfg_1 = dict(load_account_config(), max_positions=1)
+    res = run_pack_backtest_simulation(pack, initial_capital=20000.0, entry_mode="close_t", account_cfg=cfg_1)
+
+    buy_trades = [t for t in res["trades"] if t["side"] == "BUY" and t["code"] == "600200"]
+    sell_trades = [t for t in res["trades"] if t["side"] == "SELL" and t["code"] == "600200"]
+    assert len(buy_trades) == 1 and len(sell_trades) == 1
+    bt0 = buy_trades[0]
+    st0 = sell_trades[0]
+
+    assert st0["buy_date"] == "2026-06-01"
+    assert st0["buy_price"] == bt0["exec_price"]
+    assert st0["cost_price"] < bt0["exec_price"]
+    assert st0["had_corporate_action"] is True
+    assert st0["cash_div_received"] == round_half_up(bt0["shares"] * 1.00, 2)
+    assert st0["hold_trading_days"] == 2
+    # Denominator MUST be original entry_cost_total (bt0["net_amount"]), NOT shrunk post-dividend basis
+    expected_ret = round_half_up((st0["realized_pnl"] / bt0["net_amount"]) * 100.0, 2)
+    assert st0["return_pct"] == expected_ret
+    assert st0["return_pct"] > 0
+
+    # Day 3 bought 600201 and remained open -> open_positions populated with hold_trading_days == 0
+    assert "open_positions" in res
+    assert len(res["open_positions"]) == 1
+    op = res["open_positions"][0]
+    assert op["code"] == "600201"
+    assert op["name"] == "尾日开仓股"
+    assert op["buy_date"] == "2026-06-04"
+    assert op["hold_trading_days"] == 0
+    assert op["had_corporate_action"] is False
+    assert op["last_close"] == 10.00
+    assert isinstance(op["unrealized_pnl"], float)
+    assert isinstance(op["return_pct"], float)
+
+
