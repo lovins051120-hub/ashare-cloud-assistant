@@ -107,22 +107,27 @@ def _verify_shards_parity(
     merged = merge_monthly_shards(index_obj, shards)
     for cap in SANITY_CAPITALS:
         for mode in ("close_t", "open_t1"):
-            r_unsharded = run_pack_backtest_simulation(
-                full_pack,
-                initial_capital=cap,
-                entry_mode=mode,
-                account_cfg=account_cfg,
-                settings_cfg=settings,
-            )
-            r_merged = run_pack_backtest_simulation(
-                merged,
-                initial_capital=cap,
-                entry_mode=mode,
-                account_cfg=account_cfg,
-                settings_cfg=settings,
-            )
-            if r_merged["summary"] != r_unsharded["summary"] or r_merged["trades"] != r_unsharded["trades"]:
-                raise RuntimeError(f"分片自检对拍不一致 (capital={cap}, mode={mode})")
+            for dmode in ("cooldown", "lock", "off"):
+                if cap != 20000.0 and dmode != "cooldown":
+                    continue
+                r_unsharded = run_pack_backtest_simulation(
+                    full_pack,
+                    initial_capital=cap,
+                    entry_mode=mode,
+                    drawdown_mode=dmode,
+                    account_cfg=account_cfg,
+                    settings_cfg=settings,
+                )
+                r_merged = run_pack_backtest_simulation(
+                    merged,
+                    initial_capital=cap,
+                    entry_mode=mode,
+                    drawdown_mode=dmode,
+                    account_cfg=account_cfg,
+                    settings_cfg=settings,
+                )
+                if r_merged["summary"] != r_unsharded["summary"] or r_merged["trades"] != r_unsharded["trades"]:
+                    raise RuntimeError(f"分片自检对拍不一致 (capital={cap}, mode={mode}, dmode={dmode})")
 
     # Verify zero banned AI clichés in metadata/index
     assert_no_ai_cliches(json.dumps(index_obj, ensure_ascii=False))

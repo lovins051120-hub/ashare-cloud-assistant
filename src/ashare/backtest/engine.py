@@ -27,13 +27,18 @@ from typing import Any, Mapping
 from ashare.calendar import TradingCalendar
 from ashare.config import DATA_DIR, load_account_config, load_settings
 from ashare.engine.screener import (
+    MARKET_REGIME_INDICES,
     calc_buy_fee,
     calc_min_economic_amount,
     calc_sell_fee,
     calc_single_order_size,
     calc_trade_levels,
+    classify_stop_exit,
+    compute_market_regime,
+    resolve_effective_max_positions,
     roundtrip_fee_pct,
     score_stock_5dim,
+    update_trailing_stop,
 )
 from ashare.engine.sentiment import clamp
 from ashare.sources.market import calc_limit_prices, is_main_board_stock, round_half_up
@@ -298,6 +303,49 @@ def _listed_days_for_backtest(
     return len(code_dates_upto_t)
 
 
+def _regime_code_to_str(code: int) -> str:
+    if int(code) >= 2:
+        return "attack"
+    if int(code) == 1:
+        return "caution"
+    return "bear"
+
+
+def _compute_fallback_pack_regimes(
+    days_len: int,
+    benchmarks: Mapping[str, list[float]],
+    *,
+    attack_min_above: int = 2,
+) -> list[int]:
+    """Backward-compatible fallback when a synthetic pack omits precomputed market_regime."""
+    out: list[int] = []
+    for i in range(days_len):
+        if i < 4:
+            out.append(2)
+            continue
+        win = 20 if i >= 19 else 5
+        above = 0
+        total = 0
+        for bc in MARKET_REGIME_INDICES:
+            arr = benchmarks.get(bc) or []
+            if i < len(arr):
+                seg = [float(x) for x in arr[i - win + 1 : i + 1] if float(x) > 0]
+                if len(seg) == win:
+                    ma = round_half_up(sum(seg) / win, 4)
+                    if seg[-1] > ma:
+                        above += 1
+                    total += 1
+        if total == 0:
+            out.append(2)
+        elif above >= attack_min_above:
+            out.append(2)
+        elif above == 1:
+            out.append(1)
+        else:
+            out.append(0)
+    return out
+
+
 def extract_backtest_pack(
     dataset: BacktestDataset,
     *,
@@ -307,12 +355,13 @@ def extract_backtest_pack(
     settings_cfg: Mapping[str, Any] | None = None,
     account_cfg: Mapping[str, Any] | None = None,
     cal: TradingCalendar | None = None,
-    max_hold_trading_days: int = 10,
+    max_hold_trading_days: int | None = None,
     extra_codes: set[str] | None = None,
 ) -> dict[str, Any]:
     """Strictly causal capital-agnostic feature extractor producing the unified in-memory backtest pack.
 
     - Keeps ALL qualifying Main-Board candidates per day (no arbitrary Top-40 truncation).
+    - Precomputes exact 4-index MA20 market_regime across warmup+sim_days.
     - Preserves 4-decimal precision for raw_ma5_equiv and raw_ma10_equiv.
     - Keeps full bars from first appearance (or day 0 for extra_codes) through end_date.
     """
@@ -322,6 +371,11 @@ def extract_backtest_pack(
     filters_cfg = settings.get("filters") or {}
     strategy_cfg = settings.get("strategy") or {}
 
+    eff_pack_max_hold = (
+        int(strategy_cfg.get("max_hold_trading_days", 0))
+        if max_hold_trading_days is None
+        else int(max_hold_trading_days)
+    )
     st_change_date = str(rules_cfg.get("st_limit_change_date") or "2026-07-06")
     min_listed_days = int(filters_cfg.get("min_listed_trading_days", 60))
     min_turnover_5d = float(filters_cfg.get("min_avg_turnover_5d_yuan", 1e8))
@@ -329,6 +383,8 @@ def extract_backtest_pack(
     sent_min = float(strategy_cfg.get("sentiment_buy_min", 45))
     sent_max = float(strategy_cfg.get("sentiment_buy_max", 82))
     min_stock_score = float(strategy_cfg.get("min_stock_score", 72))
+    regime_indices = list(strategy_cfg.get("market_regime_indices") or MARKET_REGIME_INDICES)
+    attack_min_above = int(strategy_cfg.get("market_regime_attack_min_above", 2))
 
     all_days = sorted(d for d in dataset.trading_days if d <= end_date)
     sim_days = [d for d in all_days if start_date <= d <= end_date]
@@ -348,8 +404,10 @@ def extract_backtest_pack(
     prev_lbc: dict[str, int] = {}
     daily_turnover_hist: list[float] = []
     score_bench_dates_seen: list[str] = []
+    idx_close_hist: dict[str, list[float]] = {bc: [] for bc in regime_indices}
 
     sentiments: list[float] = []
+    market_regimes_out: list[int] = []
     benchmarks_out: dict[str, list[float]] = {bc: [] for bc in BENCHMARK_CODES}
     last_bench_close: dict[str, float] = {bc: 0.0 for bc in BENCHMARK_CODES}
     daily_candidates_out: list[list[list[Any]]] = []
@@ -427,10 +485,35 @@ def extract_backtest_pack(
             if b_cl > 0:
                 last_bench_close[bc] = round_half_up(b_cl, 2)
 
+        # Causal 4-index MA20 regime (uses strictly prior 19 closes + Day td close)
+        ma_inputs: dict[str, dict[str, Any]] = {}
+        short_above = 0
+        short_total = 0
+        for bc in regime_indices:
+            cur_bc = last_bench_close.get(bc, 0.0)
+            hist_bc = idx_close_hist[bc]
+            if len(hist_bc) >= 19 and cur_bc > 0:
+                ma_inputs[bc] = {"prior_closes": hist_bc[-19:], "current_close": cur_bc}
+            elif len(hist_bc) >= 4 and cur_bc > 0:
+                ma5_b = round_half_up((sum(hist_bc[-4:]) + cur_bc) / 5.0, 4)
+                if cur_bc > ma5_b:
+                    short_above += 1
+                short_total += 1
+            if cur_bc > 0:
+                hist_bc.append(cur_bc)
+
+        if ma_inputs:
+            regime_code_td = int(compute_market_regime(ma_inputs, attack_min_above=attack_min_above)["regime_code"])
+        elif short_total > 0:
+            regime_code_td = 2 if short_above >= attack_min_above else (1 if short_above == 1 else 0)
+        else:
+            regime_code_td = 2
+
         if td < start_date:
             continue
 
         sentiments.append(sentiment_score)
+        market_regimes_out.append(regime_code_td)
         for bc in BENCHMARK_CODES:
             benchmarks_out[bc].append(last_bench_close[bc])
 
@@ -600,18 +683,28 @@ def extract_backtest_pack(
         "start_date": sim_days[0],
         "end_date": sim_days[-1],
         "score_benchmark": eff_score_bench_code,
-        "max_hold_trading_days": int(max_hold_trading_days),
+        "max_hold_trading_days": int(eff_pack_max_hold),
         "strategy": {
             "sentiment_buy_min": sent_min,
             "sentiment_buy_max": sent_max,
             "min_stock_score": min_stock_score,
             "stop_loss_min_pct": float(strategy_cfg.get("stop_loss_min_pct", 0.03)),
-            "stop_loss_max_pct": float(strategy_cfg.get("stop_loss_max_pct", 0.07)),
-            "take_profit_pct": float(strategy_cfg.get("take_profit_pct", 0.08)),
+            "stop_loss_max_pct": float(strategy_cfg.get("stop_loss_max_pct", 0.06)),
+            "take_profit_mode": str(strategy_cfg.get("take_profit_mode", "trailing")),
+            "take_profit_pct": float(strategy_cfg.get("take_profit_pct", 0.0)),
+            "breakeven_trigger_pct": float(strategy_cfg.get("breakeven_trigger_pct", 0.06)),
+            "breakeven_buffer_pct": float(strategy_cfg.get("breakeven_buffer_pct", 0.002)),
+            "trailing_tier1_trigger_pct": float(strategy_cfg.get("trailing_tier1_trigger_pct", 0.10)),
+            "trailing_tier1_drawdown_pct": float(strategy_cfg.get("trailing_tier1_drawdown_pct", 0.07)),
+            "trailing_tier1_min_lock_pct": float(strategy_cfg.get("trailing_tier1_min_lock_pct", 0.02)),
+            "trailing_tier2_trigger_pct": float(strategy_cfg.get("trailing_tier2_trigger_pct", 0.20)),
+            "trailing_tier2_drawdown_pct": float(strategy_cfg.get("trailing_tier2_drawdown_pct", 0.06)),
+            "ma10_exit_enabled": bool(strategy_cfg.get("ma10_exit_enabled", True)),
             "st_limit_change_date": st_change_date,
         },
         "days": sim_days,
         "sentiment": sentiments,
+        "market_regime": market_regimes_out,
         "benchmarks": benchmarks_out,
         "stocks": stocks_out,
         "daily_candidates": daily_candidates_out,
@@ -628,6 +721,7 @@ def run_pack_backtest_simulation(
     initial_capital: float,
     benchmark_code: str = "000001",
     entry_mode: str = "close_t",
+    drawdown_mode: str = "cooldown",
     account_cfg: Mapping[str, Any] | None = None,
     settings_cfg: Mapping[str, Any] | None = None,
     max_hold_trading_days: int | None = None,
@@ -636,16 +730,20 @@ def run_pack_backtest_simulation(
 
     Strictly two-phase causal per trading day:
       Phase A (09:30 Open): T+1 unlock & hold_days -> corporate actions -> open exits -> open_t1 buys -> clear pending_t1_buys
-      Phase B (Intraday & Close): intraday/close exits -> close_t buys (or open_t1 queue) -> EOD mark-to-market & drawdown gate
+      Phase B (Intraday & Close): intraday/close exits -> close_t buys (or open_t1 queue) -> EOD trailing ratchet -> EOD NAV & cooldown state machine
     """
     if entry_mode not in ("close_t", "open_t1"):
         raise ValueError(f"Unsupported entry_mode: {entry_mode}")
+    if drawdown_mode not in ("cooldown", "lock", "off"):
+        raise ValueError(f"Unsupported drawdown_mode: {drawdown_mode}")
     if initial_capital <= 0:
         raise ValueError("initial_capital 必须大于 0")
 
-    pack_max_hold = int(pack.get("max_hold_trading_days", 10))
+    pack_max_hold = int(pack.get("max_hold_trading_days", 0))
     eff_max_hold = pack_max_hold if max_hold_trading_days is None else int(max_hold_trading_days)
-    if eff_max_hold <= 0 or eff_max_hold > pack_max_hold:
+    if eff_max_hold < 0:
+        raise ValueError(f"max_hold_trading_days ({eff_max_hold}) 不能为负数")
+    if pack_max_hold > 0 and (eff_max_hold == 0 or eff_max_hold > pack_max_hold):
         raise ValueError(f"max_hold_trading_days ({eff_max_hold}) 必须在 [1, {pack_max_hold}] 范围内")
 
     days: list[str] = list(pack.get("days") or [])
@@ -662,7 +760,20 @@ def run_pack_backtest_simulation(
     settings = settings_cfg if settings_cfg is not None else load_settings()
     pack_strategy = dict(pack.get("strategy") or {})
     strategy_cfg = dict(settings.get("strategy") or {})
-    for k in ("stop_loss_min_pct", "stop_loss_max_pct", "take_profit_pct"):
+    for k in (
+        "stop_loss_min_pct",
+        "stop_loss_max_pct",
+        "take_profit_mode",
+        "take_profit_pct",
+        "breakeven_trigger_pct",
+        "breakeven_buffer_pct",
+        "trailing_tier1_trigger_pct",
+        "trailing_tier1_drawdown_pct",
+        "trailing_tier1_min_lock_pct",
+        "trailing_tier2_trigger_pct",
+        "trailing_tier2_drawdown_pct",
+        "ma10_exit_enabled",
+    ):
         if k in pack_strategy:
             strategy_cfg[k] = pack_strategy[k]
 
@@ -673,11 +784,20 @@ def run_pack_backtest_simulation(
     f_max = float(fees_cfg["max_roundtrip_fee_pct"])
     max_positions = int(cfg.get("max_positions", 2))
     max_dd_pct = float(risk_cfg.get("max_drawdown_pause_pct", 0.15))
+    cooldown_days = int(risk_cfg.get("cooldown_trading_days", 10))
+    resume_min_sent = float(risk_cfg.get("resume_min_sentiment", 50.0))
+    resume_req_attack = bool(risk_cfg.get("resume_require_attack_regime", True))
+    ma10_exit_enabled = bool(strategy_cfg.get("ma10_exit_enabled", True))
     st_change_date = str(pack_strategy.get("st_limit_change_date") or rules_cfg.get("st_limit_change_date") or "2026-07-06")
     a_min = calc_min_economic_amount(fees_cfg)
 
     sentiments: list[float] = list(pack.get("sentiment") or [])
     benchmarks: Mapping[str, list[float]] = pack.get("benchmarks") or {}
+    raw_regimes = pack.get("market_regime")
+    if isinstance(raw_regimes, list) and len(raw_regimes) == len(days):
+        regime_codes = [int(x) for x in raw_regimes]
+    else:
+        regime_codes = _compute_fallback_pack_regimes(len(days), benchmarks)
     stocks_map: Mapping[str, str] = pack.get("stocks") or {}
     daily_candidates_all: list[list[list[Any]]] = list(pack.get("daily_candidates") or [])
 
@@ -695,11 +815,16 @@ def run_pack_backtest_simulation(
         "total_shares_units": round_half_up(initial_capital, 2),
         "unit_nav_exact": 1.0,
         "peak_unit_nav_exact": 1.0,
+        "all_time_peak_unit_nav_exact": 1.0,
         "current_drawdown_ratio": 0.0,
         "buy_paused": False,
+        "pause_trading_days": 0,
+        "pause_events_count": 0,
+        "resume_events_count": 0,
         "positions": [],
     }
     pending_t1_buys: list[dict[str, Any]] = []
+    pending_t1_regime = "bear"
     trades: list[dict[str, Any]] = []
     nav_curve: list[dict[str, Any]] = []
     daily_signals: dict[str, list[str]] = {}
@@ -745,6 +870,8 @@ def run_pack_backtest_simulation(
     for day_idx in sim_indices:
         td = days[day_idx]
         sentiment_score = float(sentiments[day_idx]) if day_idx < len(sentiments) else 50.0
+        regime_code_today = regime_codes[day_idx] if day_idx < len(regime_codes) else 2
+        regime_today = _regime_code_to_str(regime_code_today)
 
         # Anchor benchmarks on first valid close > 0
         for bc in BENCHMARK_CODES:
@@ -780,6 +907,7 @@ def run_pack_backtest_simulation(
                 prev_close=pc,
                 stop_loss=float(pos["stop_loss"]),
                 take_profit=float(pos["take_profit"]),
+                peak_price=float(pos.get("peak_price") or 0.0),
                 div_event=div_ev,
             )
             if adj is not None:
@@ -790,6 +918,8 @@ def run_pack_backtest_simulation(
                 pos["avg_cost"] = adj["new_avg_cost"]
                 pos["stop_loss"] = adj["new_stop_loss"]
                 pos["take_profit"] = adj["new_take_profit"]
+                if adj["new_peak_price"] > 0:
+                    pos["peak_price"] = adj["new_peak_price"]
                 pos["last_close"] = adj["new_last_close"]
                 pos["last_ex_div_date"] = td
                 reason_txt = (
@@ -845,7 +975,8 @@ def run_pack_backtest_simulation(
                     _record_sell(pos, td, open_p, ld, lu, "rollover_sell", pos.get("rollover_reason") or "跌停顺延开盘卖出")
                     sold_at_open = True
                 elif pos["stop_loss"] > 0 and open_p <= pos["stop_loss"]:
-                    _record_sell(pos, td, open_p, ld, lu, "stop_loss", "跳空低开止损")
+                    trig_src, stop_why = classify_stop_exit(str(pos.get("trailing_stage") or "initial"), is_gap_open=True)
+                    _record_sell(pos, td, open_p, ld, lu, trig_src, stop_why)
                     sold_at_open = True
                 elif pos["take_profit"] > 0 and open_p >= pos["take_profit"]:
                     _record_sell(pos, td, open_p, ld, lu, "take_profit", "高开止盈")
@@ -855,7 +986,7 @@ def run_pack_backtest_simulation(
                 after_open_positions.append(pos)
         state["positions"] = after_open_positions
 
-        # A4. Execute open_t1 buys strictly using 09:30 open equity & cash (zero intraday lookahead!)
+        # A4. Execute open_t1 buys strictly using 09:30 open equity, open live_cycle_dd & Day-T queued regime!
         if entry_mode == "open_t1" and pending_t1_buys and not state["buy_paused"]:
             open_mv = 0.0
             for p in state["positions"]:
@@ -863,9 +994,21 @@ def run_pack_backtest_simulation(
                 p_val = float(pb[1]) if (pb is not None and (int(pb[7]) & 1) and float(pb[1]) > 0) else float(p["last_close"])
                 open_mv += int(p["shares"]) * p_val
             cur_eq_open = round_half_up(state["cash"] + open_mv, 2)
+            open_nav_exact = cur_eq_open / state["total_shares_units"]
+            eff_open_peak = max(state["peak_unit_nav_exact"], open_nav_exact)
+            open_cycle_dd = max(0.0, (eff_open_peak - open_nav_exact) / eff_open_peak) if eff_open_peak > 0 else 0.0
+            reg_open = resolve_effective_max_positions(
+                base_max_positions=max_positions,
+                regime=pending_t1_regime,
+                live_cycle_dd=open_cycle_dd,
+                buy_paused=bool(state["buy_paused"]),
+                drawdown_mode=drawdown_mode,
+                risk_cfg=risk_cfg,
+            )
+            eff_max_open = int(reg_open["effective_max_positions"])
 
             for order in pending_t1_buys:
-                if len(state["positions"]) >= max_positions:
+                if len(state["positions"]) >= eff_max_open:
                     break
                 code = str(order["code"])
                 if any(p["code"] == code for p in state["positions"]):
@@ -902,7 +1045,7 @@ def run_pack_backtest_simulation(
                 if adj_max_buy > 0 and open_p > adj_max_buy + 1e-6:
                     continue
 
-                slots_left_open = max_positions - len(state["positions"])
+                slots_left_open = eff_max_open - len(state["positions"])
                 sizing = calc_single_order_size(
                     open_p,
                     remaining_cash=state["cash"],
@@ -942,6 +1085,9 @@ def run_pack_backtest_simulation(
                         "buy_date": td,
                         "hold_days": 0,
                         "last_close": round_half_up(close_p, 2),
+                        "peak_price": round_half_up(exec_px, 2),
+                        "trailing_stage": "initial",
+                        "entry_is_open_t1_today": True,
                         "stop_loss": lv["stop_loss"],
                         "take_profit": lv["take_profit"],
                         "pending_sell_rollover": False,
@@ -971,12 +1117,14 @@ def run_pack_backtest_simulation(
 
         # A5. Unconditionally clear pending_t1_buys at end of Opening Phase (even when buy_paused!)
         pending_t1_buys = []
+        pending_t1_regime = "bear"
 
         # =====================================================================
-        # PHASE B (INTRADAY & CLOSE): Intraday/Close Exits -> close_t Buys / open_t1 Queue -> EOD NAV
+        # PHASE B (INTRADAY & CLOSE): Intraday/Close Exits -> close_t Buys / open_t1 Queue -> EOD Trailing & NAV
         # =====================================================================
         # B1. Intraday & close exits on sellable holdings (bought BEFORE today) + update last_close
         remaining_positions: list[dict[str, Any]] = []
+        eod_high_close_by_code: dict[str, tuple[float, float]] = {}
         for pos in state["positions"]:
             code = pos["code"]
             bar = (bars_idx.get(code) or {}).get(day_idx)
@@ -1005,45 +1153,60 @@ def run_pack_backtest_simulation(
             if sellable > 0 and not one_word_ld:
                 if pos["stop_loss"] > 0 and low_p <= pos["stop_loss"]:
                     raw_sell_px = pos["stop_loss"]
-                    trigger_src = "stop_loss"
-                    sell_reason = "盘中触及止损"
+                    trigger_src, sell_reason = classify_stop_exit(str(pos.get("trailing_stage") or "initial"), is_gap_open=False)
                 elif pos["take_profit"] > 0 and high_p >= pos["take_profit"]:
                     raw_sell_px = pos["take_profit"]
                     trigger_src = "take_profit"
                     sell_reason = "盘中达到止盈"
-                elif (raw_ma10_equiv > 0 and close_p < raw_ma10_equiv) or int(pos.get("hold_days", 0)) >= eff_max_hold:
-                    why = "收盘跌破10日线" if (raw_ma10_equiv > 0 and close_p < raw_ma10_equiv) else f"持仓满{eff_max_hold}交易日"
-                    if closed_ld:
-                        pos["pending_sell_rollover"] = True
-                        pos["rollover_reason"] = f"{why} 收盘封跌停顺延"
-                    else:
-                        raw_sell_px = close_p
-                        trigger_src = "close_exit"
-                        sell_reason = why
+                else:
+                    hit_ma10 = ma10_exit_enabled and raw_ma10_equiv > 0 and close_p < raw_ma10_equiv
+                    hit_hold = eff_max_hold > 0 and int(pos.get("hold_days", 0)) >= eff_max_hold
+                    if hit_ma10 or hit_hold:
+                        why = "收盘跌破10日线" if hit_ma10 else f"持仓满{eff_max_hold}交易日"
+                        if closed_ld:
+                            pos["pending_sell_rollover"] = True
+                            pos["rollover_reason"] = f"{why} 收盘封跌停顺延"
+                        else:
+                            raw_sell_px = close_p
+                            trigger_src = "close_exit"
+                            sell_reason = why
 
             if raw_sell_px is not None:
                 _record_sell(pos, td, raw_sell_px, ld, lu, trigger_src, sell_reason)
             else:
                 pos["last_close"] = round_half_up(close_p, 2)
+                eod_high_close_by_code[code] = (high_p, close_p)
                 remaining_positions.append(pos)
 
         state["positions"] = remaining_positions
 
-        # B2. Day-T close_t buys OR open_t1 queueing (explicitly skipping held_codes!)
+        # B2. Day-T close_t buys OR open_t1 queueing using live post-exit cycle_dd & Day-T market_regime
         cur_mv = sum(int(p["shares"]) * float(p["last_close"]) for p in state["positions"])
         cur_eq = round_half_up(state["cash"] + cur_mv, 2)
-        slots_left = max(max_positions - len(state["positions"]), 0)
+        b2_nav_exact = cur_eq / state["total_shares_units"]
+        eff_b2_peak = max(state["peak_unit_nav_exact"], b2_nav_exact)
+        b2_cycle_dd = max(0.0, (eff_b2_peak - b2_nav_exact) / eff_b2_peak) if eff_b2_peak > 0 else 0.0
+        reg_b2 = resolve_effective_max_positions(
+            base_max_positions=max_positions,
+            regime=regime_today,
+            live_cycle_dd=b2_cycle_dd,
+            buy_paused=bool(state["buy_paused"]),
+            drawdown_mode=drawdown_mode,
+            risk_cfg=risk_cfg,
+        )
+        eff_max_b2 = int(reg_b2["effective_max_positions"])
+        slots_left = max(eff_max_b2 - len(state["positions"]), 0)
         held_codes = {p["code"] for p in state["positions"]}
 
         raw_day_cands = daily_candidates_all[day_idx] if day_idx < len(daily_candidates_all) else []
         non_held_cands = [c for c in raw_day_cands if str(c[0]) not in held_codes]
 
-        if not state["buy_paused"] and slots_left > 0:
+        if not state["buy_paused"] and eff_max_b2 > 0 and slots_left > 0:
             daily_signals[td] = [str(c[0]) for c in non_held_cands[:5]]
         else:
             daily_signals[td] = []
 
-        if not state["buy_paused"] and slots_left > 0 and non_held_cands:
+        if not state["buy_paused"] and eff_max_b2 > 0 and slots_left > 0 and non_held_cands:
             if entry_mode == "close_t":
                 rem_cash = state["cash"]
                 rem_slots = slots_left
@@ -1093,6 +1256,9 @@ def run_pack_backtest_simulation(
                             "buy_date": td,
                             "hold_days": 0,
                             "last_close": round_half_up(raw_close, 2),
+                            "peak_price": round_half_up(max(exec_px, raw_close), 2),
+                            "trailing_stage": "initial",
+                            "entry_is_open_t1_today": False,
                             "stop_loss": stop_loss_v,
                             "take_profit": take_profit_v,
                             "pending_sell_rollover": False,
@@ -1120,7 +1286,7 @@ def run_pack_backtest_simulation(
                     if sizing["consolidated"] or (cur_eq >= a_min and rem_cash < a_min):
                         break
             else:
-                # Queue ALL non-held candidates with Day-T signal_close for Phase A next morning
+                # Queue ALL non-held candidates with Day-T signal_close & locked Day-T regime for Phase A next morning
                 queued: list[dict[str, Any]] = []
                 for c_row in non_held_cands:
                     code = str(c_row[0])
@@ -1137,18 +1303,90 @@ def run_pack_backtest_simulation(
                         }
                     )
                 pending_t1_buys = queued
+                pending_t1_regime = regime_today
 
-        # B3. EOD mark-to-market, drawdown pause & 5-benchmark NAVs
+        # B2.5 Strictly causal EOD trailing stop ratchet (for next trading day!)
+        for pos in state["positions"]:
+            if (pos["buy_date"] < td or pos.get("entry_is_open_t1_today")) and pos["code"] in eod_high_close_by_code:
+                hi_p, cl_p = eod_high_close_by_code[pos["code"]]
+                pos["peak_price"] = round_half_up(max(float(pos["peak_price"]), hi_p, cl_p), 2)
+            pos["entry_is_open_t1_today"] = False
+            tr = update_trailing_stop(
+                avg_cost=float(pos["avg_cost"]),
+                peak_price=float(pos["peak_price"]),
+                current_stop_loss=float(pos["stop_loss"]),
+                current_stage=str(pos.get("trailing_stage") or "initial"),
+                strategy_cfg=strategy_cfg,
+            )
+            pos["stop_loss"] = tr["stop_loss"]
+            pos["trailing_stage"] = tr["trailing_stage"]
+
+        # B3. EOD mark-to-market, immutable global peak drawdown, cooldown restart & 5-benchmark NAVs
+        was_paused = bool(state["buy_paused"])
         eod_mv = round_half_up(sum(int(p["shares"]) * float(p["last_close"]) for p in state["positions"]), 2)
         eod_eq = round_half_up(state["cash"] + eod_mv, 2)
         unit_nav_exact = eod_eq / state["total_shares_units"]
         peak_nav_exact = max(state["peak_unit_nav_exact"], unit_nav_exact)
-        dd_ratio = max(0.0, (peak_nav_exact - unit_nav_exact) / peak_nav_exact) if peak_nav_exact > 0 else 0.0
+        cycle_dd_ratio = max(0.0, (peak_nav_exact - unit_nav_exact) / peak_nav_exact) if peak_nav_exact > 0 else 0.0
+        all_time_peak_exact = max(state["all_time_peak_unit_nav_exact"], peak_nav_exact, unit_nav_exact)
+        global_dd_ratio = max(0.0, (all_time_peak_exact - unit_nav_exact) / all_time_peak_exact) if all_time_peak_exact > 0 else 0.0
+
         state["unit_nav_exact"] = unit_nav_exact
         state["peak_unit_nav_exact"] = peak_nav_exact
-        state["current_drawdown_ratio"] = dd_ratio
-        if dd_ratio > max_dd_pct:
-            state["buy_paused"] = True
+        state["all_time_peak_unit_nav_exact"] = all_time_peak_exact
+        state["current_drawdown_ratio"] = cycle_dd_ratio
+
+        if drawdown_mode != "off":
+            if not was_paused:
+                if cycle_dd_ratio > max_dd_pct:
+                    state["buy_paused"] = True
+                    state["pause_trading_days"] = 0
+                    state["pause_events_count"] += 1
+                    trades.append(
+                        {
+                            "trade_id": f"{td}:RISK_PAUSE",
+                            "trade_date": td,
+                            "side": "RISK_PAUSE",
+                            "code": "RISK",
+                            "name": "回撤熔断",
+                            "shares": 0,
+                            "exec_price": round_half_up(unit_nav_exact, 4),
+                            "gross_amount": 0.0,
+                            "fee_total": 0.0,
+                            "net_amount": 0.0,
+                            "realized_pnl": 0.0,
+                            "trigger_source": "risk_pause",
+                            "reason": f"本轮回撤{round_half_up(cycle_dd_ratio * 100.0, 2):.2f}%超15%触发熔断",
+                        }
+                    )
+            else:
+                state["pause_trading_days"] += 1
+                if drawdown_mode == "cooldown":
+                    regime_ok = (not resume_req_attack) or (regime_today == "attack")
+                    sent_ok = sentiment_score >= resume_min_sent
+                    if state["pause_trading_days"] >= cooldown_days and regime_ok and sent_ok:
+                        state["buy_paused"] = False
+                        state["pause_trading_days"] = 0
+                        state["peak_unit_nav_exact"] = unit_nav_exact
+                        state["current_drawdown_ratio"] = 0.0
+                        state["resume_events_count"] += 1
+                        trades.append(
+                            {
+                                "trade_id": f"{td}:RISK_RESUME",
+                                "trade_date": td,
+                                "side": "RISK_RESUME",
+                                "code": "RISK",
+                                "name": "冷静期重启",
+                                "shares": 0,
+                                "exec_price": round_half_up(unit_nav_exact, 4),
+                                "gross_amount": 0.0,
+                                "fee_total": 0.0,
+                                "net_amount": 0.0,
+                                "realized_pnl": 0.0,
+                                "trigger_source": "risk_resume",
+                                "reason": f"冷静满{cooldown_days}交易日且大盘回归进攻期，自动重启",
+                            }
+                        )
 
         bench_dict: dict[str, dict[str, float]] = {}
         for bc in BENCHMARK_CODES:
@@ -1165,8 +1403,9 @@ def run_pack_backtest_simulation(
                 "trade_date": td,
                 "equity": eod_eq,
                 "unit_nav": round_half_up(unit_nav_exact, 4),
-                "drawdown_pct": round_half_up(dd_ratio * 100.0, 2),
+                "drawdown_pct": round_half_up(global_dd_ratio * 100.0, 2),
                 "sentiment": round_half_up(sentiment_score, 1),
+                "market_regime": regime_code_today,
                 "positions": len(state["positions"]),
                 "buy_paused": bool(state["buy_paused"]),
                 "benchmarks": bench_dict,
@@ -1201,6 +1440,7 @@ def run_pack_backtest_simulation(
         "trading_days_count": len(sim_indices),
         "initial_capital": round_half_up(initial_capital, 2),
         "entry_mode": entry_mode,
+        "drawdown_mode": drawdown_mode,
         "benchmark_code": benchmark_code,
         "benchmark_name": bench_name,
         "final_equity": last_row["equity"],
@@ -1210,7 +1450,10 @@ def run_pack_backtest_simulation(
         "excess_return_pct": excess_return_pct,
         "underperformed_benchmark": excess_return_pct < 0,
         "max_drawdown_pct": max_drawdown_pct,
-        "triggered_drawdown_pause": bool(state["buy_paused"]),
+        "triggered_drawdown_pause": bool(state["pause_events_count"] > 0),
+        "currently_buy_paused": bool(state["buy_paused"]),
+        "pause_events_count": int(state["pause_events_count"]),
+        "resume_events_count": int(state["resume_events_count"]),
         "open_positions_count": len(state["positions"]),
         "total_buys": sum(1 for t in trades if t["side"] == "BUY"),
         "total_sells": len(sell_trades),
@@ -1237,10 +1480,11 @@ def run_backtest_simulation(
     benchmark_code: str = "000001",
     score_benchmark_code: str = "000001",
     entry_mode: str = "close_t",
+    drawdown_mode: str = "cooldown",
     account_cfg: Mapping[str, Any] | None = None,
     settings_cfg: Mapping[str, Any] | None = None,
     cal: TradingCalendar | None = None,
-    max_hold_trading_days: int = 10,
+    max_hold_trading_days: int = 0,
 ) -> dict[str, Any]:
     """Thin backward-compatible wrapper delegating to extract_backtest_pack -> run_pack_backtest_simulation."""
     pack = extract_backtest_pack(
@@ -1260,6 +1504,7 @@ def run_backtest_simulation(
         initial_capital=initial_capital,
         benchmark_code=benchmark_code,
         entry_mode=entry_mode,
+        drawdown_mode=drawdown_mode,
         account_cfg=account_cfg,
         settings_cfg=settings_cfg,
         max_hold_trading_days=max_hold_trading_days,

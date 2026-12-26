@@ -946,3 +946,86 @@ def test_task3_local_account_trailing_ma10_defensive_and_cooldown_js_parity() ->
     assert js_out["resumedTopSide"] == "RISK_RESUME"
 
 
+def test_task5_backtest_drawdown_modes_and_trailing_js_parity() -> None:
+    from ashare.backtest.engine import BENCHMARK_TO_BS_CODE, build_effective_account_cfg, run_pack_backtest_simulation
+    from ashare.config import load_settings
+
+    backtest_js_url = (REPO_ROOT / "site" / "js" / "backtest.js").resolve().as_uri()
+    account_cfg = load_account_config()
+    settings = load_settings()
+
+    from datetime import date, timedelta
+
+    dd_days: list[str] = []
+    cur = date.fromisoformat("2026-06-01")
+    while len(dd_days) < 22:
+        if cur.weekday() < 5:
+            dd_days.append(cur.isoformat())
+        cur += timedelta(days=1)
+
+    pack = {
+        "schema_version": 1,
+        "max_hold_trading_days": 0,
+        "strategy": settings["strategy"],
+        "days": dd_days,
+        "sentiment": [65.0] * len(dd_days),
+        "market_regime": [2] * len(dd_days),
+        "benchmarks": {bc: [3000.0 + i * 2.0 for i in range(len(dd_days))] for bc in BENCHMARK_TO_BS_CODE},
+        "stocks": {"600101": "暴跌股", "600102": "趋势牛"},
+        "daily_candidates": [
+            [["600101", 85.0, 9.9, 10.15, 9.40, 0.0]] if i == 0 else ([["600102", 85.0, 9.9, 10.15, 9.40, 0.0]] if i in (5, 16) else [])
+            for i in range(len(dd_days))
+        ],
+        "bars": {
+            "600101": [
+                [0, 10.00, 10.05, 9.95, 10.00, 9.90, 9.80, 1],
+                [1, 9.00, 9.00, 9.00, 9.00, 10.00, 9.80, 1],
+                [2, 8.10, 8.10, 8.10, 8.10, 9.00, 9.80, 1],
+                [3, 8.10, 8.40, 8.05, 8.20, 8.10, 9.50, 1],
+            ],
+            "600102": [
+                [i, round(10.0 + (i - 5) * 0.25, 2), round(10.2 + (i - 5) * 0.25, 2), round(9.95 + (i - 5) * 0.25, 2), round(10.1 + (i - 5) * 0.25, 2), round(10.0 + max(0, i - 6) * 0.25, 2), round(9.8 + (i - 5) * 0.2, 2), 1]
+                for i in range(5, len(dd_days))
+            ],
+        },
+        "dividends": {},
+    }
+
+    eff_cfg = build_effective_account_cfg(account_cfg, max_positions=1)
+    py_by_mode = {}
+    for dm in ("cooldown", "lock", "off"):
+        for em in ("close_t", "open_t1"):
+            py_by_mode[f"{dm}:{em}"] = run_pack_backtest_simulation(
+                pack, initial_capital=20000.0, entry_mode=em, drawdown_mode=dm, account_cfg=eff_cfg, settings_cfg=settings
+            )
+
+    js_out = _run_node(
+        f"""
+        import * as bt from {json.dumps(backtest_js_url)};
+        const inp = JSON.parse(await new Response(process.stdin).text());
+        const out = {{}};
+        for (const dm of ["cooldown", "lock", "off"]) {{
+          for (const em of ["close_t", "open_t1"]) {{
+            out[`${{dm}}:${{em}}`] = bt.runBacktestFromPack(inp.pack, {{
+              initialCapital: 20000.0,
+              entryMode: em,
+              drawdownMode: dm,
+              userSettings: {{ maxPositions: 1, commissionRate: 0.0005, commissionMin: 5.0 }},
+              accountDefaults: inp.account_cfg,
+            }});
+          }}
+        }}
+        console.log(JSON.stringify(out));
+        """,
+        {"pack": pack, "account_cfg": account_cfg},
+    )
+
+    for key, py_r in py_by_mode.items():
+        js_r = js_out[key]
+        assert js_r["ok"] is True, f"{key}: {js_r.get('error')}"
+        assert js_r["summary"] == py_r["summary"], f"Summary mismatch in {key}"
+        assert js_r["navHistory"] == py_r["nav_curve"], f"NAV mismatch in {key}"
+        assert js_r["trades"] == py_r["trades"], f"Trades mismatch in {key}"
+
+
+

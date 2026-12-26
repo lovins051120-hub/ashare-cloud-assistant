@@ -6,6 +6,7 @@
 import {
   BENCHMARK_CODES,
   DEFAULT_ACCOUNT_CFG,
+  MARKET_REGIME_INDICES,
   buildEffectiveAccountCfg,
   calcBuyFee,
   calcLimitPrices,
@@ -13,9 +14,12 @@ import {
   calcSellFee,
   calcSingleOrderSize,
   calcTradeLevels,
+  classifyStopExit,
   computeCorporateActionAdjustment,
+  resolveEffectiveMaxPositions,
   roundHalfUp,
   roundtripFeePct,
+  updateTrailingStop,
   validateCapitalInput,
 } from "./engine.js";
 
@@ -173,6 +177,8 @@ export function mergeBacktestShards(index, shardsInput) {
 
   const days = [];
   const sentiment = [];
+  const marketRegime = [];
+  let allHaveRegime = true;
   const benchmarks = {};
   const stocks = {};
   const daily_candidates = [];
@@ -184,6 +190,11 @@ export function mergeBacktestShards(index, shardsInput) {
     const shDays = Array.isArray(sh.days) ? sh.days : [];
     for (const d of shDays) days.push(d);
     for (const s of sh.sentiment || []) sentiment.push(Number(s));
+    if (Array.isArray(sh.market_regime) && sh.market_regime.length === shDays.length) {
+      for (const r of sh.market_regime) marketRegime.push(Number(r));
+    } else {
+      allHaveRegime = false;
+    }
     for (const c of sh.daily_candidates || []) daily_candidates.push(c);
 
     for (const [bc, vals] of Object.entries(sh.benchmarks || {})) {
@@ -214,12 +225,12 @@ export function mergeBacktestShards(index, shardsInput) {
     dayOffset += shDays.length;
   }
 
-  return {
+  const mergedOut = {
     schema_version: Number(index?.schema_version || 1),
     start_date: days[0] || "",
     end_date: days[days.length - 1] || "",
     score_benchmark: String(index?.score_benchmark || "000001"),
-    max_hold_trading_days: Number(index?.max_hold_trading_days ?? 10),
+    max_hold_trading_days: Number(index?.max_hold_trading_days ?? 0),
     strategy: { ...(index?.strategy || {}) },
     days,
     sentiment,
@@ -229,6 +240,50 @@ export function mergeBacktestShards(index, shardsInput) {
     bars,
     dividends,
   };
+  if (allHaveRegime && marketRegime.length === days.length) {
+    mergedOut.market_regime = marketRegime;
+  }
+  return mergedOut;
+}
+
+function regimeCodeToStr(code) {
+  const n = Number(code);
+  if (n >= 2) return "attack";
+  if (n === 1) return "caution";
+  return "bear";
+}
+
+function computeFallbackPackRegimes(daysLen, benchmarks, attackMinAbove = 2) {
+  const out = [];
+  for (let i = 0; i < daysLen; i += 1) {
+    if (i < 4) {
+      out.push(2);
+      continue;
+    }
+    const win = i >= 19 ? 20 : 5;
+    let above = 0;
+    let total = 0;
+    for (const bc of MARKET_REGIME_INDICES) {
+      const arr = benchmarks[bc] || [];
+      if (i < arr.length) {
+        const seg = [];
+        for (let k = i - win + 1; k <= i; k += 1) {
+          const v = Number(arr[k]);
+          if (v > 0) seg.push(v);
+        }
+        if (seg.length === win) {
+          const ma = roundHalfUp(seg.reduce((a, b) => a + b, 0) / win, 4);
+          if (seg[seg.length - 1] > ma) above += 1;
+          total += 1;
+        }
+      }
+    }
+    if (total === 0) out.push(2);
+    else if (above >= attackMinAbove) out.push(2);
+    else if (above === 1) out.push(1);
+    else out.push(0);
+  }
+  return out;
 }
 
 export function runBacktestFromPack(
@@ -240,6 +295,7 @@ export function runBacktestFromPack(
     benchmarkCode = "000001",
     benchmarkNames = DEFAULT_BENCHMARK_NAMES,
     entryMode = "close_t",
+    drawdownMode = "cooldown",
     userSettings = {},
     accountDefaults = DEFAULT_ACCOUNT_CFG,
     maxHoldTradingDays = null,
@@ -253,6 +309,9 @@ export function runBacktestFromPack(
   if (entryMode !== "close_t" && entryMode !== "open_t1") {
     return fail(`不支持的入场方式: ${entryMode}`);
   }
+  if (drawdownMode !== "cooldown" && drawdownMode !== "lock" && drawdownMode !== "off") {
+    return fail(`不支持的风控熔断模式: ${drawdownMode}`);
+  }
 
   const capCheck = validateCapitalInput(initialCapital);
   if (!capCheck.ok) {
@@ -265,9 +324,12 @@ export function runBacktestFromPack(
     return fail("佣金率须在 0 到 0.003 之间");
   }
 
-  const packMaxHold = Number(pack.max_hold_trading_days ?? 10);
+  const packMaxHold = Number(pack.max_hold_trading_days ?? 0);
   const effMaxHold = maxHoldTradingDays === null || maxHoldTradingDays === undefined ? packMaxHold : Number(maxHoldTradingDays);
-  if (!Number.isInteger(effMaxHold) || effMaxHold <= 0 || effMaxHold > packMaxHold) {
+  if (!Number.isInteger(effMaxHold) || effMaxHold < 0) {
+    return fail("持仓天数上限不能为负数");
+  }
+  if (packMaxHold > 0 && (effMaxHold === 0 || effMaxHold > packMaxHold)) {
     return fail(`持仓天数上限须在 1 到 ${packMaxHold} 之间`);
   }
 
@@ -286,16 +348,25 @@ export function runBacktestFromPack(
 
   const cfg = buildEffectiveAccountCfg(userSettings, accountDefaults);
   const feesCfg = cfg.fees;
+  const riskCfg = cfg.risk || DEFAULT_ACCOUNT_CFG.risk;
   const slip = Number(feesCfg.slippage_one_way_pct ?? 0.0010);
   const fMax = Number(feesCfg.max_roundtrip_fee_pct ?? 0.0040);
   const maxPositions = Number(cfg.max_positions ?? 2);
-  const maxDdPct = Number((cfg.risk || {}).max_drawdown_pause_pct ?? 0.15);
+  const maxDdPct = Number(riskCfg.max_drawdown_pause_pct ?? 0.15);
+  const cooldownDays = Number(riskCfg.cooldown_trading_days ?? 10);
+  const resumeMinSent = Number(riskCfg.resume_min_sentiment ?? 50.0);
+  const resumeReqAttack = Boolean(riskCfg.resume_require_attack_regime ?? true);
   const packStrategy = pack.strategy || {};
+  const ma10ExitEnabled = packStrategy.ma10_exit_enabled !== false;
   const stChangeDate = String(packStrategy.st_limit_change_date || (cfg.rules || {}).st_limit_change_date || "2026-07-06");
   const aMin = calcMinEconomicAmount(feesCfg);
 
   const sentiments = pack.sentiment || [];
   const benchmarks = pack.benchmarks || {};
+  const regimeCodes =
+    Array.isArray(pack.market_regime) && pack.market_regime.length === days.length
+      ? pack.market_regime.map(Number)
+      : computeFallbackPackRegimes(days.length, benchmarks);
   const stocksMap = pack.stocks || {};
   const dailyCandsAll = pack.daily_candidates || [];
 
@@ -323,10 +394,15 @@ export function runBacktestFromPack(
     totalSharesUnits: roundHalfUp(initCap, 2),
     unitNavExact: 1.0,
     peakUnitNavExact: 1.0,
+    allTimePeakUnitNavExact: 1.0,
     buyPaused: false,
+    pauseTradingDays: 0,
+    pauseEventsCount: 0,
+    resumeEventsCount: 0,
     positions: [],
   };
   let pendingT1Buys = [];
+  let pendingT1Regime = "bear";
   const trades = [];
   const navHistory = [];
   let totalFeesPaid = 0.0;
@@ -368,6 +444,8 @@ export function runBacktestFromPack(
   for (const dayIdx of simIndices) {
     const td = days[dayIdx];
     const sentimentScore = dayIdx < sentiments.length ? Number(sentiments[dayIdx]) : 50.0;
+    const regimeCodeToday = dayIdx < regimeCodes.length ? Number(regimeCodes[dayIdx]) : 2;
+    const regimeToday = regimeCodeToStr(regimeCodeToday);
 
     for (const bc of BENCHMARK_CODES) {
       const arr = benchmarks[bc] || [];
@@ -406,6 +484,7 @@ export function runBacktestFromPack(
         prevClose: pc,
         stopLoss: pos.stop_loss,
         takeProfit: pos.take_profit,
+        peakPrice: pos.peak_price || 0,
         divEvent: divEv,
       });
       if (adj) {
@@ -415,6 +494,7 @@ export function runBacktestFromPack(
         pos.avg_cost = adj.newAvgCost;
         pos.stop_loss = adj.newStopLoss;
         pos.take_profit = adj.newTakeProfit;
+        if (adj.newPeakPrice > 0) pos.peak_price = adj.newPeakPrice;
         pos.last_close = adj.newLastClose;
         pos.last_ex_div_date = td;
         const reasonTxt = adj.isGapFallback
@@ -470,7 +550,8 @@ export function runBacktestFromPack(
           recordSell(pos, td, openP, ld, lu, "rollover_sell", pos.rollover_reason || "跌停顺延开盘卖出");
           soldAtOpen = true;
         } else if (pos.stop_loss > 0 && openP <= pos.stop_loss) {
-          recordSell(pos, td, openP, ld, lu, "stop_loss", "跳空低开止损");
+          const cls = classifyStopExit(pos.trailing_stage, { isGapOpen: true });
+          recordSell(pos, td, openP, ld, lu, cls.triggerSource, cls.reason);
           soldAtOpen = true;
         } else if (pos.take_profit > 0 && openP >= pos.take_profit) {
           recordSell(pos, td, openP, ld, lu, "take_profit", "高开止盈");
@@ -481,7 +562,7 @@ export function runBacktestFromPack(
     }
     state.positions = afterOpenPositions;
 
-    // A4. open_t1 buys strictly using 09:30 open equity & cash
+    // A4. open_t1 buys strictly using 09:30 open equity, open live_cycle_dd & Day-T queued regime
     if (entryMode === "open_t1" && pendingT1Buys.length > 0 && !state.buyPaused) {
       let openMv = 0.0;
       for (const p of state.positions) {
@@ -490,9 +571,21 @@ export function runBacktestFromPack(
         openMv += p.shares * pVal;
       }
       const curEqOpen = roundHalfUp(state.cash + openMv, 2);
+      const openNavExact = curEqOpen / state.totalSharesUnits;
+      const effOpenPeak = Math.max(state.peakUnitNavExact, openNavExact);
+      const openCycleDd = effOpenPeak > 0 ? Math.max(0.0, (effOpenPeak - openNavExact) / effOpenPeak) : 0.0;
+      const regOpen = resolveEffectiveMaxPositions({
+        baseMaxPositions: maxPositions,
+        regime: pendingT1Regime,
+        liveCycleDd: openCycleDd,
+        buyPaused: Boolean(state.buyPaused),
+        drawdownMode,
+        riskCfg,
+      });
+      const effMaxOpen = regOpen.effective_max_positions;
 
       for (const order of pendingT1Buys) {
-        if (state.positions.length >= maxPositions) break;
+        if (state.positions.length >= effMaxOpen) break;
         const code = String(order.code);
         if (state.positions.some(p => p.code === code)) continue;
         const bar = barsIdx.get(code)?.get(dayIdx);
@@ -523,7 +616,7 @@ export function runBacktestFromPack(
 
         if (adjMaxBuy > 0 && openP > adjMaxBuy + 1e-6) continue;
 
-        const slotsLeftOpen = maxPositions - state.positions.length;
+        const slotsLeftOpen = effMaxOpen - state.positions.length;
         const sizing = calcSingleOrderSize(openP, {
           remainingCash: state.cash,
           remainingSlots: slotsLeftOpen,
@@ -560,6 +653,9 @@ export function runBacktestFromPack(
           buy_date: td,
           hold_days: 0,
           last_close: roundHalfUp(closeP, 2),
+          peak_price: roundHalfUp(execPx, 2),
+          trailing_stage: "initial",
+          entry_is_open_t1_today: true,
           stop_loss: lv.stopLoss,
           take_profit: lv.takeProfit,
           pending_sell_rollover: false,
@@ -587,11 +683,13 @@ export function runBacktestFromPack(
 
     // A5. Unconditionally clear pendingT1Buys at end of Opening Phase
     pendingT1Buys = [];
+    pendingT1Regime = "bear";
 
     // =========================================================================
     // PHASE B (INTRADAY & CLOSE)
     // =========================================================================
     const remainingPositions = [];
+    const eodHighCloseByCode = new Map();
     for (const pos of state.positions) {
       const code = pos.code;
       const bar = barsIdx.get(code)?.get(dayIdx);
@@ -621,21 +719,26 @@ export function runBacktestFromPack(
       if (pos.sellable_shares > 0 && !oneWordLd) {
         if (pos.stop_loss > 0 && lowP <= pos.stop_loss) {
           rawSellPx = pos.stop_loss;
-          triggerSrc = "stop_loss";
-          sellReason = "盘中触及止损";
+          const cls = classifyStopExit(pos.trailing_stage, { isGapOpen: false });
+          triggerSrc = cls.triggerSource;
+          sellReason = cls.reason;
         } else if (pos.take_profit > 0 && highP >= pos.take_profit) {
           rawSellPx = pos.take_profit;
           triggerSrc = "take_profit";
           sellReason = "盘中达到止盈";
-        } else if ((rawMa10 > 0 && closeP < rawMa10) || pos.hold_days >= effMaxHold) {
-          const why = rawMa10 > 0 && closeP < rawMa10 ? "收盘跌破10日线" : `持仓满${effMaxHold}交易日`;
-          if (closedLd) {
-            pos.pending_sell_rollover = true;
-            pos.rollover_reason = `${why} 收盘封跌停顺延`;
-          } else {
-            rawSellPx = closeP;
-            triggerSrc = "close_exit";
-            sellReason = why;
+        } else {
+          const hitMa10 = ma10ExitEnabled && rawMa10 > 0 && closeP < rawMa10;
+          const hitHold = effMaxHold > 0 && pos.hold_days >= effMaxHold;
+          if (hitMa10 || hitHold) {
+            const why = hitMa10 ? "收盘跌破10日线" : `持仓满${effMaxHold}交易日`;
+            if (closedLd) {
+              pos.pending_sell_rollover = true;
+              pos.rollover_reason = `${why} 收盘封跌停顺延`;
+            } else {
+              rawSellPx = closeP;
+              triggerSrc = "close_exit";
+              sellReason = why;
+            }
           }
         }
       }
@@ -644,21 +747,34 @@ export function runBacktestFromPack(
         recordSell(pos, td, rawSellPx, ld, lu, triggerSrc, sellReason);
       } else {
         pos.last_close = roundHalfUp(closeP, 2);
+        eodHighCloseByCode.set(code, { highP, closeP });
         remainingPositions.push(pos);
       }
     }
     state.positions = remainingPositions;
 
-    // B2. Day-T close_t buys OR open_t1 queue
+    // B2. Day-T close_t buys OR open_t1 queue using post-exit cycle_dd & Day-T regime
     const curMv = state.positions.reduce((acc, p) => acc + p.shares * p.last_close, 0);
     const curEq = roundHalfUp(state.cash + curMv, 2);
-    const slotsLeft = Math.max(maxPositions - state.positions.length, 0);
+    const b2NavExact = curEq / state.totalSharesUnits;
+    const effB2Peak = Math.max(state.peakUnitNavExact, b2NavExact);
+    const b2CycleDd = effB2Peak > 0 ? Math.max(0.0, (effB2Peak - b2NavExact) / effB2Peak) : 0.0;
+    const regB2 = resolveEffectiveMaxPositions({
+      baseMaxPositions: maxPositions,
+      regime: regimeToday,
+      liveCycleDd: b2CycleDd,
+      buyPaused: Boolean(state.buyPaused),
+      drawdownMode,
+      riskCfg,
+    });
+    const effMaxB2 = regB2.effective_max_positions;
+    const slotsLeft = Math.max(effMaxB2 - state.positions.length, 0);
     const heldCodes = new Set(state.positions.map(p => p.code));
 
     const rawDayCands = dayIdx < dailyCandsAll.length ? dailyCandsAll[dayIdx] || [] : [];
     const nonHeldCands = rawDayCands.filter(c => !heldCodes.has(String(c[0])));
 
-    if (!state.buyPaused && slotsLeft > 0 && nonHeldCands.length > 0) {
+    if (!state.buyPaused && effMaxB2 > 0 && slotsLeft > 0 && nonHeldCands.length > 0) {
       if (entryMode === "close_t") {
         let remCash = state.cash;
         let remSlots = slotsLeft;
@@ -705,6 +821,9 @@ export function runBacktestFromPack(
             buy_date: td,
             hold_days: 0,
             last_close: roundHalfUp(rawClose, 2),
+            peak_price: roundHalfUp(Math.max(execPx, rawClose), 2),
+            trailing_stage: "initial",
+            entry_is_open_t1_today: false,
             stop_loss: stopLossV,
             take_profit: takeProfitV,
             pending_sell_rollover: false,
@@ -743,10 +862,30 @@ export function runBacktestFromPack(
           });
         }
         pendingT1Buys = queued;
+        pendingT1Regime = regimeToday;
       }
     }
 
-    // B3. EOD mark-to-market, drawdown gate & 5-benchmark NAVs
+    // B2.5 Strictly causal EOD trailing stop ratchet for next trading day
+    for (const pos of state.positions) {
+      if ((pos.buy_date < td || pos.entry_is_open_t1_today) && eodHighCloseByCode.has(pos.code)) {
+        const { highP, closeP } = eodHighCloseByCode.get(pos.code);
+        pos.peak_price = roundHalfUp(Math.max(Number(pos.peak_price || 0), highP, closeP), 2);
+      }
+      pos.entry_is_open_t1_today = false;
+      const tr = updateTrailingStop({
+        avgCost: pos.avg_cost,
+        peakPrice: pos.peak_price,
+        currentStopLoss: pos.stop_loss,
+        currentStage: pos.trailing_stage || "initial",
+        strategyCfg: packStrategy,
+      });
+      pos.stop_loss = tr.stop_loss;
+      pos.trailing_stage = tr.trailing_stage;
+    }
+
+    // B3. EOD mark-to-market, immutable global peak drawdown, cooldown restart & 5-benchmark NAVs
+    const wasPaused = Boolean(state.buyPaused);
     const eodMv = roundHalfUp(
       state.positions.reduce((acc, p) => acc + p.shares * p.last_close, 0),
       2
@@ -754,10 +893,65 @@ export function runBacktestFromPack(
     const eodEq = roundHalfUp(state.cash + eodMv, 2);
     const unitNavExact = eodEq / state.totalSharesUnits;
     const peakNavExact = Math.max(state.peakUnitNavExact, unitNavExact);
-    const ddRatio = peakNavExact > 0 ? Math.max(0.0, (peakNavExact - unitNavExact) / peakNavExact) : 0.0;
+    const cycleDdRatio = peakNavExact > 0 ? Math.max(0.0, (peakNavExact - unitNavExact) / peakNavExact) : 0.0;
+    const allTimePeakExact = Math.max(state.allTimePeakUnitNavExact, peakNavExact, unitNavExact);
+    const globalDdRatio = allTimePeakExact > 0 ? Math.max(0.0, (allTimePeakExact - unitNavExact) / allTimePeakExact) : 0.0;
+
     state.unitNavExact = unitNavExact;
     state.peakUnitNavExact = peakNavExact;
-    if (ddRatio > maxDdPct) state.buyPaused = true;
+    state.allTimePeakUnitNavExact = allTimePeakExact;
+
+    if (drawdownMode !== "off") {
+      if (!wasPaused) {
+        if (cycleDdRatio > maxDdPct) {
+          state.buyPaused = true;
+          state.pauseTradingDays = 0;
+          state.pauseEventsCount += 1;
+          trades.push({
+            trade_id: `${td}:RISK_PAUSE`,
+            trade_date: td,
+            side: "RISK_PAUSE",
+            code: "RISK",
+            name: "回撤熔断",
+            shares: 0,
+            exec_price: roundHalfUp(unitNavExact, 4),
+            gross_amount: 0.0,
+            fee_total: 0.0,
+            net_amount: 0.0,
+            realized_pnl: 0.0,
+            trigger_source: "risk_pause",
+            reason: `本轮回撤${roundHalfUp(cycleDdRatio * 100.0, 2).toFixed(2)}%超15%触发熔断`,
+          });
+        }
+      } else {
+        state.pauseTradingDays += 1;
+        if (drawdownMode === "cooldown") {
+          const regimeOk = !resumeReqAttack || regimeToday === "attack";
+          const sentOk = sentimentScore >= resumeMinSent;
+          if (state.pauseTradingDays >= cooldownDays && regimeOk && sentOk) {
+            state.buyPaused = false;
+            state.pauseTradingDays = 0;
+            state.peakUnitNavExact = unitNavExact;
+            state.resumeEventsCount += 1;
+            trades.push({
+              trade_id: `${td}:RISK_RESUME`,
+              trade_date: td,
+              side: "RISK_RESUME",
+              code: "RISK",
+              name: "冷静期重启",
+              shares: 0,
+              exec_price: roundHalfUp(unitNavExact, 4),
+              gross_amount: 0.0,
+              fee_total: 0.0,
+              net_amount: 0.0,
+              realized_pnl: 0.0,
+              trigger_source: "risk_resume",
+              reason: `冷静满${cooldownDays}交易日且大盘回归进攻期，自动重启`,
+            });
+          }
+        }
+      }
+    }
 
     const benchDict = {};
     for (const bc of BENCHMARK_CODES) {
@@ -774,8 +968,9 @@ export function runBacktestFromPack(
       trade_date: td,
       equity: eodEq,
       unit_nav: roundHalfUp(unitNavExact, 4),
-      drawdown_pct: roundHalfUp(ddRatio * 100.0, 2),
+      drawdown_pct: roundHalfUp(globalDdRatio * 100.0, 2),
       sentiment: roundHalfUp(sentimentScore, 1),
+      market_regime: regimeCodeToday,
       positions: state.positions.length,
       buy_paused: Boolean(state.buyPaused),
       benchmarks: benchDict,
@@ -811,6 +1006,7 @@ export function runBacktestFromPack(
     trading_days_count: simIndices.length,
     initial_capital: roundHalfUp(initCap, 2),
     entry_mode: entryMode,
+    drawdown_mode: drawdownMode,
     benchmark_code: benchmarkCode,
     benchmark_name: String((benchmarkNames && benchmarkNames[benchmarkCode]) || DEFAULT_BENCHMARK_NAMES[benchmarkCode] || benchmarkCode),
     final_equity: lastRow.equity,
@@ -820,7 +1016,10 @@ export function runBacktestFromPack(
     excess_return_pct: excessReturnPct,
     underperformed_benchmark: excessReturnPct < 0,
     max_drawdown_pct: maxDrawdownPct,
-    triggered_drawdown_pause: Boolean(state.buyPaused),
+    triggered_drawdown_pause: Boolean(state.pauseEventsCount > 0),
+    currently_buy_paused: Boolean(state.buyPaused),
+    pause_events_count: state.pauseEventsCount,
+    resume_events_count: state.resumeEventsCount,
     open_positions_count: state.positions.length,
     total_buys: trades.filter(t => t.side === "BUY").length,
     total_sells: sellTrades.length,

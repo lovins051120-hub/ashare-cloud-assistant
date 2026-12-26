@@ -530,9 +530,12 @@ def test_monthly_shard_full_month_bars_carry_over_closed_ld_and_incremental(tmp_
     with pytest.raises(ValueError, match="回测数据包缺失持仓股行情"):
         run_pack_backtest_simulation(broken_pack, start_date=j_last, end_date=july_days[5], initial_capital=20000.0, entry_mode="close_t")
 
-    # max_hold_trading_days > pack limit MUST raise ValueError
+    # Negative max_hold_trading_days MUST raise ValueError; bounded pack (>0) rejects exceeding pack limit
     with pytest.raises(ValueError, match="max_hold_trading_days"):
-        run_pack_backtest_simulation(merged_pack, start_date=start_d, end_date=end_d, initial_capital=20000.0, max_hold_trading_days=15)
+        run_pack_backtest_simulation(merged_pack, start_date=start_d, end_date=end_d, initial_capital=20000.0, max_hold_trading_days=-1)
+    bounded_pack = dict(merged_pack, max_hold_trading_days=10)
+    with pytest.raises(ValueError, match="max_hold_trading_days"):
+        run_pack_backtest_simulation(bounded_pack, start_date=start_d, end_date=end_d, initial_capital=20000.0, max_hold_trading_days=15)
 
     # Prune keep_months=2 deletes oldest 2026-06.json on disk & updates index.start_date
     write_monthly_shards(tmp_path, index, shards, keep_months=2)
@@ -564,3 +567,153 @@ def test_monthly_shard_full_month_bars_carry_over_closed_ld_and_incremental(tmp_
     versions_by_ym = {m["ym"]: m["version"] for m in updated_idx["months"]}
     assert versions_by_ym["2026-07"] == "20261226-1"
     assert versions_by_ym["2026-08"] == "20261228-2"
+
+
+def test_backtest_regime_trailing_no_lookahead_ma10_carry_over_and_drawdown_modes() -> None:
+    from ashare.backtest.engine import extract_backtest_pack, run_pack_backtest_simulation
+    from ashare.backtest.pack import merge_monthly_shards, split_pack_into_monthly_shards
+
+    # 1. Long 25-day bull trend across 2 month boundaries (2026-06 -> 2026-07 -> 2026-08):
+    #    Tests precomputed market_regime, unlimited hold (>10d), MA10-survival carry_over, and trailing_profit exit!
+    days = _synthetic_trading_days(72, start="2026-05-15")
+    ds = _build_synthetic_dataset(days, hfq_factor=2.0)
+    # Ramp 600100 up +1.5%/day for 25 days from Day 22 (well above +20% -> trailing_2), then drop -7% to trigger trailing_profit
+    prev_r = 10.00
+    for idx, d in enumerate(days):
+        if idx < 22:
+            cl = round(10.00 + idx * 0.01, 2)
+            op, hi, lo = prev_r, round(cl * 1.005, 2), round(prev_r * 0.995, 2)
+            amt = 2.0e8
+        elif idx == 22:
+            # Put huge intraday high spike (10.90) on buy day to verify close_t does NOT leak pre-buy intraday high into peak_price!
+            cl = round(prev_r * 1.045, 2)
+            op, hi, lo = prev_r, round(prev_r * 1.09, 2), round(prev_r * 0.995, 2)
+            amt = 5.0e8
+        elif 23 <= idx <= 47:
+            cl = round(prev_r * 1.014, 2)
+            op, hi, lo = prev_r, round(cl * 1.004, 2), round(prev_r * 0.996, 2)
+            amt = 3.0e8
+        elif idx == 48:
+            # Drop -7% intraday to hit trailing_2 stop (peak * 0.94)
+            cl = round(prev_r * 0.93, 2)
+            op, hi, lo = round(prev_r * 0.99, 2), round(prev_r * 0.995, 2), round(prev_r * 0.925, 2)
+            amt = 4.0e8
+        else:
+            cl = round(prev_r * 0.995, 2)
+            op, hi, lo = prev_r, round(prev_r * 1.002, 2), round(cl * 0.995, 2)
+            amt = 2.0e8
+        ds.raw_bars["600100"][d] = {
+            "open": op, "high": hi, "low": lo, "close": cl, "preclose": prev_r,
+            "volume": 300000, "amount": amt, "turn": 7.5, "tradestatus": 1, "isST": 0,
+        }
+        ds.hfq_bars["600100"][d] = {
+            "open": round(op * 2.0, 2), "high": round(hi * 2.0, 2), "low": round(lo * 2.0, 2),
+            "close": round(cl * 2.0, 2), "preclose": round(prev_r * 2.0, 2), "volume": 300000, "amount": amt,
+        }
+        prev_r = cl
+
+    full_pack = extract_backtest_pack(ds, start_date=days[21], end_date=days[-1])
+    assert "market_regime" in full_pack
+    assert len(full_pack["market_regime"]) == len(full_pack["days"])
+    assert full_pack["max_hold_trading_days"] == 0
+    assert full_pack["market_regime"][0] == 2  # Warmup 4/4 indices rising -> attack
+
+    idx_obj, shards = split_pack_into_monthly_shards(full_pack, version="20261226-v2")
+    merged = merge_monthly_shards(idx_obj, shards)
+    assert merged["market_regime"] == full_pack["market_regime"]
+
+    res_win = run_pack_backtest_simulation(
+        merged,
+        initial_capital=20000.0,
+        entry_mode="close_t",
+        account_cfg=dict(load_account_config(), max_positions=1),
+        drawdown_mode="cooldown",
+    )
+    assert res_win["summary"]["total_return_pct"] > 25.0  # Held 25+ days past old +8% & 10-day caps!
+    sells = [t for t in res_win["trades"] if t["side"] == "SELL"]
+    assert len(sells) == 1
+    assert sells[0]["trigger_source"] == "trailing_profit"
+    assert sells[0]["trade_date"] == days[48]
+
+    # 2. Verify close_t buy-day intraday high spike does NOT leak into next day's breakeven stop!
+    #    On Day 22, close=10.67, high=11.13 (+4.3% above close, but +9% above prev_close); if pre-buy high leaked,
+    #    stop would ratchet to breakeven on Day 22 EOD. Check synthetic pack where Day 22 high is +15% above close!
+    leak_pack = {
+        "schema_version": 1,
+        "max_hold_trading_days": 0,
+        "strategy": load_settings()["strategy"],
+        "days": ["2026-06-01", "2026-06-02", "2026-06-03"],
+        "sentiment": [65.0, 65.0, 65.0],
+        "market_regime": [2, 2, 2],
+        "benchmarks": {bc: [3000.0, 3010.0, 3020.0] for bc in BENCHMARK_TO_BS_CODE},
+        "stocks": {"600100": "测试防偷看"},
+        "daily_candidates": [
+            [["600100", 85.0, 9.9, 10.15, 9.50, 0.0]],
+            [],
+            [],
+        ],
+        "bars": {
+            "600100": [
+                # Day 0: intraday high spiked to 11.50 (+15%!), closed at 10.00 -> close_t buys at 10.01
+                [0, 10.00, 11.50, 9.95, 10.00, 9.90, 9.80, 1],
+                # Day 1: dips to 9.85 (> initial stop 9.50, < bogus trailing_1 10.70!) -> MUST NOT sell!
+                [1, 9.95, 10.10, 9.85, 10.05, 10.00, 9.80, 1],
+                [2, 10.05, 10.20, 10.00, 10.15, 10.05, 9.85, 1],
+            ]
+        },
+        "dividends": {},
+    }
+    res_leak = run_pack_backtest_simulation(leak_pack, initial_capital=20000.0, entry_mode="close_t")
+    assert [t["side"] for t in res_leak["trades"]] == ["BUY"]  # ZERO bogus Day 1 stop-out!
+
+    # 3. Verify drawdown_mode ("cooldown" vs "lock" vs "off") & immutable global max_drawdown_pct
+    dd_days = _synthetic_trading_days(22, start="2026-06-01")
+    dd_pack = {
+        "schema_version": 1,
+        "max_hold_trading_days": 0,
+        "strategy": load_settings()["strategy"],
+        "days": dd_days,
+        "sentiment": [65.0] * len(dd_days),
+        "market_regime": [2] * len(dd_days),
+        "benchmarks": {bc: [3000.0] * len(dd_days) for bc in BENCHMARK_TO_BS_CODE},
+        "stocks": {"600101": "暴跌股", "600102": "重启股"},
+        "daily_candidates": [
+            [["600101", 85.0, 9.9, 10.15, 9.40, 0.0]] if i == 0 else ([["600102", 85.0, 9.9, 10.15, 9.40, 0.0]] if i in (5, 16) else [])
+            for i in range(len(dd_days))
+        ],
+        "bars": {
+            "600101": [
+                [0, 10.00, 10.05, 9.95, 10.00, 9.90, 9.80, 1],
+                # Day 1 & Day 2 one-word limit downs -> Day 3 opens -20% below cost -> triggers >15% pause on Day 3!
+                [1, 9.00, 9.00, 9.00, 9.00, 10.00, 9.80, 1],
+                [2, 8.10, 8.10, 8.10, 8.10, 9.00, 9.80, 1],
+                [3, 8.10, 8.40, 8.05, 8.20, 8.10, 9.50, 1],
+            ],
+            "600102": [
+                [i, 10.00, 10.20, 9.95, 10.10, 10.00, 9.90, 1] for i in range(5, len(dd_days))
+            ],
+        },
+        "dividends": {},
+    }
+    cfg_1 = dict(load_account_config(), max_positions=1)
+    r_cd = run_pack_backtest_simulation(dd_pack, initial_capital=20000.0, entry_mode="close_t", account_cfg=cfg_1, drawdown_mode="cooldown")
+    r_lk = run_pack_backtest_simulation(dd_pack, initial_capital=20000.0, entry_mode="close_t", account_cfg=cfg_1, drawdown_mode="lock")
+    r_of = run_pack_backtest_simulation(dd_pack, initial_capital=20000.0, entry_mode="close_t", account_cfg=cfg_1, drawdown_mode="off")
+
+    assert r_cd["summary"]["pause_events_count"] == 1
+    assert r_cd["summary"]["resume_events_count"] == 1
+    assert any(t["side"] == "RISK_PAUSE" for t in r_cd["trades"])
+    assert any(t["side"] == "RISK_RESUME" for t in r_cd["trades"])
+    # Bought 600102 on Day 16 AFTER cooldown resume, NOT on Day 5 during cooldown!
+    assert [t["code"] for t in r_cd["trades"] if t["side"] == "BUY"] == ["600101", "600102"]
+    assert r_cd["summary"]["max_drawdown_pct"] > 15.0  # Immutable global max DD preserved!
+
+    # Lock mode NEVER resumes and NEVER buys 600102
+    assert r_lk["summary"]["pause_events_count"] == 1
+    assert r_lk["summary"]["resume_events_count"] == 0
+    assert [t["code"] for t in r_lk["trades"] if t["side"] == "BUY"] == ["600101"]
+
+    # Off mode buys 600102 immediately on Day 5 with zero pause events
+    assert r_of["summary"]["pause_events_count"] == 0
+    assert any(t["side"] == "BUY" and t["code"] == "600102" and t["trade_date"] == dd_days[5] for t in r_of["trades"])
+

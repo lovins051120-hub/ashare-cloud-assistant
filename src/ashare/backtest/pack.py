@@ -55,12 +55,14 @@ def split_pack_into_monthly_shards(
         raise ValueError("pack.days 不能为空")
 
     sentiment: list[float] = list(pack.get("sentiment") or [])
+    market_regime_all: list[int] = list(pack.get("market_regime") or [])
+    has_regime = len(market_regime_all) == len(days)
     benchmarks: Mapping[str, list[float]] = pack.get("benchmarks") or {}
     stocks_all: Mapping[str, str] = pack.get("stocks") or {}
     daily_candidates: list[list[list[Any]]] = list(pack.get("daily_candidates") or [])
     bars_all: Mapping[str, list[list[Any]]] = pack.get("bars") or {}
     divs_all: Mapping[str, list[list[Any]]] = pack.get("dividends") or {}
-    max_hold = int(pack.get("max_hold_trading_days", 10))
+    max_hold = int(pack.get("max_hold_trading_days", 0))
     strategy = dict(pack.get("strategy") or {})
     st_change_date = str(strategy.get("st_limit_change_date") or "2026-07-06")
 
@@ -93,18 +95,21 @@ def split_pack_into_monthly_shards(
         g_to_local = {g: loc for loc, g in enumerate(g_indices)}
         m_days = [days[g] for g in g_indices]
         m_sent = [sentiment[g] for g in g_indices]
+        m_regime = [int(market_regime_all[g]) for g in g_indices] if has_regime else []
         m_bench = {bc: [float(vals[g]) for g in g_indices] for bc, vals in benchmarks.items()}
         m_cands = [daily_candidates[g] for g in g_indices]
 
-        # Track earliest and latest candidate local day for every stock appearing this month
+        # Track candidate local day indices for every stock appearing this month
         first_cand_loc: dict[str, int] = {}
         last_cand_loc: dict[str, int] = {}
+        cand_locs_by_code: dict[str, set[int]] = {}
         for loc, clist in enumerate(m_cands):
             for c in clist:
                 code = str(c[0])
                 if code not in first_cand_loc:
                     first_cand_loc[code] = loc
                 last_cand_loc[code] = loc
+                cand_locs_by_code.setdefault(code, set()).add(loc)
 
         # Required codes for this month: all carried-over stocks (from localDayIdx=0) + this month's candidates (from first_cand_loc)
         start_loc_by_code: dict[str, int] = {}
@@ -148,36 +153,59 @@ def split_pack_into_monthly_shards(
                 m_divs[code] = out_divs
 
             # Compute stateful carry_over for next month
-            rem_new = 0
-            if code in last_cand_loc:
-                # open_t1 worst-case enters at last_cand_loc + 1 and reaches max_hold at last_cand_loc + 1 + max_hold
-                rem_new = max(0, (last_cand_loc[code] + 1 + max_hold) - last_loc)
-            rem_prev = 0
-            if code in cur_carry:
-                rem_prev = max(0, cur_carry[code] - n_m)
-            rem = max(rem_new, rem_prev)
+            if max_hold == 0:
+                # Exact MA10-survival reachability for unlimited holding period
+                alive = code in cur_carry
+                t1_day0_locked = cur_carry.get(code, 0) == 1
+                clocs = cand_locs_by_code.get(code, set())
+                bar_by_loc = {int(b[0]): b for b in out_bars}
+                for loc in range(sloc, n_m):
+                    if alive and not (loc == 0 and t1_day0_locked):
+                        b = bar_by_loc.get(loc)
+                        if b is not None:
+                            flags = int(b[7])
+                            if flags & 1:
+                                is_st = bool(flags & 2)
+                                close_p = float(b[4])
+                                pc = float(b[5])
+                                raw_ma10 = float(b[6])
+                                ld, _ = calc_limit_prices(pc, code, is_st=is_st, trade_date=m_days[loc], st_change_date=st_change_date)
+                                closed_ld = ld > 0 and close_p <= ld + 1e-6
+                                if (not closed_ld) and raw_ma10 > 0 and close_p < raw_ma10:
+                                    alive = False
+                    if (loc in clocs) or ((loc - 1) in clocs):
+                        alive = True
+                if alive:
+                    next_carry[code] = 1 if (last_loc in clocs) else 0
+            else:
+                rem_new = 0
+                if code in last_cand_loc:
+                    rem_new = max(0, (last_cand_loc[code] + 1 + max_hold) - last_loc)
+                rem_prev = 0
+                if code in cur_carry:
+                    rem_prev = max(0, cur_carry[code] - n_m)
+                rem = max(rem_new, rem_prev)
 
-            # Check whether the last trading day of this month is suspended or locked at limit-down (incl. closed_ld)
-            last_bar = out_bars[-1] if (out_bars and out_bars[-1][0] == last_loc) else None
-            need_rollover_carry = False
-            if last_bar is not None:
-                flags = int(last_bar[7])
-                is_trading = bool(flags & 1)
-                is_st = bool(flags & 2)
-                if not is_trading:
-                    need_rollover_carry = True
-                else:
-                    close_p = float(last_bar[4])
-                    pc = float(last_bar[5])
-                    ld, _ = calc_limit_prices(pc, code, is_st=is_st, trade_date=last_date, st_change_date=st_change_date)
-                    if ld > 0 and close_p <= ld + 1e-6:
+                last_bar = out_bars[-1] if (out_bars and out_bars[-1][0] == last_loc) else None
+                need_rollover_carry = False
+                if last_bar is not None:
+                    flags = int(last_bar[7])
+                    is_trading = bool(flags & 1)
+                    is_st = bool(flags & 2)
+                    if not is_trading:
                         need_rollover_carry = True
+                    else:
+                        close_p = float(last_bar[4])
+                        pc = float(last_bar[5])
+                        ld, _ = calc_limit_prices(pc, code, is_st=is_st, trade_date=last_date, st_change_date=st_change_date)
+                        if ld > 0 and close_p <= ld + 1e-6:
+                            need_rollover_carry = True
 
-            if rem > 0 or need_rollover_carry:
-                next_carry[code] = rem
+                if rem > 0 or need_rollover_carry:
+                    next_carry[code] = rem
 
         carry_list = [[c, next_carry[c]] for c in sorted(next_carry)]
-        shards[ym] = {
+        shard_obj: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "ym": ym,
             "version": version,
@@ -190,6 +218,9 @@ def split_pack_into_monthly_shards(
             "dividends": m_divs,
             "carry_over": carry_list,
         }
+        if has_regime:
+            shard_obj["market_regime"] = m_regime
+        shards[ym] = shard_obj
         months_meta.append(
             {
                 "ym": ym,
@@ -242,6 +273,8 @@ def merge_monthly_shards(
 
     days: list[str] = []
     sentiment: list[float] = []
+    market_regime: list[int] = []
+    all_have_regime = True
     benchmarks: dict[str, list[float]] = {}
     stocks: dict[str, str] = {}
     daily_candidates: list[list[list[Any]]] = []
@@ -253,6 +286,11 @@ def merge_monthly_shards(
         sh_days = list(sh.get("days") or [])
         days.extend(sh_days)
         sentiment.extend(sh.get("sentiment") or [])
+        sh_reg = sh.get("market_regime")
+        if isinstance(sh_reg, list) and len(sh_reg) == len(sh_days):
+            market_regime.extend(int(x) for x in sh_reg)
+        else:
+            all_have_regime = False
         daily_candidates.extend(sh.get("daily_candidates") or [])
 
         for bc, vals in (sh.get("benchmarks") or {}).items():
@@ -274,12 +312,12 @@ def merge_monthly_shards(
 
         day_offset += len(sh_days)
 
-    return {
+    merged_out: dict[str, Any] = {
         "schema_version": int(index.get("schema_version") or SCHEMA_VERSION),
         "start_date": days[0] if days else "",
         "end_date": days[-1] if days else "",
         "score_benchmark": str(index.get("score_benchmark") or "000001"),
-        "max_hold_trading_days": int(index.get("max_hold_trading_days", 10)),
+        "max_hold_trading_days": int(index.get("max_hold_trading_days", 0)),
         "strategy": dict(index.get("strategy") or {}),
         "days": days,
         "sentiment": sentiment,
@@ -289,6 +327,9 @@ def merge_monthly_shards(
         "bars": bars,
         "dividends": dividends,
     }
+    if all_have_regime and len(market_regime) == len(days):
+        merged_out["market_regime"] = market_regime
+    return merged_out
 
 
 def write_monthly_shards(
@@ -362,7 +403,7 @@ def write_monthly_shards(
         "start_date": merged_days[0] if merged_days else str(index.get("start_date") or ""),
         "end_date": merged_days[-1] if merged_days else str(index.get("end_date") or ""),
         "score_benchmark": str(index.get("score_benchmark") or "000001"),
-        "max_hold_trading_days": int(index.get("max_hold_trading_days", 10)),
+        "max_hold_trading_days": int(index.get("max_hold_trading_days", 0)),
         "strategy": dict(index.get("strategy") or {}),
         "trading_days": merged_days,
         "months": final_months,
