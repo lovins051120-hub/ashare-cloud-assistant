@@ -47,6 +47,16 @@ function fmtYuan(v) {
   return `¥${n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+function fmtCapChipAmount(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 10000 && Number.isInteger(n / 1000)) {
+    const wan = n / 10000;
+    return `${Number.isInteger(wan) ? wan : wan.toFixed(1)}万`;
+  }
+  return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/\.?0+$/, "");
+}
+
 function calendarDayDiff(dateA, dateB) {
   if (!dateA || !dateB) return 0;
   const a = Date.parse(`${String(dateA).slice(0, 10)}T00:00:00Z`);
@@ -76,6 +86,10 @@ export function renderBacktestSubTab({
   advancedOpen = false,
   manifest = null,
   settings = {},
+  accountCapital = null,
+  runSeq = 0,
+  lastRunElapsedMs = null,
+  justCompleted = false,
 }) {
   const benchMeta = manifest?.benchmarks_meta || {};
   const getBenchName = code => benchMeta[code]?.name || DEFAULT_BENCH_NAMES[code] || code;
@@ -142,16 +156,36 @@ export function renderBacktestSubTab({
     )
     .join("");
 
-  const capChips = [
+  const userCapNum = Number(accountCapital);
+  const hasUserCap = Number.isFinite(userCapNum) && userCapNum > 0;
+  const userCapStr = hasUserCap ? String(userCapNum) : "";
+  const curCapNum = Number(f.capital);
+  const isUsingUserCap = hasUserCap && Number.isFinite(curCapNum) && Math.abs(curCapNum - userCapNum) < 0.005;
+
+  const presetCapItems = [
     { val: "5000", label: "5000" },
     { val: "10000", label: "1万" },
     { val: "50000", label: "5万" },
     { val: "100000", label: "10万" },
-  ]
-    .map(
-      c => `<button type="button" class="bt-chip ${String(f.capital || "") === c.val ? "active" : ""}" data-bt-cap="${c.val}">${c.label}</button>`
-    )
-    .join("");
+  ];
+  const capChipsList = [];
+  if (hasUserCap) {
+    capChipsList.push(
+      `<button type="button" class="bt-chip ${isUsingUserCap ? "active" : ""}" data-bt-cap="${esc(userCapStr)}" data-bt-cap-user="1">我的本金 ${esc(fmtCapChipAmount(userCapNum))}</button>`
+    );
+  }
+  for (const c of presetCapItems) {
+    const isPresetActive = !isUsingUserCap && Number.isFinite(curCapNum) && Math.abs(curCapNum - Number(c.val)) < 0.005;
+    capChipsList.push(
+      `<button type="button" class="bt-chip ${isPresetActive ? "active" : ""}" data-bt-cap="${c.val}">${c.label}</button>`
+    );
+  }
+  const capChips = capChipsList.join("");
+  const capLabelHint = hasUserCap ? " · 默认跟随账户本金" : "";
+  const capPlaceholder = hasUserCap ? `默认使用你的本金 ${fmtCapChipAmount(userCapNum)}` : "请先在顶部填我的本金，或直接输入金额";
+  const runBtnClasses = ["btn", "btn-primary", "btn-bt-run", loading ? "is-loading" : justCompleted ? "is-done" : ""]
+    .filter(Boolean)
+    .join(" ");
 
   const benchOptions = BENCHMARK_CODES.map(
     c => `<option value="${c}" ${c === benchCode ? "selected" : ""}>${esc(getBenchName(c))}</option>`
@@ -169,8 +203,8 @@ export function renderBacktestSubTab({
       ${syncNotice ? `<div class="signal-foot up" style="margin-bottom:6px;">${esc(syncNotice)}</div>` : ""}
       <form id="backtest-form" novalidate>
         <div class="field">
-          <label for="backtest-capital-input">回测本金 · 元</label>
-          <input id="backtest-capital-input" name="capital" type="number" inputmode="decimal" step="any" placeholder="例如 10000、18888、50000" value="${esc(f.capital ?? "")}" />
+          <label for="backtest-capital-input">回测本金 · 元${esc(capLabelHint)}</label>
+          <input id="backtest-capital-input" name="capital" type="number" inputmode="decimal" step="any" placeholder="${esc(capPlaceholder)}" value="${esc(f.capital ?? "")}" />
           <div class="bt-chips" style="margin-top:6px;">${capChips}</div>
         </div>
 
@@ -240,9 +274,20 @@ export function renderBacktestSubTab({
           </div>
         </details>
 
-        <button type="submit" class="btn btn-primary" style="width:100%;margin-top:10px;" ${loading ? "disabled" : ""}>
-          ${loading ? "正在加载月分片并计算…" : "立即跑一次历史行情"}
+        <button type="submit" id="btn-bt-run" class="${runBtnClasses}" style="width:100%;margin-top:10px;" ${loading ? "disabled" : ""} aria-busy="${loading ? "true" : "false"}">
+          ${
+            loading
+              ? '<span class="btn-spinner" aria-hidden="true"></span><span>正在测算历史行情…</span>'
+              : justCompleted
+              ? "<span>✓ 测算已刷新 · 再跑一次</span>"
+              : "<span>立即跑一次历史行情</span>"
+          }
         </button>
+        ${
+          !loading && runSeq > 0 && lastRunElapsedMs !== null
+            ? `<div id="bt-run-status" class="bt-run-status num">已完成第 ${Number(runSeq)} 次测算 · 耗时 ${Number(lastRunElapsedMs)}ms</div>`
+            : ""
+        }
       </form>
     </div>
   `;
@@ -379,8 +424,11 @@ export function renderBacktestSubTab({
         ? `<div class="signal-foot">截至 ${esc(s.end_date)} 仍有 ${s.open_positions_count} 只未平仓持仓，已按期末收盘价计入总资产，不强制平仓。</div>`
         : "";
 
+    const resultCardClasses = ["card", "bt-result-card", loading ? "is-loading" : "", !loading && justCompleted ? "is-fresh" : ""]
+      .filter(Boolean)
+      .join(" ");
     resultCard = `
-      <div class="card">
+      <div id="bt-result-card" class="${resultCardClasses}" data-run-seq="${Number(runSeq || 0)}">
         <div class="card-header">
           <span class="card-title">压测结果 · ${esc(s.start_date)} 至 ${esc(s.end_date)}</span>
           <span class="badge num">${s.trading_days_count} 交易日</span>

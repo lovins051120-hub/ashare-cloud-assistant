@@ -163,7 +163,7 @@ def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
     assert "enableMiddayTrading" in app_js
     assert "午盘买入建议" in app_js
     assert "micro_tag" in app_js or "microstructure" in app_js
-    assert "ashare-pwa-shell-v7" in sw_js
+    assert "ashare-pwa-shell-v8" in sw_js
 
     # Sticky overlap regression guard: .capital-bar must NOT hardcode sticky top offset under variable-height .topbar
     css = (SITE_DIR / "css" / "app.css").read_text(encoding="utf-8")
@@ -207,9 +207,9 @@ def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
     assert ">2025-12-26<" in out["crossYear"] and ">2026-12-25<" in out["crossYear"]
     assert ">06-01<" in out["sameYear"] and ">08-31<" in out["sameYear"]
 
-    # Verify sw.js v7 + independent BACKTEST_CACHE v2 + route priority before generic /data/ + old ?v= cleanup
+    # Verify sw.js v8 + independent BACKTEST_CACHE v2 + route priority before generic /data/ + old ?v= cleanup
     sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
-    assert "ashare-pwa-shell-v7" in sw_js
+    assert "ashare-pwa-shell-v8" in sw_js
     assert "ashare-backtest-pack-v2" in sw_js
     assert sw_js.index("/data/backtest/") < sw_js.index('url.pathname.includes("/data/")')
     assert "./js/backtest.js" in sw_js and "./js/backtest_view.js" in sw_js
@@ -266,8 +266,8 @@ def test_task6_expandable_params_pill_drawdown_mode_badges_and_live_views() -> N
     assert ".bt-adv-pill-open" in css and ".bt-adv-pill-close" in css
     assert ".bt-advanced[open]" in css
 
-    # 2. SW cache v7 / v2 synced with app.js cache eviction
-    assert 'SHELL_CACHE = "ashare-pwa-shell-v7"' in sw_js
+    # 2. SW cache v8 / v2 synced with app.js cache eviction
+    assert 'SHELL_CACHE = "ashare-pwa-shell-v8"' in sw_js
     assert 'BACKTEST_CACHE = "ashare-backtest-pack-v2"' in sw_js
     assert '"ashare-backtest-pack-v2"' in app_js
     assert '"ashare-backtest-pack-v1"' not in app_js
@@ -343,3 +343,83 @@ def test_task6_expandable_params_pill_drawdown_mode_badges_and_live_views() -> N
     assert "marketRegime.total_count" in app_js
     verify_block = app_js.split("function renderVerifyTab()", 1)[1].split("function renderAll()", 1)[0]
     assert "formatRegimeBadge(" in verify_block
+
+
+def test_backtest_run_animation_and_user_capital_default_sync() -> None:
+    css = (SITE_DIR / "css" / "app.css").read_text(encoding="utf-8")
+    app_js = (SITE_DIR / "js" / "app.js").read_text(encoding="utf-8")
+    bv_url = (SITE_DIR / "js" / "backtest_view.js").resolve().as_uri()
+
+    # 1. CSS tactile button press, spinner animation & result refresh pop animation
+    assert ".btn-spinner" in css and "@keyframes btSpin" in css
+    assert ".btn-bt-run.is-loading" in css and ".btn-bt-run.is-done" in css
+    assert ".bt-result-card.is-loading" in css and ".bt-result-card.is-fresh" in css
+    assert "@keyframes btResultPop" in css
+
+    # 2. app.js paints loading frame before sync simulation & syncs user capital on every account capital change
+    assert "function waitNextPaint()" in app_js
+    assert "await waitNextPaint();" in app_js
+    assert "syncBacktestCapitalWithUserAccount" in app_js
+    assert app_js.count("syncBacktestCapitalWithUserAccount({ force: true, autoRerunIfVisible: true })") >= 5
+
+    # 3. View renders loading spinner, done state, user capital quick chip (no hardcoded 6400, zero parentheses in form)
+    bv_script = f"""
+    import {{ renderBacktestSubTab }} from {json.dumps(bv_url)};
+    const baseIndex = {{ start_date: "2025-12-26", end_date: "2026-12-25", trading_days: ["2025-12-26", "2026-12-25"], months: [] }};
+    const baseManifest = {{ latest_trade_date: "2026-12-25", benchmarks_meta: {{ "000001": {{ name: "上证指数" }} }} }};
+    const baseResult = {{
+      summary: {{
+        start_date: "2025-12-26", end_date: "2026-12-25", trading_days_count: 242,
+        benchmark_code: "000001", benchmark_name: "上证指数",
+        total_return_pct: 10.0, benchmark_return_pct: 2.0, excess_return_pct: 8.0,
+        max_drawdown_pct: 6.5, final_equity: 22000,
+        win_rate_pct: 55.0, profit_loss_ratio: 1.5,
+        total_fees_paid: 50.0, fee_drag_pct: 0.25,
+        total_buys: 6, total_sells: 6, open_positions_count: 0,
+        drawdown_mode: "cooldown", pause_events_count: 0, resume_events_count: 0,
+        currently_buy_paused: false, triggered_drawdown_pause: false,
+        underperformed_benchmark: false,
+      }},
+      navHistory: [
+        {{ trade_date: "2025-12-26", unit_nav: 1.0, benchmarks: {{ "000001": {{ nav: 1.0, excess_pct: 0 }} }} }},
+        {{ trade_date: "2026-12-25", unit_nav: 1.1, benchmarks: {{ "000001": {{ nav: 1.02, excess_pct: 8.0 }} }} }},
+      ],
+      trades: [],
+    }};
+    const loadingHtml = renderBacktestSubTab({{
+      index: baseIndex,
+      form: {{ capital: "20000", startDate: "2025-12-26", endDate: "2026-12-25", preset: "1y", benchmark: "000001", commissionRate: "0.0005", free5: false, maxPositions: 2, entryMode: "close_t", drawdownMode: "cooldown" }},
+      loading: true, error: "", result: baseResult, manifest: baseManifest, settings: {{ theme: "light" }},
+      accountCapital: 20000, runSeq: 1, lastRunElapsedMs: 42, justCompleted: false,
+    }});
+    const doneHtml = renderBacktestSubTab({{
+      index: baseIndex,
+      form: {{ capital: "20000", startDate: "2025-12-26", endDate: "2026-12-25", preset: "1y", benchmark: "000001", commissionRate: "0.0005", free5: false, maxPositions: 2, entryMode: "close_t", drawdownMode: "cooldown" }},
+      loading: false, error: "", result: baseResult, manifest: baseManifest, settings: {{ theme: "light" }},
+      accountCapital: 20000, runSeq: 2, lastRunElapsedMs: 36, justCompleted: true,
+    }});
+    const noAccHtml = renderBacktestSubTab({{
+      index: baseIndex,
+      form: {{ capital: "", startDate: "2025-12-26", endDate: "2026-12-25", preset: "3m", benchmark: "000001", commissionRate: "0.0005", free5: false, maxPositions: 2, entryMode: "close_t", drawdownMode: "cooldown" }},
+      loading: false, error: "", result: null, manifest: baseManifest, settings: {{ theme: "light" }},
+      accountCapital: null, runSeq: 0, lastRunElapsedMs: null, justCompleted: false,
+    }});
+    console.log(JSON.stringify({{ loadingHtml, doneHtml, noAccHtml }}));
+    """
+    proc = subprocess.run(["node", "--input-type=module", "-e", bv_script], capture_output=True, text=True, encoding="utf-8", check=True)
+    out = json.loads(proc.stdout)
+
+    assert 'id="btn-bt-run"' in out["loadingHtml"]
+    assert "btn-spinner" in out["loadingHtml"] and "正在测算历史行情…" in out["loadingHtml"]
+    assert "bt-result-card is-loading" in out["loadingHtml"]
+    assert 'data-bt-cap-user="1"' in out["loadingHtml"] and "我的本金 2万" in out["loadingHtml"]
+
+    assert "btn-bt-run is-done" in out["doneHtml"] and "✓ 测算已刷新 · 再跑一次" in out["doneHtml"]
+    assert "bt-result-card is-fresh" in out["doneHtml"]
+    assert "已完成第 2 次测算 · 耗时 36ms" in out["doneHtml"]
+
+    assert 'data-bt-cap-user="1"' not in out["noAccHtml"]
+    assert "6400" not in out["noAccHtml"]
+    for key in ("loadingHtml", "doneHtml", "noAccHtml"):
+        form_chunk = out[key].split('<form id="backtest-form"', 1)[1].split("</form>", 1)[0]
+        assert "(" not in form_chunk and ")" not in form_chunk and "（" not in form_chunk and "）" not in form_chunk

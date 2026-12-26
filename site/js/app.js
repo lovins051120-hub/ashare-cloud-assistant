@@ -43,7 +43,22 @@ const state = {
   backtestShowAllTrades: false,
   backtestAdvancedOpen: false,
   backtestInFlight: null,
+  backtestRunSeq: 0,
+  backtestLastElapsedMs: null,
+  backtestJustCompleted: false,
+  backtestDoneTimer: null,
+  backtestCapitalCustomized: false,
 };
+
+function waitNextPaint() {
+  return new Promise(resolve => {
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    } else {
+      setTimeout(resolve, 16);
+    }
+  });
+}
 
 function getBeijingNowParts(now = new Date()) {
   const bj = new Date(now.getTime() + 8 * 3600 * 1000);
@@ -185,6 +200,9 @@ function syncBacktestFormFromAccountSettings({ overwriteCapital = true } = {}) {
       ? String(state.account.initialCapital)
       : String(prev.capital ?? "");
   state.backtestSyncNotice = notice;
+  if (overwriteCapital) {
+    state.backtestCapitalCustomized = false;
+  }
   state.backtestForm = {
     capital: capVal,
     startDate: prev.startDate || "",
@@ -199,9 +217,35 @@ function syncBacktestFormFromAccountSettings({ overwriteCapital = true } = {}) {
   };
 }
 
+function syncBacktestCapitalWithUserAccount({ force = false, autoRerunIfVisible = false } = {}) {
+  const userCap =
+    state.account && Number(state.account.initialCapital) > 0 ? String(state.account.initialCapital) : "";
+  if (!state.backtestForm) return false;
+  const curCap = String(state.backtestForm.capital || "").trim();
+  const shouldSync = force || !state.backtestCapitalCustomized || !curCap;
+  if (!shouldSync) return false;
+  if (force) {
+    state.backtestCapitalCustomized = false;
+  }
+  const changed = curCap !== userCap;
+  state.backtestForm.capital = userCap;
+  if (changed && autoRerunIfVisible && state.tab === "verify" && state.verifySubTab === "backtest" && state.backtestIndex) {
+    if (userCap) {
+      queueMicrotask(() => {
+        runLocalBacktest({ resetShowAll: true, userTriggered: true });
+      });
+    } else {
+      state.backtestResult = null;
+    }
+  }
+  return changed;
+}
+
 function initBacktestFormIfNeeded(index) {
   if (!state.backtestForm) {
     syncBacktestFormFromAccountSettings({ overwriteCapital: true });
+  } else if (!state.backtestCapitalCustomized) {
+    syncBacktestCapitalWithUserAccount({ force: false, autoRerunIfVisible: false });
   }
   const f = state.backtestForm;
   if (index && (!f.startDate || !f.endDate)) {
@@ -245,9 +289,12 @@ async function ensureBacktestIndexLoaded({ autoRun = true, forceReloadIndex = fa
   return run;
 }
 
-async function runLocalBacktest({ resetShowAll = true, skipLoadingToggle = false } = {}) {
+async function runLocalBacktest({ resetShowAll = true, skipLoadingToggle = false, userTriggered = false } = {}) {
   if (!state.backtestIndex) {
     await ensureBacktestIndexLoaded({ autoRun: true });
+    return;
+  }
+  if (state.backtestLoading && !skipLoadingToggle) {
     return;
   }
   const f = state.backtestForm || {};
@@ -272,11 +319,22 @@ async function runLocalBacktest({ resetShowAll = true, skipLoadingToggle = false
   f.startDate = rangeRes.startDate;
   f.endDate = rangeRes.endDate;
 
+  if (state.backtestDoneTimer) {
+    clearTimeout(state.backtestDoneTimer);
+    state.backtestDoneTimer = null;
+  }
+  state.backtestJustCompleted = false;
+
   if (!skipLoadingToggle) {
     state.backtestLoading = true;
     state.backtestError = "";
-    if (state.tab === "verify" && state.verifySubTab === "backtest") renderAll();
+    if (state.tab === "verify" && state.verifySubTab === "backtest") {
+      renderAll();
+      await waitNextPaint();
+    }
   }
+  const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+  let runSucceeded = false;
   try {
     const monthMetaByYm = new Map((state.backtestIndex.months || []).map(m => [String(m.ym), m]));
     const missingYms = rangeRes.requiredMonths.filter(ym => {
@@ -318,12 +376,20 @@ async function runLocalBacktest({ resetShowAll = true, skipLoadingToggle = false
         maxPositions: Number(f.maxPositions) === 1 ? 1 : 2,
       },
     });
+    const elapsedMs = Math.max(1, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt));
+    if (userTriggered && !skipLoadingToggle && elapsedMs < 260) {
+      await new Promise(resolve => setTimeout(resolve, 260 - elapsedMs));
+    }
     if (!simRes.ok) {
       state.backtestError = simRes.error;
       state.backtestResult = null;
     } else {
       state.backtestError = "";
       state.backtestResult = simRes;
+      state.backtestRunSeq += 1;
+      state.backtestLastElapsedMs = elapsedMs;
+      state.backtestJustCompleted = true;
+      runSucceeded = true;
       if (resetShowAll) state.backtestShowAllTrades = false;
     }
   } catch (err) {
@@ -332,7 +398,31 @@ async function runLocalBacktest({ resetShowAll = true, skipLoadingToggle = false
   } finally {
     if (!skipLoadingToggle) {
       state.backtestLoading = false;
-      if (state.tab === "verify" && state.verifySubTab === "backtest") renderAll();
+      if (state.tab === "verify" && state.verifySubTab === "backtest") {
+        renderAll();
+        if (runSucceeded && userTriggered) {
+          const cardEl = document.getElementById("bt-result-card");
+          if (cardEl && typeof cardEl.getBoundingClientRect === "function") {
+            const rect = cardEl.getBoundingClientRect();
+            const vh = window.innerHeight || document.documentElement?.clientHeight || 800;
+            if (rect.top > vh - 120) {
+              cardEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            }
+          }
+        }
+      }
+    }
+    if (runSucceeded) {
+      state.backtestDoneTimer = setTimeout(() => {
+        state.backtestJustCompleted = false;
+        state.backtestDoneTimer = null;
+        const runBtn = document.getElementById("btn-bt-run");
+        if (runBtn && !state.backtestLoading) {
+          runBtn.classList.remove("is-done");
+          runBtn.innerHTML = "<span>立即跑一次历史行情</span>";
+        }
+        document.getElementById("bt-result-card")?.classList.remove("is-fresh");
+      }, 1800);
     }
   }
 }
@@ -1122,6 +1212,10 @@ function renderVerifyTab() {
       advancedOpen: state.backtestAdvancedOpen,
       manifest: state.manifest,
       settings: state.settings,
+      accountCapital: state.account?.initialCapital ?? null,
+      runSeq: state.backtestRunSeq,
+      lastRunElapsedMs: state.backtestLastElapsedMs,
+      justCompleted: state.backtestJustCompleted,
     })}`;
   }
 
@@ -1347,6 +1441,9 @@ function wireEvents() {
     if (!state.backtestForm) return;
     if (t.id === "backtest-capital-input") {
       state.backtestForm.capital = t.value;
+      const userCap = state.account && Number(state.account.initialCapital) > 0 ? Number(state.account.initialCapital) : null;
+      const curNum = Number(t.value);
+      state.backtestCapitalCustomized = !(userCap !== null && Number.isFinite(curNum) && Math.abs(curNum - userCap) < 0.005);
     } else if (t.id === "backtest-rate-input") {
       state.backtestForm.commissionRate = t.value;
     }
@@ -1388,7 +1485,7 @@ function wireEvents() {
         state.backtestForm.endDate = r.endDate;
       }
       if (String(state.backtestForm.capital || "").trim()) {
-        await runLocalBacktest({ resetShowAll: true });
+        await runLocalBacktest({ resetShowAll: true, userTriggered: true });
       } else {
         renderAll();
       }
@@ -1399,15 +1496,19 @@ function wireEvents() {
     if (btCapBtn) {
       initBacktestFormIfNeeded(state.backtestIndex);
       state.backtestForm.capital = String(btCapBtn.dataset.btCap || "");
-      await runLocalBacktest({ resetShowAll: true });
+      state.backtestCapitalCustomized = btCapBtn.dataset.btCapUser !== "1";
+      await runLocalBacktest({ resetShowAll: true, userTriggered: true });
       return;
     }
 
     if (target.id === "btn-bt-sync-settings") {
       syncBacktestFormFromAccountSettings({ overwriteCapital: true });
       initBacktestFormIfNeeded(state.backtestIndex);
+      if (!state.backtestSyncNotice && state.account && Number(state.account.initialCapital) > 0) {
+        state.backtestSyncNotice = "已同步当前账户本金与参数";
+      }
       if (String(state.backtestForm.capital || "").trim()) {
-        await runLocalBacktest({ resetShowAll: true });
+        await runLocalBacktest({ resetShowAll: true, userTriggered: true });
       } else {
         renderAll();
       }
@@ -1564,6 +1665,7 @@ function wireEvents() {
       state.account = eng.initLocalAccount(valid.value, asOf, latestSettled);
       st.saveLocalAccount(null, state.account);
       state.editingCapital = false;
+      syncBacktestCapitalWithUserAccount({ force: true, autoRerunIfVisible: true });
       renderAll();
       return;
     }
@@ -1611,6 +1713,7 @@ function wireEvents() {
       try {
         state.account = eng.applyDeposit(state.account, val, state.manifest?.latest_trade_date || "");
         st.saveLocalAccount(null, state.account);
+        syncBacktestCapitalWithUserAccount({ force: true, autoRerunIfVisible: true });
         renderAll();
       } catch (err) {
         alert(err.message);
@@ -1624,6 +1727,7 @@ function wireEvents() {
       try {
         state.account = eng.applyWithdraw(state.account, val, state.manifest?.latest_trade_date || "");
         st.saveLocalAccount(null, state.account);
+        syncBacktestCapitalWithUserAccount({ force: true, autoRerunIfVisible: true });
         renderAll();
       } catch (err) {
         alert(err.message);
@@ -1715,7 +1819,7 @@ function wireEvents() {
         state.backtestForm.drawdownMode = e.target.value === "lock" ? "lock" : e.target.value === "off" ? "off" : "cooldown";
       }
       if (String(state.backtestForm.capital || "").trim()) {
-        await runLocalBacktest({ resetShowAll: true });
+        await runLocalBacktest({ resetShowAll: true, userTriggered: true });
       } else {
         renderAll();
       }
@@ -1734,7 +1838,7 @@ function wireEvents() {
       if (rateEl) state.backtestForm.commissionRate = rateEl.value;
       if (startEl && startEl.value) state.backtestForm.startDate = startEl.value;
       if (endEl && endEl.value) state.backtestForm.endDate = endEl.value;
-      await runLocalBacktest({ resetShowAll: true });
+      await runLocalBacktest({ resetShowAll: true, userTriggered: true });
       return;
     }
 
@@ -1764,6 +1868,7 @@ function wireEvents() {
       }
       st.saveLocalAccount(null, state.account);
       state.editingCapital = false;
+      syncBacktestCapitalWithUserAccount({ force: true, autoRerunIfVisible: true });
       renderAll();
       return;
     }
@@ -1833,6 +1938,7 @@ function wireEvents() {
       st.saveLocalAccount(null, state.account);
       closeModal();
       await runMultiDayCatchup();
+      syncBacktestCapitalWithUserAccount({ force: true, autoRerunIfVisible: true });
       renderAll();
     }
   });

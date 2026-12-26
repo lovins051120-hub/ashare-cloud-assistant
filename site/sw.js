@@ -1,4 +1,4 @@
-const SHELL_CACHE = "ashare-pwa-shell-v7";
+const SHELL_CACHE = "ashare-pwa-shell-v8";
 const BACKTEST_CACHE = "ashare-backtest-pack-v2";
 const SHELL_ASSETS = [
   "./",
