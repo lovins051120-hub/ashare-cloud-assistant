@@ -195,6 +195,19 @@ export function calcSingleOrderSize(
   const fMax = Number(feesCfg.max_roundtrip_fee_pct ?? 0.0040);
   const aMin = calcMinEconomicAmount(feesCfg);
 
+  if (Number(remainingSlots) <= 0 || Number(remainingCash) <= 0 || Number(refPrice) <= 0) {
+    return {
+      eligible: false,
+      shares: 0,
+      cash_needed: 0.0,
+      rt_fee_pct: Infinity,
+      consolidated: false,
+      high_fee_warning: false,
+      a_min: aMin,
+      reason: "当前无可开仓名额或资金",
+    };
+  }
+
   const pBuf = roundHalfUp(refPrice * (1.0 + slip), 2);
   const slots = Math.max(Number(remainingSlots), 1);
   const budgetSplit = remainingCash / slots;
@@ -204,7 +217,7 @@ export function calcSingleOrderSize(
 
   if (
     slots > 1 &&
-    (shares < lotSize || shares * refPrice < aMin) &&
+    (shares < lotSize || roundHalfUp(shares * refPrice, 2) < aMin) &&
     (remainingCash >= aMin || totalEquity < aMin)
   ) {
     shares = maxAffordableLots(pBuf, remainingCash, feesCfg, lotSize);
@@ -257,26 +270,150 @@ export function calcSingleOrderSize(
 
 export function buildEffectiveAccountCfg(userSettings = {}, accountDefaults = DEFAULT_ACCOUNT_CFG) {
   const baseFees = accountDefaults.fees || DEFAULT_ACCOUNT_CFG.fees;
-  const rC = Number(userSettings.commissionRate ?? baseFees.commission_rate);
-  const cMin = Number(userSettings.commissionMin ?? baseFees.commission_min);
+  const rC = Math.max(0, Number(userSettings.commissionRate ?? baseFees.commission_rate));
+  const cMin = Math.max(0, Number(userSettings.commissionMin ?? baseFees.commission_min));
   const rT = Number(baseFees.transfer_fee_rate ?? 0.00001);
   const rS = Number(baseFees.sell_stamp_duty_rate ?? 0.0005);
   const minTheo = 2 * rC + 2 * rT + rS;
-  const fMax = Math.max(Number(baseFees.max_roundtrip_fee_pct ?? 0.0040), minTheo + 0.0010);
+  const fMax = Math.max(Number(baseFees.max_roundtrip_fee_pct ?? 0.0040), roundHalfUp(minTheo + 0.0010, 6));
   return {
     max_positions: Math.min(2, Math.max(1, parseInt(userSettings.maxPositions ?? accountDefaults.max_positions ?? 2, 10) || 2)),
     lot_size: Number(accountDefaults.lot_size ?? 100),
     fees: {
-      commission_rate: Math.max(0, rC),
-      commission_min: Math.max(0, cMin),
+      commission_rate: rC,
+      commission_min: cMin,
       transfer_fee_rate: rT,
       sell_stamp_duty_rate: rS,
       max_roundtrip_fee_pct: fMax,
       slippage_one_way_pct: Number(baseFees.slippage_one_way_pct ?? 0.0010),
     },
+    rules: {
+      st_limit_change_date: String((accountDefaults.rules || {}).st_limit_change_date || "2026-07-06"),
+    },
     risk: {
       max_drawdown_pause_pct: Number((accountDefaults.risk || {}).max_drawdown_pause_pct ?? 0.15),
     },
+  };
+}
+
+export function calcLimitPrices(prevClose, code, isSt = false, tradeDate = "", stChangeDate = "2026-07-06") {
+  const pc = Number(prevClose);
+  if (!Number.isFinite(pc) || pc <= 0) {
+    return { limitDown: 0.0, limitUp: 0.0 };
+  }
+  const c = String(code || "").trim();
+  let pct = 0.10;
+  if (c.startsWith("30") || c.startsWith("68")) {
+    pct = 0.20;
+  } else if (c.startsWith("4") || c.startsWith("8") || c.startsWith("92")) {
+    pct = 0.30;
+  } else if (isSt) {
+    pct = tradeDate && tradeDate >= stChangeDate ? 0.10 : 0.05;
+  }
+  return {
+    limitDown: roundHalfUp(pc * (1.0 - pct), 2),
+    limitUp: roundHalfUp(pc * (1.0 + pct), 2),
+  };
+}
+
+export function calcTradeLevels({
+  refPrice,
+  prevClose,
+  code,
+  ma5 = 0,
+  strategyCfg = {},
+  tradeDate = "",
+  stChangeDate = "2026-07-06",
+}) {
+  const { limitDown, limitUp } = calcLimitPrices(prevClose, code, false, tradeDate, stChangeDate);
+  const maxBuyPrice = Math.min(roundHalfUp(refPrice * 1.015, 2), roundHalfUp(limitUp * 0.99, 2));
+  const minStop = Number(strategyCfg.stop_loss_min_pct ?? 0.03);
+  const maxStop = Number(strategyCfg.stop_loss_max_pct ?? 0.07);
+  const tpPct = Number(strategyCfg.take_profit_pct ?? 0.08);
+
+  const lowerBound = refPrice * (1.0 - maxStop);
+  const upperBound = refPrice * (1.0 - minStop);
+  const ma5Stop = ma5 > 0 ? ma5 * 0.99 : lowerBound;
+  const stopLoss = roundHalfUp(Math.min(Math.max(lowerBound, ma5Stop), upperBound), 2);
+  const takeProfit = roundHalfUp(refPrice * (1.0 + tpPct), 2);
+
+  return { limitDown, limitUp, maxBuyPrice, stopLoss, takeProfit };
+}
+
+export function computeCorporateActionAdjustment({
+  shares,
+  avgCost,
+  lastClose,
+  prevClose,
+  stopLoss,
+  takeProfit,
+  divEvent = null,
+}) {
+  const oldShares = Number(shares);
+  if (!Number.isFinite(oldShares) || oldShares <= 0) return null;
+
+  const lc = Number(lastClose || 0);
+  const pc = Number(prevClose || 0);
+  const hasGap = lc > 0 && pc > 0 && lc - pc > 0.005;
+  let ev = divEvent;
+  if (!ev && !hasGap) return null;
+
+  let cashPs = 0;
+  let stockPs = 0;
+  let cashDivTotal = 0;
+  let newShares = oldShares;
+  let exFactor = 1.0;
+  let isGapFallback = false;
+
+  if (ev) {
+    cashPs = Number(ev.cash_div_per_share ?? ev.cashDivPerShare ?? 0);
+    stockPs = Number(ev.stock_div_per_share ?? ev.stockDivPerShare ?? 0);
+    if (cashPs <= 0 && stockPs <= 0) {
+      if (!hasGap) return null;
+      ev = null;
+    } else {
+      cashDivTotal = roundHalfUp(oldShares * cashPs, 2);
+      newShares = Math.trunc(roundHalfUp(oldShares * (1.0 + stockPs), 0));
+      if (pc > 0 && lc > 0) {
+        exFactor = pc / lc;
+      } else {
+        exFactor = 1.0 + stockPs > 0 ? 1.0 / (1.0 + stockPs) : 1.0;
+      }
+      isGapFallback = false;
+    }
+  }
+
+  if (!ev) {
+    exFactor = pc / lc;
+    if (!(exFactor >= 0.05 && exFactor < 1.0)) return null;
+    cashPs = 0;
+    stockPs = 0;
+    cashDivTotal = roundHalfUp((lc - pc) * oldShares, 2);
+    newShares = oldShares;
+    isGapFallback = true;
+  }
+
+  const newAvgCost = roundHalfUp(
+    Math.max(0.01, (Number(avgCost) * oldShares - cashDivTotal) / Math.max(newShares, 1)),
+    4
+  );
+  const newStopLoss = Number(stopLoss) > 0 ? roundHalfUp(Number(stopLoss) * exFactor, 2) : 0.0;
+  const newTakeProfit = Number(takeProfit) > 0 ? roundHalfUp(Number(takeProfit) * exFactor, 2) : 0.0;
+  const newLastClose = pc > 0 ? roundHalfUp(pc, 2) : roundHalfUp(lc, 2);
+
+  return {
+    applied: true,
+    newShares,
+    deltaShares: newShares - oldShares,
+    cashDivTotal,
+    newAvgCost,
+    newStopLoss,
+    newTakeProfit,
+    newLastClose,
+    exFactor,
+    cashPerShare: cashPs,
+    stockPerShare: stockPs,
+    isGapFallback,
   };
 }
 
@@ -851,28 +988,24 @@ export function settleLocalAccountDay(
     if (!q || q.suspended) continue;
     if (pos.lastExDivDate === tradeDate) continue;
 
-    const matched = (q.corporate_actions || []).find(ev => ev.ex_dividend_date === tradeDate);
-    const hasGap = pos.lastClose > 0 && q.prev_close > 0 && pos.lastClose - q.prev_close > 0.005;
-    if (matched || hasGap) {
-      const oldShares = pos.shares;
-      let cashDivTotal = 0;
-      let newShares = oldShares;
-      let exFactor = q.prev_close > 0 && pos.lastClose > 0 ? q.prev_close / pos.lastClose : 1.0;
-      if (matched) {
-        cashDivTotal = roundHalfUp(oldShares * Number(matched.cash_div_per_share || 0), 2);
-        newShares = Math.round(oldShares * (1 + Number(matched.stock_div_per_share || 0)));
-      } else if (exFactor >= 0.05 && exFactor < 1.0) {
-        cashDivTotal = roundHalfUp((pos.lastClose - q.prev_close) * oldShares, 2);
-      } else {
-        continue;
-      }
-      next.cash = roundHalfUp(next.cash + cashDivTotal, 2);
-      pos.avgCost = roundHalfUp(Math.max(0.01, (pos.avgCost * oldShares - cashDivTotal) / Math.max(newShares, 1)), 4);
-      pos.shares = newShares;
-      if (pos.buyDate < tradeDate) pos.sellableShares = newShares;
-      if (pos.stopLoss > 0) pos.stopLoss = roundHalfUp(pos.stopLoss * exFactor, 2);
-      if (pos.takeProfit > 0) pos.takeProfit = roundHalfUp(pos.takeProfit * exFactor, 2);
-      pos.lastClose = roundHalfUp(q.prev_close, 2);
+    const matched = (q.corporate_actions || []).find(ev => ev.ex_dividend_date === tradeDate) || null;
+    const adj = computeCorporateActionAdjustment({
+      shares: pos.shares,
+      avgCost: pos.avgCost,
+      lastClose: pos.lastClose,
+      prevClose: q.prev_close,
+      stopLoss: pos.stopLoss,
+      takeProfit: pos.takeProfit,
+      divEvent: matched,
+    });
+    if (adj) {
+      next.cash = roundHalfUp(next.cash + adj.cashDivTotal, 2);
+      pos.avgCost = adj.newAvgCost;
+      pos.shares = adj.newShares;
+      if (pos.buyDate < tradeDate) pos.sellableShares = adj.newShares;
+      pos.stopLoss = adj.newStopLoss;
+      pos.takeProfit = adj.newTakeProfit;
+      pos.lastClose = adj.newLastClose;
       pos.lastExDivDate = tradeDate;
       next.trades.unshift({
         tradeId: `${tradeDate}:DIVIDEND:${pos.code}`,
@@ -880,12 +1013,12 @@ export function settleLocalAccountDay(
         side: "DIVIDEND",
         code: pos.code,
         name: pos.name,
-        shares: newShares - oldShares,
+        shares: adj.deltaShares,
         execPrice: pos.lastClose,
         commission: 0,
         transferFee: 0,
         stampDuty: 0,
-        netAmount: cashDivTotal,
+        netAmount: adj.cashDivTotal,
         realizedPnl: 0,
         triggerSource: "dividend",
         reason: "除权除息自动调整",

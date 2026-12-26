@@ -1,27 +1,29 @@
-"""Local offline no-lookahead historical backtest & risk-mechanics stress tester (SH+SZ via baostock).
+"""Unified no-lookahead historical backtest kernel & local baostock loader.
 
 Design invariants:
-- Strictly local offline (never run in GitHub Actions; caches under gitignored data/backtest_cache/).
-- Covers SH+SZ A-shares (sh.*/sz.*, including delisted stocks via monthly bs.query_all_stock union;
-  baostock does not include BSE/北交所).
-- Dual-price alignment: unadjusted raw bars (adjustflag="3") for fills, lot thresholds & limit checks
-  (using exchange ex-dividend preclose); standard backward-adjusted bars (adjustflag="1", strictly
-  causal) ONLY for SH+SZ Main Board indicators, converted to Day-T unadjusted coordinate via
+- Single Source of Truth: extract_backtest_pack() extracts capital-agnostic daily sentiment,
+  5-benchmark series, all qualifying SH+SZ Main-Board candidates, unadjusted bars + causal HFQ MAs,
+  and dividends; run_pack_backtest_simulation() is the sole Python portfolio matching & risk kernel
+  (strictly two-phase causal: Phase A 09:30 Open -> Phase B Intraday & Close).
+- Dual-price alignment: unadjusted raw bars for fills, lot thresholds & limit checks;
+  backward-adjusted HFQ bars ONLY for Main-Board indicators converted to Day-T raw coordinates via
   raw_ma_equiv = raw_close * (hfq_ma / hfq_close).
-- Corporate actions (cash dividends & bonus/transfer shares) applied BEFORE stop-loss/take-profit.
+- Corporate actions applied BEFORE stop-loss/take-profit (even on suspended days with explicit events).
+- All monetary, NAV, drawdown, return, win-rate, and share-split calculations use round_half_up
+  for 100% numerical parity with site/js/backtest.js.
 - Never auto-overwrites config/settings.json live composite thresholds.
 """
 
 from __future__ import annotations
 
+import copy
 import csv
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Mapping
 
-from ashare.account.paper import apply_corporate_actions
 from ashare.calendar import TradingCalendar
 from ashare.config import DATA_DIR, load_account_config, load_settings
 from ashare.engine.screener import (
@@ -45,6 +47,8 @@ BENCHMARK_TO_BS_CODE: dict[str, str] = {
     "399006": "sz.399006",
     "000688": "sh.000688",
 }
+
+BENCHMARK_CODES: tuple[str, ...] = ("000001", "000300", "399001", "399006", "000688")
 
 
 def to_bs_code(code: str) -> str:
@@ -76,6 +80,107 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def build_effective_account_cfg(
+    account_cfg: Mapping[str, Any] | None = None,
+    *,
+    commission_rate: float | None = None,
+    commission_min: float | None = None,
+    max_positions: int | None = None,
+) -> dict[str, Any]:
+    """Normalize account config matching site/js/engine.js::buildEffectiveAccountCfg (uplifts f_max on high rates & preserves rules)."""
+    base = copy.deepcopy(dict(account_cfg if account_cfg is not None else load_account_config()))
+    base_fees = dict(base.get("fees") or {})
+    r_c = max(0.0, float(commission_rate if commission_rate is not None else base_fees.get("commission_rate", 0.0005)))
+    c_min = max(0.0, float(commission_min if commission_min is not None else base_fees.get("commission_min", 5.0)))
+    r_t = float(base_fees.get("transfer_fee_rate", 0.00001))
+    r_s = float(base_fees.get("sell_stamp_duty_rate", 0.0005))
+    min_theo = 2.0 * r_c + 2.0 * r_t + r_s
+    f_max = max(float(base_fees.get("max_roundtrip_fee_pct", 0.0040)), round_half_up(min_theo + 0.0010, 6))
+
+    base_fees["commission_rate"] = r_c
+    base_fees["commission_min"] = c_min
+    base_fees["max_roundtrip_fee_pct"] = f_max
+
+    raw_max_pos = max_positions if max_positions is not None else base.get("max_positions", 2)
+    eff_max_pos = 1 if int(raw_max_pos) == 1 else 2
+
+    return {
+        "max_positions": eff_max_pos,
+        "lot_size": int(base.get("lot_size", 100)),
+        "fees": base_fees,
+        "rules": dict(base.get("rules") or {"st_limit_change_date": "2026-07-06"}),
+        "risk": dict(base.get("risk") or {"max_drawdown_pause_pct": 0.15}),
+    }
+
+
+def compute_corporate_action_adjustment(
+    *,
+    shares: int,
+    avg_cost: float,
+    last_close: float,
+    prev_close: float,
+    stop_loss: float,
+    take_profit: float,
+    div_event: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Stateless pure corporate-action calculator shared by Python backtest & mirrored in site/js/engine.js."""
+    old_shares = int(shares)
+    if old_shares <= 0:
+        return None
+
+    has_gap = last_close > 0 and prev_close > 0 and (last_close - prev_close) > 0.005
+    if div_event is None and not has_gap:
+        return None
+
+    if div_event is not None:
+        cash_ps = float(div_event.get("cash_div_per_share") or 0.0)
+        stock_ps = float(div_event.get("stock_div_per_share") or 0.0)
+        if cash_ps <= 0 and stock_ps <= 0:
+            if not has_gap:
+                return None
+            div_event = None
+        else:
+            cash_div_total = round_half_up(old_shares * cash_ps, 2)
+            new_shares = int(round_half_up(old_shares * (1.0 + stock_ps), 0))
+            if prev_close > 0 and last_close > 0:
+                ex_factor = prev_close / last_close
+            else:
+                ex_factor = (1.0 / (1.0 + stock_ps)) if (1.0 + stock_ps) > 0 else 1.0
+            is_gap_fallback = False
+
+    if div_event is None:
+        ex_factor = prev_close / last_close
+        if not (0.05 <= ex_factor < 1.0):
+            return None
+        cash_ps = 0.0
+        stock_ps = 0.0
+        cash_div_total = round_half_up((last_close - prev_close) * old_shares, 2)
+        new_shares = old_shares
+        is_gap_fallback = True
+
+    new_avg_cost = round_half_up(
+        max(0.01, (float(avg_cost) * old_shares - cash_div_total) / max(new_shares, 1)),
+        4,
+    )
+    new_stop_loss = round_half_up(float(stop_loss) * ex_factor, 2) if float(stop_loss) > 0 else 0.0
+    new_take_profit = round_half_up(float(take_profit) * ex_factor, 2) if float(take_profit) > 0 else 0.0
+    new_last_close = round_half_up(prev_close, 2) if prev_close > 0 else round_half_up(last_close, 2)
+    return {
+        "applied": True,
+        "new_shares": new_shares,
+        "delta_shares": new_shares - old_shares,
+        "cash_div_total": cash_div_total,
+        "new_avg_cost": new_avg_cost,
+        "new_stop_loss": new_stop_loss,
+        "new_take_profit": new_take_profit,
+        "new_last_close": new_last_close,
+        "ex_factor": ex_factor,
+        "cash_per_share": cash_ps,
+        "stock_per_share": stock_ps,
+        "is_gap_fallback": is_gap_fallback,
+    }
+
+
 def compute_proxy_sentiment(
     *,
     up_count: int,
@@ -87,9 +192,7 @@ def compute_proxy_sentiment(
     sh_sz_turnover_yuan: float,
     avg_20d_turnover_yuan: float,
 ) -> float:
-    """Daily proxy market sentiment (0-100) per v4 plan:
-    breadth(35) + zt/dt net(30) + max_lb(15) + 20d volume ratio(20).
-    """
+    """Daily proxy market sentiment (0-100): breadth(35) + zt/dt net(30) + max_lb(15) + 20d volume ratio(20)."""
     total = max(up_count + down_count + flat_count, 1)
     up_ratio = up_count / total
     s_breadth = 35.0 * clamp((up_ratio - 0.15) / 0.70, 0.0, 1.0)
@@ -101,7 +204,7 @@ def compute_proxy_sentiment(
         s_vol = 20.0 * clamp((vol_ratio - 0.65) / 0.70, 0.0, 1.0)
     else:
         s_vol = 10.0
-    return round(clamp(s_breadth + s_zt + s_lb + s_vol, 0.0, 100.0), 1)
+    return round_half_up(clamp(s_breadth + s_zt + s_lb + s_vol, 0.0, 100.0), 1)
 
 
 def compute_proxy_stock_score(
@@ -115,9 +218,7 @@ def compute_proxy_stock_score(
     turnover_rate_pct: float,
     excess_5d_pct: float,
 ) -> float:
-    """Daily proxy stock score (0-100) per v4 plan:
-    45*(live_trend_vol_30/30) + 30*(live_turnover_20/20) + 25*clamp((excess_5d_pct+2)/12, 0, 1).
-    """
+    """Daily proxy stock score (0-100): 45*(trend_vol_30/30) + 30*(turnover_20/20) + 25*excess_5d."""
     s5 = score_stock_5dim(
         close=hfq_close,
         ma5=hfq_ma5,
@@ -134,7 +235,7 @@ def compute_proxy_stock_score(
     trend_45 = 45.0 * (s5["components"]["trend_vol_30"] / 30.0)
     turn_30 = 30.0 * (s5["components"]["turnover_20"] / 20.0)
     excess_25 = 25.0 * clamp((excess_5d_pct + 2.0) / 12.0, 0.0, 1.0)
-    return round(clamp(trend_45 + turn_30 + excess_25, 0.0, 100.0), 1)
+    return round_half_up(clamp(trend_45 + turn_30 + excess_25, 0.0, 100.0), 1)
 
 
 def convert_hfq_ma_to_raw(raw_close: float, hfq_close: float, hfq_ma: float) -> float:
@@ -146,7 +247,7 @@ def convert_hfq_ma_to_raw(raw_close: float, hfq_close: float, hfq_ma: float) -> 
 
 @dataclass
 class BacktestDataset:
-    """In-memory historical SH+SZ dataset consumed by the pure no-lookahead simulation kernel."""
+    """In-memory historical SH+SZ dataset consumed by extract_backtest_pack()."""
 
     trading_days: list[str]
     raw_bars: dict[str, dict[str, dict[str, Any]]]  # code -> {date -> bar}
@@ -154,6 +255,7 @@ class BacktestDataset:
     ipo_dates: dict[str, str]  # code -> YYYY-MM-DD
     dividends: dict[str, list[dict[str, Any]]]  # code -> list of ex-div events
     benchmarks: dict[str, dict[str, dict[str, Any]]]  # bench_code -> {date -> {close, amount}}
+    stock_names: dict[str, str] = field(default_factory=dict)  # code -> Chinese short name
 
 
 def _build_sorted_dates_per_code(bars_by_code: Mapping[str, Mapping[str, dict[str, Any]]]) -> dict[str, list[str]]:
@@ -178,52 +280,36 @@ def _listed_days_for_backtest(
     if ipo:
         if trade_date < ipo:
             return 0
-        # Approximate trading days from calendar days when outside TradingCalendar start
         diff_cal = (date.fromisoformat(trade_date) - date.fromisoformat(ipo)).days
         return max(len(code_dates_upto_t), int(diff_cal * 0.68))
     return len(code_dates_upto_t)
 
 
-def run_backtest_simulation(
+def extract_backtest_pack(
     dataset: BacktestDataset,
     *,
     start_date: str,
     end_date: str,
-    initial_capital: float,
-    benchmark_code: str = "000001",
-    entry_mode: str = "close_t",
-    account_cfg: Mapping[str, Any] | None = None,
+    score_benchmark_code: str = "000001",
     settings_cfg: Mapping[str, Any] | None = None,
+    account_cfg: Mapping[str, Any] | None = None,
     cal: TradingCalendar | None = None,
     max_hold_trading_days: int = 10,
+    extra_codes: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Run strictly causal historical simulation on BacktestDataset.
+    """Strictly causal capital-agnostic feature extractor producing the unified in-memory backtest pack.
 
-    entry_mode:
-      - 'close_t': approximate 14:35 entry using Day-T unadjusted close (excluding sealed limit-up)
-      - 'open_t1': sensitivity check entering Day-(T+1) unadjusted open (excluding one-word limit-up)
+    - Keeps ALL qualifying Main-Board candidates per day (no arbitrary Top-40 truncation).
+    - Preserves 4-decimal precision for raw_ma5_equiv and raw_ma10_equiv.
+    - Keeps full bars from first appearance (or day 0 for extra_codes) through end_date.
     """
-    if entry_mode not in ("close_t", "open_t1"):
-        raise ValueError(f"Unsupported entry_mode: {entry_mode}")
-    if initial_capital <= 0:
-        raise ValueError("initial_capital 必须大于 0")
-
     cfg = account_cfg if account_cfg is not None else load_account_config()
     settings = settings_cfg if settings_cfg is not None else load_settings()
-    fees_cfg = cfg["fees"]
     rules_cfg = cfg.get("rules") or {}
-    risk_cfg = cfg.get("risk") or {}
     filters_cfg = settings.get("filters") or {}
     strategy_cfg = settings.get("strategy") or {}
 
-    slip = float(fees_cfg.get("slippage_one_way_pct", 0.0010))
-    f_max = float(fees_cfg["max_roundtrip_fee_pct"])
-    lot_size = int(cfg.get("lot_size", 100))
-    max_positions = int(cfg.get("max_positions", 2))
-    max_dd_pct = float(risk_cfg.get("max_drawdown_pause_pct", 0.15))
     st_change_date = str(rules_cfg.get("st_limit_change_date") or "2026-07-06")
-    a_min = calc_min_economic_amount(fees_cfg)
-
     min_listed_days = int(filters_cfg.get("min_listed_trading_days", 60))
     min_turnover_5d = float(filters_cfg.get("min_avg_turnover_5d_yuan", 1e8))
     min_tr_pct = float(filters_cfg.get("min_turnover_rate_pct", 1.5))
@@ -236,38 +322,31 @@ def run_backtest_simulation(
     if not sim_days:
         raise ValueError(f"回测区间 [{start_date}, {end_date}] 内无交易日")
 
-    # Pre-index strictly causal rolling structures
-    bench_map = dataset.benchmarks.get(benchmark_code) or {}
     sh_bench = dataset.benchmarks.get("000001") or {}
     sz_bench = dataset.benchmarks.get("399001") or {}
+    eff_score_bench_code = score_benchmark_code if dataset.benchmarks.get(score_benchmark_code) else "000001"
+    if not dataset.benchmarks.get(eff_score_bench_code) and dataset.benchmarks:
+        eff_score_bench_code = next(iter(dataset.benchmarks.keys()))
+    score_bench_map = dataset.benchmarks.get(eff_score_bench_code) or {}
+
     raw_dates_by_code = _build_sorted_dates_per_code(dataset.raw_bars)
     hfq_dates_by_code = _build_sorted_dates_per_code(dataset.hfq_bars)
 
-    # Track consecutive limit-up counts across all_days (strictly causal: Day T depends ONLY on <= T)
     prev_lbc: dict[str, int] = {}
     daily_turnover_hist: list[float] = []
+    score_bench_dates_seen: list[str] = []
 
-    state: dict[str, Any] = {
-        "cash": round_half_up(initial_capital, 2),
-        "total_shares_units": round_half_up(initial_capital, 2),
-        "unit_nav": 1.0,
-        "peak_unit_nav": 1.0,
-        "current_drawdown_pct": 0.0,
-        "buy_paused": False,
-        "positions": [],
-    }
-    pending_t1_buys: list[dict[str, Any]] = []
-    trades: list[dict[str, Any]] = []
-    nav_curve: list[dict[str, Any]] = []
-    daily_signals: dict[str, list[str]] = {}
-    total_fees_paid = 0.0
+    sentiments: list[float] = []
+    benchmarks_out: dict[str, list[float]] = {bc: [] for bc in BENCHMARK_CODES}
+    last_bench_close: dict[str, float] = {bc: 0.0 for bc in BENCHMARK_CODES}
+    daily_candidates_out: list[list[list[Any]]] = []
 
-    # Benchmark anchor (first sim_day's prev close or close)
-    bench_base = 0.0
-    bench_dates_seen: list[str] = []
+    # Track earliest sim_day index where each stock must have bars
+    first_needed_idx: dict[str, int] = {str(c): 0 for c in (extra_codes or ()) if str(c) in dataset.raw_bars}
+    sim_idx = 0
 
     for td in all_days:
-        # Compute daily SH+SZ market turnover strictly on Day td
+        # 1. SH+SZ daily market turnover strictly on Day td
         sh_amt = float((sh_bench.get(td) or {}).get("amount", 0.0))
         sz_amt = float((sz_bench.get(td) or {}).get("amount", 0.0))
         market_turnover = sh_amt + sz_amt
@@ -278,10 +357,9 @@ def run_backtest_simulation(
                 if td in dmap
             )
 
-        # Compute SH+SZ breadth, ZT/DT (non-ST & listed >5d), and consecutive limit-up height
+        # 2. SH+SZ breadth, ZT/DT (non-ST & listed >5d), max_lb
         up_cnt = down_cnt = flat_cnt = zt_cnt = dt_cnt = 0
         cur_lbc: dict[str, int] = {}
-        zt_today: set[str] = set()
 
         for code, dmap in dataset.raw_bars.items():
             bar = dmap.get(td)
@@ -298,8 +376,7 @@ def run_backtest_simulation(
             else:
                 flat_cnt += 1
 
-            is_st = bool(_safe_int(bar.get("isST"), 0))
-            if is_st:
+            if bool(_safe_int(bar.get("isST"), 0)):
                 continue
             dates_upto = [x for x in raw_dates_by_code[code] if x <= td]
             listed_d = _listed_days_for_backtest(code, td, dataset.ipo_dates, cal, dates_upto)
@@ -309,7 +386,6 @@ def run_backtest_simulation(
             ld, lu = calc_limit_prices(pc, code, is_st=False, trade_date=td, st_change_date=st_change_date)
             if lu > 0 and cl >= lu - 1e-6:
                 zt_cnt += 1
-                zt_today.add(code)
                 cur_lbc[code] = prev_lbc.get(code, 0) + 1
             elif ld > 0 and cl <= ld + 1e-6:
                 dt_cnt += 1
@@ -330,248 +406,41 @@ def run_backtest_simulation(
         prev_lbc = cur_lbc
         if market_turnover > 0:
             daily_turnover_hist.append(market_turnover)
-        if td in bench_map and _safe_float(bench_map[td].get("close")) > 0:
-            bench_dates_seen.append(td)
+        if td in score_bench_map and _safe_float(score_bench_map[td].get("close")) > 0:
+            score_bench_dates_seen.append(td)
+
+        for bc in BENCHMARK_CODES:
+            b_cl = _safe_float(((dataset.benchmarks.get(bc) or {}).get(td) or {}).get("close"))
+            if b_cl > 0:
+                last_bench_close[bc] = round_half_up(b_cl, 2)
 
         if td < start_date:
             continue
 
-        # Anchor benchmark on first sim day
-        b_bar = bench_map.get(td) or {}
-        b_close = _safe_float(b_bar.get("close"))
-        if bench_base <= 0 and b_close > 0:
-            bench_base = _safe_float(b_bar.get("preclose")) or b_close
+        sentiments.append(sentiment_score)
+        for bc in BENCHMARK_CODES:
+            benchmarks_out[bc].append(last_bench_close[bc])
 
-        # 0. Loading invariants: T+1 unlock & corporate actions BEFORE matching
-        for pos in state["positions"]:
-            if pos["buy_date"] < td:
-                pos["sellable_shares"] = int(pos["shares"])
-                pos["hold_days"] = int(pos.get("hold_days", 0)) + 1
-
-        pos_prev_closes = {
-            pos["code"]: _safe_float((dataset.raw_bars.get(pos["code"], {}).get(td) or {}).get("preclose"))
-            for pos in state["positions"]
-        }
-        div_rows = apply_corporate_actions(
-            state,
-            target_trade_date=td,
-            position_prev_closes=pos_prev_closes,
-            dividend_events_by_code=dataset.dividends,
-            existing_trades=trades,
-        )
-        trades.extend(div_rows)
-
-        # 1. Execute T+1 open_t1 pending buys (queued at end of T-1) BEFORE intraday exits?
-        # No: settle existing SELLs first, then execute open_t1 BUYs (T+1 bought today cannot sell today).
-        remaining_positions: list[dict[str, Any]] = []
-        for pos in list(state["positions"]):
-            code = pos["code"]
-            bar = (dataset.raw_bars.get(code) or {}).get(td)
-            if bar is None or _safe_int(bar.get("tradestatus"), 1) != 1 or _safe_float(bar.get("volume")) <= 0:
-                remaining_positions.append(pos)
-                continue
-
-            open_p = _safe_float(bar["open"])
-            high_p = _safe_float(bar["high"])
-            low_p = _safe_float(bar["low"])
-            close_p = _safe_float(bar["close"])
-            pc = _safe_float(bar.get("preclose") or pos["last_close"])
-            is_st_pos = bool(_safe_int(bar.get("isST"), 0))
-            ld, lu = calc_limit_prices(pc, code, is_st=is_st_pos, trade_date=td, st_change_date=st_change_date)
-            one_word_ld = ld > 0 and high_p <= ld + 1e-6
-            closed_ld = ld > 0 and close_p <= ld + 1e-6
-
-            # Compute Day-T raw_ma10_equiv strictly causally from hfq_bars <= td
-            raw_ma10_equiv = 0.0
-            hfq_dmap = dataset.hfq_bars.get(code) or {}
-            hfq_dts = [x for x in hfq_dates_by_code.get(code, []) if x <= td]
-            if len(hfq_dts) >= 10 and td in hfq_dmap:
-                hfq_closes_10 = [_safe_float(hfq_dmap[x]["close"]) for x in hfq_dts[-10:]]
-                hfq_c = hfq_closes_10[-1]
-                hfq_ma10 = sum(hfq_closes_10) / 10.0
-                raw_ma10_equiv = convert_hfq_ma_to_raw(close_p, hfq_c, hfq_ma10)
-
-            sellable = int(pos["sellable_shares"])
-            raw_sell_px: float | None = None
-            sell_reason = ""
-            trigger_src = ""
-
-            if sellable > 0:
-                if one_word_ld:
-                    if pos.get("pending_sell_rollover") or open_p <= pos["stop_loss"]:
-                        pos["pending_sell_rollover"] = True
-                        pos["rollover_reason"] = pos.get("rollover_reason") or "一字跌停卖不出顺延"
-                elif pos.get("pending_sell_rollover"):
-                    raw_sell_px = open_p
-                    trigger_src = "rollover_sell"
-                    sell_reason = pos.get("rollover_reason") or "跌停顺延开盘卖出"
-                elif open_p <= pos["stop_loss"]:
-                    raw_sell_px = open_p
-                    trigger_src = "stop_loss"
-                    sell_reason = "跳空低开止损"
-                elif open_p >= pos["take_profit"]:
-                    raw_sell_px = open_p
-                    trigger_src = "take_profit"
-                    sell_reason = "高开止盈"
-                elif low_p <= pos["stop_loss"]:
-                    raw_sell_px = pos["stop_loss"]
-                    trigger_src = "stop_loss"
-                    sell_reason = "盘中触及止损"
-                elif high_p >= pos["take_profit"]:
-                    raw_sell_px = pos["take_profit"]
-                    trigger_src = "take_profit"
-                    sell_reason = "盘中达到止盈"
-                elif (raw_ma10_equiv > 0 and close_p < raw_ma10_equiv) or int(pos.get("hold_days", 0)) >= max_hold_trading_days:
-                    why = "收盘跌破10日线" if (raw_ma10_equiv > 0 and close_p < raw_ma10_equiv) else f"持仓满{max_hold_trading_days}交易日"
-                    if closed_ld:
-                        pos["pending_sell_rollover"] = True
-                        pos["rollover_reason"] = f"{why}(收盘封跌停顺延)"
-                    else:
-                        raw_sell_px = close_p
-                        trigger_src = "close_exit"
-                        sell_reason = why
-
-            if raw_sell_px is not None:
-                exec_px = max(round_half_up(raw_sell_px * (1.0 - slip), 2), ld) if ld > 0 else round_half_up(raw_sell_px * (1.0 - slip), 2)
-                if lu > 0:
-                    exec_px = min(exec_px, lu)
-                gross = round_half_up(sellable * exec_px, 2)
-                f = calc_sell_fee(gross, fees_cfg)
-                net_amt = round_half_up(gross - f["total"], 2)
-                pnl = round_half_up(net_amt - pos["avg_cost"] * sellable, 2)
-                state["cash"] = round_half_up(state["cash"] + net_amt, 2)
-                total_fees_paid = round_half_up(total_fees_paid + f["total"], 2)
-                trades.append(
-                    {
-                        "trade_id": f"{td}:SELL:{code}",
-                        "trade_date": td,
-                        "side": "SELL",
-                        "code": code,
-                        "shares": sellable,
-                        "exec_price": exec_px,
-                        "gross_amount": gross,
-                        "fee_total": f["total"],
-                        "net_amount": net_amt,
-                        "realized_pnl": pnl,
-                        "trigger_source": trigger_src,
-                        "reason": sell_reason,
-                    }
-                )
-            else:
-                pos["last_close"] = round_half_up(close_p, 2)
-                remaining_positions.append(pos)
-
-        state["positions"] = remaining_positions
-
-        # 2. If entry_mode == 'open_t1', execute signals queued from T-1 at today's open
-        if entry_mode == "open_t1" and pending_t1_buys and not state["buy_paused"]:
-            cur_mv = sum(p["shares"] * p["last_close"] for p in state["positions"])
-            cur_eq = round_half_up(state["cash"] + cur_mv, 2)
-            for order in pending_t1_buys:
-                if len(state["positions"]) >= max_positions:
-                    break
-                code = order["code"]
-                if any(p["code"] == code for p in state["positions"]):
-                    continue
-                bar = (dataset.raw_bars.get(code) or {}).get(td)
-                if bar is None or _safe_int(bar.get("tradestatus"), 1) != 1 or _safe_float(bar.get("volume")) <= 0:
-                    continue
-                open_p = _safe_float(bar["open"])
-                low_p = _safe_float(bar["low"])
-                close_p = _safe_float(bar["close"])
-                pc = _safe_float(bar.get("preclose") or open_p)
-                ld, lu = calc_limit_prices(pc, code, is_st=False, trade_date=td, st_change_date=st_change_date)
-                # Cannot buy one-word limit-up or above chase cap
-                if lu > 0 and low_p >= lu - 1e-6:
-                    continue
-                if order["max_buy_price"] > 0 and open_p > order["max_buy_price"] + 1e-6:
-                    continue
-                slots_left = max_positions - len(state["positions"])
-                sizing = calc_single_order_size(
-                    open_p,
-                    remaining_cash=state["cash"],
-                    remaining_slots=slots_left,
-                    total_equity=cur_eq,
-                    account_cfg=cfg,
-                )
-                if not sizing["eligible"]:
-                    continue
-                exec_px = min(round_half_up(open_p * (1.0 + slip), 2), lu) if lu > 0 else round_half_up(open_p * (1.0 + slip), 2)
-                shares = sizing["shares"]
-                gross = round_half_up(shares * exec_px, 2)
-                f = calc_buy_fee(gross, fees_cfg)
-                net_amt = round_half_up(gross + f["total"], 2)
-                if net_amt > state["cash"] + 1e-9:
-                    continue
-                state["cash"] = round_half_up(state["cash"] - net_amt, 2)
-                total_fees_paid = round_half_up(total_fees_paid + f["total"], 2)
-                lv = calc_trade_levels(
-                    ref_price=exec_px,
-                    prev_close=pc,
-                    code=code,
-                    ma5=order["raw_ma5_equiv"],
-                    strategy_cfg=strategy_cfg,
-                    trade_date=td,
-                )
-                state["positions"].append(
-                    {
-                        "code": code,
-                        "shares": shares,
-                        "sellable_shares": 0,
-                        "avg_cost": round_half_up(net_amt / shares, 4),
-                        "buy_date": td,
-                        "hold_days": 0,
-                        "last_close": round_half_up(close_p, 2),
-                        "stop_loss": lv["stop_loss"],
-                        "take_profit": lv["take_profit"],
-                        "pending_sell_rollover": False,
-                        "rollover_reason": "",
-                    }
-                )
-                trades.append(
-                    {
-                        "trade_id": f"{td}:BUY:{code}",
-                        "trade_date": td,
-                        "side": "BUY",
-                        "code": code,
-                        "shares": shares,
-                        "exec_price": exec_px,
-                        "gross_amount": gross,
-                        "fee_total": f["total"],
-                        "net_amount": net_amt,
-                        "realized_pnl": 0.0,
-                        "trigger_source": "open_t1",
-                        "reason": f"代理分{order['score']:.1f}(次日开盘对照)",
-                    }
-                )
-                if sizing["consolidated"] or (cur_eq >= a_min and state["cash"] < a_min):
-                    break
-            pending_t1_buys = []
-
-        # 3. Day-T signal generation (strictly using data <= td)
-        # Benchmark 5-day return strictly <= td
-        bench_5d_pct = 0.0
-        if len(bench_dates_seen) >= 6:
-            c_now = _safe_float(bench_map[bench_dates_seen[-1]].get("close"))
-            c_5 = _safe_float(bench_map[bench_dates_seen[-6]].get("close"))
+        # 3. Capital-agnostic Main Board candidate screening (all qualifying stocks, no held_codes filter!)
+        score_bench_5d_pct = 0.0
+        if len(score_bench_dates_seen) >= 6:
+            c_now = _safe_float(score_bench_map[score_bench_dates_seen[-1]].get("close"))
+            c_5 = _safe_float(score_bench_map[score_bench_dates_seen[-6]].get("close"))
             if c_5 > 0:
-                bench_5d_pct = (c_now - c_5) / c_5 * 100.0
+                score_bench_5d_pct = (c_now - c_5) / c_5 * 100.0
 
-        cur_mv = sum(p["shares"] * p["last_close"] for p in state["positions"])
-        cur_eq = round_half_up(state["cash"] + cur_mv, 2)
-        slots_left = max(max_positions - len(state["positions"]), 0)
-        held_codes = {p["code"] for p in state["positions"]}
-
-        day_candidates: list[dict[str, Any]] = []
-        if not state["buy_paused"] and slots_left > 0 and (sent_min <= sentiment_score <= sent_max):
+        day_cands: list[tuple[float, float, str, list[Any]]] = []
+        if sent_min <= sentiment_score <= sent_max:
             for code, hfq_dmap in dataset.hfq_bars.items():
-                if not is_main_board_stock(code) or code in held_codes:
+                if not is_main_board_stock(code):
                     continue
                 raw_bar = (dataset.raw_bars.get(code) or {}).get(td)
                 hfq_bar = hfq_dmap.get(td)
                 if raw_bar is None or hfq_bar is None:
                     continue
                 if _safe_int(raw_bar.get("tradestatus"), 1) != 1 or _safe_int(raw_bar.get("isST"), 0) != 0:
+                    continue
+                if _safe_float(raw_bar.get("volume")) <= 0:
                     continue
                 raw_close = _safe_float(raw_bar["close"])
                 raw_pc = _safe_float(raw_bar.get("preclose") or raw_close)
@@ -585,14 +454,14 @@ def run_backtest_simulation(
                 if listed_d < min_listed_days or len(dates_upto) < 21:
                     continue
 
-                # Prior 5-day average turnover strictly < td
                 prior_5_dates = dates_upto[-6:-1]
-                prior_5_amts = [_safe_float((dataset.raw_bars.get(code) or {}).get(d, {}).get("amount")) for d in prior_5_dates]
+                prior_5_amts = [
+                    _safe_float((dataset.raw_bars.get(code) or {}).get(d, {}).get("amount")) for d in prior_5_dates
+                ]
                 avg_5d_amt = sum(prior_5_amts) / len(prior_5_amts) if prior_5_amts else 0.0
                 if avg_5d_amt < min_turnover_5d:
                     continue
 
-                # Indicators strictly from hfq_bars <= td
                 hfq_closes_20 = [_safe_float(hfq_dmap[d]["close"]) for d in dates_upto[-20:]]
                 hfq_c = hfq_closes_20[-1]
                 hfq_ma5 = sum(hfq_closes_20[-5:]) / 5.0
@@ -611,15 +480,14 @@ def run_backtest_simulation(
                     hfq_high10_close=hfq_high10,
                     vol_ratio_5d=vol_ratio_5d,
                     turnover_rate_pct=tr,
-                    excess_5d_pct=stock_5d_pct - bench_5d_pct,
+                    excess_5d_pct=stock_5d_pct - score_bench_5d_pct,
                 )
                 if score < min_stock_score:
                     continue
 
-                # Limit-up headroom check on Day T unadjusted price
                 _, lu = calc_limit_prices(raw_pc, code, is_st=False, trade_date=td, st_change_date=st_change_date)
                 if lu > 0 and raw_close >= lu - 1e-6:
-                    continue  # Sealed at limit-up: cannot buy
+                    continue
                 headroom = (lu - raw_close) / raw_pc if raw_pc > 0 else 0.0
                 if headroom < 0.02 - 1e-9:
                     continue
@@ -633,164 +501,756 @@ def run_backtest_simulation(
                     strategy_cfg=strategy_cfg,
                     trade_date=td,
                 )
-                day_candidates.append(
+                day_cands.append(
+                    (
+                        -score,
+                        -amt,
+                        code,
+                        [
+                            code,
+                            score,
+                            raw_ma5_equiv,
+                            lv["max_buy_price"],
+                            lv["stop_loss"],
+                            lv["take_profit"],
+                        ],
+                    )
+                )
+                if code not in first_needed_idx:
+                    first_needed_idx[code] = sim_idx
+
+        day_cands.sort(key=lambda x: (x[0], x[1], x[2]))
+        daily_candidates_out.append([x[3] for x in day_cands])
+        sim_idx += 1
+
+    # 4. Collect bars (from first_needed_idx through end of sim_days) & dividends for every involved stock
+    sim_date_to_idx = {d: i for i, d in enumerate(sim_days)}
+    stocks_out: dict[str, str] = {}
+    bars_out: dict[str, list[list[Any]]] = {}
+    dividends_out: dict[str, list[list[Any]]] = {}
+
+    for code in sorted(first_needed_idx.keys()):
+        stocks_out[code] = str(dataset.stock_names.get(code) or code)
+        raw_dmap = dataset.raw_bars.get(code) or {}
+        hfq_dmap = dataset.hfq_bars.get(code) or {}
+        hfq_all_dts = hfq_dates_by_code.get(code) or []
+
+        # Maintain rolling pointer on hfq_all_dts for fast O(N) MA10 calculation
+        hfq_ptr = 0
+        c_bars: list[list[Any]] = []
+        start_i = first_needed_idx[code]
+        for idx in range(start_i, len(sim_days)):
+            td = sim_days[idx]
+            while hfq_ptr < len(hfq_all_dts) and hfq_all_dts[hfq_ptr] <= td:
+                hfq_ptr += 1
+            rb = raw_dmap.get(td)
+            if rb is None:
+                continue
+            o = round_half_up(_safe_float(rb.get("open")), 2)
+            h = round_half_up(_safe_float(rb.get("high")), 2)
+            lo = round_half_up(_safe_float(rb.get("low")), 2)
+            c = round_half_up(_safe_float(rb.get("close")), 2)
+            pc = round_half_up(_safe_float(rb.get("preclose") or c), 2)
+            is_trading = _safe_int(rb.get("tradestatus"), 1) == 1 and _safe_float(rb.get("volume")) > 0
+            is_st = bool(_safe_int(rb.get("isST"), 0))
+            flags = (1 if is_trading else 0) | (2 if is_st else 0)
+
+            raw_ma10_equiv = 0.0
+            if hfq_ptr >= 10 and td in hfq_dmap and c > 0:
+                hfq_closes_10 = [_safe_float(hfq_dmap[x]["close"]) for x in hfq_all_dts[hfq_ptr - 10 : hfq_ptr]]
+                hfq_c = hfq_closes_10[-1]
+                hfq_ma10 = sum(hfq_closes_10) / 10.0
+                raw_ma10_equiv = convert_hfq_ma_to_raw(c, hfq_c, hfq_ma10)
+
+            c_bars.append([idx, o, h, lo, c, pc, raw_ma10_equiv, flags])
+        if c_bars:
+            bars_out[code] = c_bars
+
+        c_divs: list[list[Any]] = []
+        seen_div_days: set[int] = set()
+        for ev in dataset.dividends.get(code) or []:
+            ex_d = str(ev.get("ex_dividend_date") or "")[:10]
+            if ex_d in sim_date_to_idx:
+                d_idx = sim_date_to_idx[ex_d]
+                if d_idx >= start_i and d_idx not in seen_div_days:
+                    cash_ps = round_half_up(_safe_float(ev.get("cash_div_per_share")), 6)
+                    stock_ps = round_half_up(_safe_float(ev.get("stock_div_per_share")), 6)
+                    if cash_ps > 0 or stock_ps > 0:
+                        seen_div_days.add(d_idx)
+                        c_divs.append([d_idx, cash_ps, stock_ps])
+        if c_divs:
+            c_divs.sort(key=lambda x: x[0])
+            dividends_out[code] = c_divs
+
+    return {
+        "schema_version": 1,
+        "start_date": sim_days[0],
+        "end_date": sim_days[-1],
+        "score_benchmark": eff_score_bench_code,
+        "max_hold_trading_days": int(max_hold_trading_days),
+        "strategy": {
+            "sentiment_buy_min": sent_min,
+            "sentiment_buy_max": sent_max,
+            "min_stock_score": min_stock_score,
+            "stop_loss_min_pct": float(strategy_cfg.get("stop_loss_min_pct", 0.03)),
+            "stop_loss_max_pct": float(strategy_cfg.get("stop_loss_max_pct", 0.07)),
+            "take_profit_pct": float(strategy_cfg.get("take_profit_pct", 0.08)),
+            "st_limit_change_date": st_change_date,
+        },
+        "days": sim_days,
+        "sentiment": sentiments,
+        "benchmarks": benchmarks_out,
+        "stocks": stocks_out,
+        "daily_candidates": daily_candidates_out,
+        "bars": bars_out,
+        "dividends": dividends_out,
+    }
+
+
+def run_pack_backtest_simulation(
+    pack: Mapping[str, Any],
+    *,
+    start_date: str = "",
+    end_date: str = "",
+    initial_capital: float,
+    benchmark_code: str = "000001",
+    entry_mode: str = "close_t",
+    account_cfg: Mapping[str, Any] | None = None,
+    settings_cfg: Mapping[str, Any] | None = None,
+    max_hold_trading_days: int | None = None,
+) -> dict[str, Any]:
+    """Sole Python portfolio matching & risk-control kernel operating directly on a unified pack.
+
+    Strictly two-phase causal per trading day:
+      Phase A (09:30 Open): T+1 unlock & hold_days -> corporate actions -> open exits -> open_t1 buys -> clear pending_t1_buys
+      Phase B (Intraday & Close): intraday/close exits -> close_t buys (or open_t1 queue) -> EOD mark-to-market & drawdown gate
+    """
+    if entry_mode not in ("close_t", "open_t1"):
+        raise ValueError(f"Unsupported entry_mode: {entry_mode}")
+    if initial_capital <= 0:
+        raise ValueError("initial_capital 必须大于 0")
+
+    pack_max_hold = int(pack.get("max_hold_trading_days", 10))
+    eff_max_hold = pack_max_hold if max_hold_trading_days is None else int(max_hold_trading_days)
+    if eff_max_hold <= 0 or eff_max_hold > pack_max_hold:
+        raise ValueError(f"max_hold_trading_days ({eff_max_hold}) 必须在 [1, {pack_max_hold}] 范围内")
+
+    days: list[str] = list(pack.get("days") or [])
+    if not days:
+        raise ValueError("回测数据包无交易日")
+
+    eff_start = start_date.strip() if start_date else days[0]
+    eff_end = end_date.strip() if end_date else days[-1]
+    sim_indices = [i for i, d in enumerate(days) if eff_start <= d <= eff_end]
+    if not sim_indices:
+        raise ValueError(f"回测区间 [{eff_start}, {eff_end}] 内无交易日")
+
+    cfg = build_effective_account_cfg(account_cfg)
+    settings = settings_cfg if settings_cfg is not None else load_settings()
+    pack_strategy = dict(pack.get("strategy") or {})
+    strategy_cfg = dict(settings.get("strategy") or {})
+    for k in ("stop_loss_min_pct", "stop_loss_max_pct", "take_profit_pct"):
+        if k in pack_strategy:
+            strategy_cfg[k] = pack_strategy[k]
+
+    fees_cfg = cfg["fees"]
+    rules_cfg = cfg.get("rules") or {}
+    risk_cfg = cfg.get("risk") or {}
+    slip = float(fees_cfg.get("slippage_one_way_pct", 0.0010))
+    f_max = float(fees_cfg["max_roundtrip_fee_pct"])
+    max_positions = int(cfg.get("max_positions", 2))
+    max_dd_pct = float(risk_cfg.get("max_drawdown_pause_pct", 0.15))
+    st_change_date = str(pack_strategy.get("st_limit_change_date") or rules_cfg.get("st_limit_change_date") or "2026-07-06")
+    a_min = calc_min_economic_amount(fees_cfg)
+
+    sentiments: list[float] = list(pack.get("sentiment") or [])
+    benchmarks: Mapping[str, list[float]] = pack.get("benchmarks") or {}
+    stocks_map: Mapping[str, str] = pack.get("stocks") or {}
+    daily_candidates_all: list[list[list[Any]]] = list(pack.get("daily_candidates") or [])
+
+    # Pre-index bars & dividends by (code, day_idx) for O(1) lookup
+    bars_idx: dict[str, dict[int, list[Any]]] = {}
+    for code, blist in (pack.get("bars") or {}).items():
+        bars_idx[str(code)] = {int(b[0]): b for b in blist}
+
+    divs_idx: dict[str, dict[int, list[Any]]] = {}
+    for code, dlist in (pack.get("dividends") or {}).items():
+        divs_idx[str(code)] = {int(dv[0]): dv for dv in dlist}
+
+    state: dict[str, Any] = {
+        "cash": round_half_up(initial_capital, 2),
+        "total_shares_units": round_half_up(initial_capital, 2),
+        "unit_nav_exact": 1.0,
+        "peak_unit_nav_exact": 1.0,
+        "current_drawdown_ratio": 0.0,
+        "buy_paused": False,
+        "positions": [],
+    }
+    pending_t1_buys: list[dict[str, Any]] = []
+    trades: list[dict[str, Any]] = []
+    nav_curve: list[dict[str, Any]] = []
+    daily_signals: dict[str, list[str]] = {}
+    total_fees_paid = 0.0
+
+    # Benchmark bases anchored at first valid close > 0 within [startIdx, endIdx] (both curves start cleanly at 1.0000)
+    bench_bases: dict[str, float] = {bc: 0.0 for bc in BENCHMARK_CODES}
+
+    def _stock_name(c: str) -> str:
+        return str(stocks_map.get(c) or c)
+
+    def _record_sell(pos: dict[str, Any], td: str, raw_sell_px: float, ld: float, lu: float, trigger_src: str, sell_reason: str) -> None:
+        nonlocal total_fees_paid
+        code = pos["code"]
+        sellable = int(pos["sellable_shares"])
+        exec_px = max(round_half_up(raw_sell_px * (1.0 - slip), 2), ld) if ld > 0 else round_half_up(raw_sell_px * (1.0 - slip), 2)
+        if lu > 0:
+            exec_px = min(exec_px, lu)
+        gross = round_half_up(sellable * exec_px, 2)
+        f = calc_sell_fee(gross, fees_cfg)
+        net_amt = round_half_up(gross - f["total"], 2)
+        pnl = round_half_up(net_amt - pos["avg_cost"] * sellable, 2)
+        state["cash"] = round_half_up(state["cash"] + net_amt, 2)
+        total_fees_paid = round_half_up(total_fees_paid + f["total"], 2)
+        trades.append(
+            {
+                "trade_id": f"{td}:SELL:{code}",
+                "trade_date": td,
+                "side": "SELL",
+                "code": code,
+                "name": _stock_name(code),
+                "shares": sellable,
+                "exec_price": exec_px,
+                "gross_amount": gross,
+                "fee_total": f["total"],
+                "net_amount": net_amt,
+                "realized_pnl": pnl,
+                "trigger_source": trigger_src,
+                "reason": sell_reason,
+            }
+        )
+
+    for day_idx in sim_indices:
+        td = days[day_idx]
+        sentiment_score = float(sentiments[day_idx]) if day_idx < len(sentiments) else 50.0
+
+        # Anchor benchmarks on first valid close > 0
+        for bc in BENCHMARK_CODES:
+            b_arr = benchmarks.get(bc) or []
+            b_cl = float(b_arr[day_idx]) if day_idx < len(b_arr) else 0.0
+            if bench_bases[bc] <= 0 and b_cl > 0:
+                bench_bases[bc] = b_cl
+
+        # =====================================================================
+        # PHASE A (09:30 OPEN): Unlock -> Corporate Actions -> Open Exits -> open_t1 Buys -> Clear Queue
+        # =====================================================================
+        # A1. T+1 unlock & hold_days increment (strictly before suspension check)
+        for pos in state["positions"]:
+            if pos["buy_date"] < td:
+                pos["sellable_shares"] = int(pos["shares"])
+                pos["hold_days"] = int(pos.get("hold_days", 0)) + 1
+
+        # A2. Corporate actions on ALL holdings (including suspended days with explicit dividend event)
+        for pos in state["positions"]:
+            code = pos["code"]
+            if pos.get("last_ex_div_date") == td:
+                continue
+            bar = (bars_idx.get(code) or {}).get(day_idx)
+            if bar is None:
+                raise ValueError(f"回测数据包缺失持仓股行情: {code} @ {td}")
+            pc = float(bar[5])
+            dv = (divs_idx.get(code) or {}).get(day_idx)
+            div_ev = {"cash_div_per_share": float(dv[1]), "stock_div_per_share": float(dv[2])} if dv is not None else None
+            adj = compute_corporate_action_adjustment(
+                shares=int(pos["shares"]),
+                avg_cost=float(pos["avg_cost"]),
+                last_close=float(pos["last_close"]),
+                prev_close=pc,
+                stop_loss=float(pos["stop_loss"]),
+                take_profit=float(pos["take_profit"]),
+                div_event=div_ev,
+            )
+            if adj is not None:
+                state["cash"] = round_half_up(state["cash"] + adj["cash_div_total"], 2)
+                pos["shares"] = adj["new_shares"]
+                if pos["buy_date"] < td:
+                    pos["sellable_shares"] = adj["new_shares"]
+                pos["avg_cost"] = adj["new_avg_cost"]
+                pos["stop_loss"] = adj["new_stop_loss"]
+                pos["take_profit"] = adj["new_take_profit"]
+                pos["last_close"] = adj["new_last_close"]
+                pos["last_ex_div_date"] = td
+                reason_txt = (
+                    "除权缺口兜底调整"
+                    if adj["is_gap_fallback"]
+                    else f"除权调整 派{adj['cash_per_share']:.4f}元/股 送转{adj['stock_per_share']:.4f}股/股"
+                )
+                trades.append(
                     {
+                        "trade_id": f"{td}:DIVIDEND:{code}",
+                        "trade_date": td,
+                        "side": "DIVIDEND",
                         "code": code,
-                        "score": score,
-                        "raw_close": raw_close,
-                        "raw_pc": raw_pc,
-                        "limit_up": lu,
-                        "amount": amt,
-                        "raw_ma5_equiv": raw_ma5_equiv,
-                        "max_buy_price": lv["max_buy_price"],
-                        "stop_loss": lv["stop_loss"],
-                        "take_profit": lv["take_profit"],
+                        "name": _stock_name(code),
+                        "shares": adj["delta_shares"],
+                        "exec_price": adj["new_last_close"],
+                        "gross_amount": adj["cash_div_total"],
+                        "fee_total": 0.0,
+                        "net_amount": adj["cash_div_total"],
+                        "realized_pnl": 0.0,
+                        "trigger_source": "dividend",
+                        "reason": reason_txt,
                     }
                 )
 
-        day_candidates.sort(key=lambda x: (-x["score"], -x["amount"], x["code"]))
-        daily_signals[td] = [c["code"] for c in day_candidates[:5]]
+        # A3. Open-only exits (rollover_sell / gap stop_loss / gap take_profit)
+        after_open_positions: list[dict[str, Any]] = []
+        for pos in state["positions"]:
+            code = pos["code"]
+            bar = (bars_idx.get(code) or {}).get(day_idx)
+            if bar is None:
+                raise ValueError(f"回测数据包缺失持仓股行情: {code} @ {td}")
+            flags = int(bar[7])
+            if not (flags & 1):
+                after_open_positions.append(pos)
+                continue
 
-        if entry_mode == "close_t":
-            rem_cash = state["cash"]
-            rem_slots = slots_left
-            for cand in day_candidates:
-                if rem_slots <= 0:
+            open_p = float(bar[1])
+            high_p = float(bar[2])
+            pc = float(bar[5]) or float(pos["last_close"])
+            is_st_pos = bool(flags & 2)
+            ld, lu = calc_limit_prices(pc, code, is_st=is_st_pos, trade_date=td, st_change_date=st_change_date)
+            one_word_ld = ld > 0 and high_p <= ld + 1e-6
+
+            sellable = int(pos["sellable_shares"])
+            sold_at_open = False
+            if sellable > 0:
+                if one_word_ld:
+                    if pos.get("pending_sell_rollover") or open_p <= pos["stop_loss"]:
+                        pos["pending_sell_rollover"] = True
+                        pos["rollover_reason"] = pos.get("rollover_reason") or "一字跌停卖不出顺延"
+                elif pos.get("pending_sell_rollover"):
+                    _record_sell(pos, td, open_p, ld, lu, "rollover_sell", pos.get("rollover_reason") or "跌停顺延开盘卖出")
+                    sold_at_open = True
+                elif open_p <= pos["stop_loss"]:
+                    _record_sell(pos, td, open_p, ld, lu, "stop_loss", "跳空低开止损")
+                    sold_at_open = True
+                elif open_p >= pos["take_profit"]:
+                    _record_sell(pos, td, open_p, ld, lu, "take_profit", "高开止盈")
+                    sold_at_open = True
+
+            if not sold_at_open:
+                after_open_positions.append(pos)
+        state["positions"] = after_open_positions
+
+        # A4. Execute open_t1 buys strictly using 09:30 open equity & cash (zero intraday lookahead!)
+        if entry_mode == "open_t1" and pending_t1_buys and not state["buy_paused"]:
+            open_mv = 0.0
+            for p in state["positions"]:
+                pb = (bars_idx.get(p["code"]) or {}).get(day_idx)
+                p_val = float(pb[1]) if (pb is not None and (int(pb[7]) & 1) and float(pb[1]) > 0) else float(p["last_close"])
+                open_mv += int(p["shares"]) * p_val
+            cur_eq_open = round_half_up(state["cash"] + open_mv, 2)
+
+            for order in pending_t1_buys:
+                if len(state["positions"]) >= max_positions:
                     break
+                code = str(order["code"])
+                if any(p["code"] == code for p in state["positions"]):
+                    continue
+                bar = (bars_idx.get(code) or {}).get(day_idx)
+                if bar is None:
+                    continue
+                flags = int(bar[7])
+                if not (flags & 1) or bool(flags & 2):
+                    continue  # Suspended or newly crowned ST on Day T+1 -> skip!
+
+                open_p = float(bar[1])
+                low_p = float(bar[3])
+                close_p = float(bar[4])
+                pc = float(bar[5]) or open_p
+                ld, lu = calc_limit_prices(pc, code, is_st=False, trade_date=td, st_change_date=st_change_date)
+                if lu > 0 and low_p >= lu - 1e-6:
+                    continue  # One-word limit-up -> cannot buy
+
+                # Ex-dividend coordinate conversion on Day T+1
+                sig_close = float(order["signal_close"])
+                dv = (divs_idx.get(code) or {}).get(day_idx)
+                has_div = dv is not None and (float(dv[1]) > 0 or float(dv[2]) > 0)
+                has_gap = sig_close > 0 and pc > 0 and (sig_close - pc) > 0.005 and (0.05 <= pc / sig_close < 1.0)
+                if has_div or has_gap:
+                    stock_ps = float(dv[2]) if has_div else 0.0
+                    ex_factor = (pc / sig_close) if (pc > 0 and sig_close > 0) else ((1.0 / (1.0 + stock_ps)) if (1.0 + stock_ps) > 0 else 1.0)
+                    adj_max_buy = round_half_up(float(order["max_buy_price"]) * ex_factor, 2)
+                    adj_ma5 = round_half_up(float(order["raw_ma5_equiv"]) * ex_factor, 4)
+                else:
+                    adj_max_buy = float(order["max_buy_price"])
+                    adj_ma5 = float(order["raw_ma5_equiv"])
+
+                if adj_max_buy > 0 and open_p > adj_max_buy + 1e-6:
+                    continue
+
+                slots_left_open = max_positions - len(state["positions"])
                 sizing = calc_single_order_size(
-                    cand["raw_close"],
-                    remaining_cash=rem_cash,
-                    remaining_slots=rem_slots,
-                    total_equity=cur_eq,
+                    open_p,
+                    remaining_cash=state["cash"],
+                    remaining_slots=slots_left_open,
+                    total_equity=cur_eq_open,
                     account_cfg=cfg,
                 )
                 if not sizing["eligible"]:
                     continue
-                exec_px = (
-                    min(round_half_up(cand["raw_close"] * (1.0 + slip), 2), cand["limit_up"])
-                    if cand["limit_up"] > 0
-                    else round_half_up(cand["raw_close"] * (1.0 + slip), 2)
-                )
-                shares = sizing["shares"]
+
+                exec_px = min(round_half_up(open_p * (1.0 + slip), 2), lu) if lu > 0 else round_half_up(open_p * (1.0 + slip), 2)
+                shares = int(sizing["shares"])
                 gross = round_half_up(shares * exec_px, 2)
                 f = calc_buy_fee(gross, fees_cfg)
                 net_amt = round_half_up(gross + f["total"], 2)
                 if net_amt > state["cash"] + 1e-9:
                     continue
-                if roundtrip_fee_pct(gross, fees_cfg) > f_max + 1e-12 and cur_eq >= a_min:
+                if roundtrip_fee_pct(gross, fees_cfg) > f_max + 1e-12 and cur_eq_open >= a_min:
                     continue
 
                 state["cash"] = round_half_up(state["cash"] - net_amt, 2)
-                rem_cash = state["cash"]
-                rem_slots -= 1
                 total_fees_paid = round_half_up(total_fees_paid + f["total"], 2)
+                lv = calc_trade_levels(
+                    ref_price=exec_px,
+                    prev_close=pc,
+                    code=code,
+                    ma5=adj_ma5,
+                    strategy_cfg=strategy_cfg,
+                    trade_date=td,
+                )
                 state["positions"].append(
                     {
-                        "code": cand["code"],
+                        "code": code,
                         "shares": shares,
                         "sellable_shares": 0,
                         "avg_cost": round_half_up(net_amt / shares, 4),
                         "buy_date": td,
                         "hold_days": 0,
-                        "last_close": round_half_up(cand["raw_close"], 2),
-                        "stop_loss": cand["stop_loss"],
-                        "take_profit": cand["take_profit"],
+                        "last_close": round_half_up(close_p, 2),
+                        "stop_loss": lv["stop_loss"],
+                        "take_profit": lv["take_profit"],
                         "pending_sell_rollover": False,
                         "rollover_reason": "",
+                        "last_ex_div_date": "",
                     }
                 )
                 trades.append(
                     {
-                        "trade_id": f"{td}:BUY:{cand['code']}",
+                        "trade_id": f"{td}:BUY:{code}",
                         "trade_date": td,
                         "side": "BUY",
-                        "code": cand["code"],
+                        "code": code,
+                        "name": _stock_name(code),
                         "shares": shares,
                         "exec_price": exec_px,
                         "gross_amount": gross,
                         "fee_total": f["total"],
                         "net_amount": net_amt,
                         "realized_pnl": 0.0,
-                        "trigger_source": "close_t",
-                        "reason": f"代理分{cand['score']:.1f}(情绪{sentiment_score:.0f})",
+                        "trigger_source": "open_t1",
+                        "reason": f"代理分{float(order['score']):.1f} 次日开盘",
                     }
                 )
-                if sizing["consolidated"] or (cur_eq >= a_min and rem_cash < a_min):
+                if sizing["consolidated"] or (cur_eq_open >= a_min and state["cash"] < a_min):
                     break
-        else:
-            pending_t1_buys = day_candidates[:slots_left]
 
-        # 4. EOD mark-to-market, drawdown pause & benchmark NAV
-        eod_mv = round_half_up(sum(p["shares"] * p["last_close"] for p in state["positions"]), 2)
+        # A5. Unconditionally clear pending_t1_buys at end of Opening Phase (even when buy_paused!)
+        pending_t1_buys = []
+
+        # =====================================================================
+        # PHASE B (INTRADAY & CLOSE): Intraday/Close Exits -> close_t Buys / open_t1 Queue -> EOD NAV
+        # =====================================================================
+        # B1. Intraday & close exits on sellable holdings (bought BEFORE today) + update last_close
+        remaining_positions: list[dict[str, Any]] = []
+        for pos in state["positions"]:
+            code = pos["code"]
+            bar = (bars_idx.get(code) or {}).get(day_idx)
+            if bar is None:
+                raise ValueError(f"回测数据包缺失持仓股行情: {code} @ {td}")
+            flags = int(bar[7])
+            if not (flags & 1):
+                remaining_positions.append(pos)
+                continue
+
+            high_p = float(bar[2])
+            low_p = float(bar[3])
+            close_p = float(bar[4])
+            pc = float(bar[5]) or float(pos["last_close"])
+            raw_ma10_equiv = float(bar[6])
+            is_st_pos = bool(flags & 2)
+            ld, lu = calc_limit_prices(pc, code, is_st=is_st_pos, trade_date=td, st_change_date=st_change_date)
+            one_word_ld = ld > 0 and high_p <= ld + 1e-6
+            closed_ld = ld > 0 and close_p <= ld + 1e-6
+
+            sellable = int(pos["sellable_shares"])
+            raw_sell_px: float | None = None
+            sell_reason = ""
+            trigger_src = ""
+
+            if sellable > 0 and not one_word_ld:
+                if low_p <= pos["stop_loss"]:
+                    raw_sell_px = pos["stop_loss"]
+                    trigger_src = "stop_loss"
+                    sell_reason = "盘中触及止损"
+                elif high_p >= pos["take_profit"]:
+                    raw_sell_px = pos["take_profit"]
+                    trigger_src = "take_profit"
+                    sell_reason = "盘中达到止盈"
+                elif (raw_ma10_equiv > 0 and close_p < raw_ma10_equiv) or int(pos.get("hold_days", 0)) >= eff_max_hold:
+                    why = "收盘跌破10日线" if (raw_ma10_equiv > 0 and close_p < raw_ma10_equiv) else f"持仓满{eff_max_hold}交易日"
+                    if closed_ld:
+                        pos["pending_sell_rollover"] = True
+                        pos["rollover_reason"] = f"{why} 收盘封跌停顺延"
+                    else:
+                        raw_sell_px = close_p
+                        trigger_src = "close_exit"
+                        sell_reason = why
+
+            if raw_sell_px is not None:
+                _record_sell(pos, td, raw_sell_px, ld, lu, trigger_src, sell_reason)
+            else:
+                pos["last_close"] = round_half_up(close_p, 2)
+                remaining_positions.append(pos)
+
+        state["positions"] = remaining_positions
+
+        # B2. Day-T close_t buys OR open_t1 queueing (explicitly skipping held_codes!)
+        cur_mv = sum(int(p["shares"]) * float(p["last_close"]) for p in state["positions"])
+        cur_eq = round_half_up(state["cash"] + cur_mv, 2)
+        slots_left = max(max_positions - len(state["positions"]), 0)
+        held_codes = {p["code"] for p in state["positions"]}
+
+        raw_day_cands = daily_candidates_all[day_idx] if day_idx < len(daily_candidates_all) else []
+        non_held_cands = [c for c in raw_day_cands if str(c[0]) not in held_codes]
+
+        if not state["buy_paused"] and slots_left > 0:
+            daily_signals[td] = [str(c[0]) for c in non_held_cands[:5]]
+        else:
+            daily_signals[td] = []
+
+        if not state["buy_paused"] and slots_left > 0 and non_held_cands:
+            if entry_mode == "close_t":
+                rem_cash = state["cash"]
+                rem_slots = slots_left
+                for c_row in non_held_cands:
+                    if rem_slots <= 0:
+                        break
+                    code = str(c_row[0])
+                    score = float(c_row[1])
+                    stop_loss_v = float(c_row[4])
+                    take_profit_v = float(c_row[5])
+                    bar = (bars_idx.get(code) or {}).get(day_idx)
+                    if bar is None:
+                        raise ValueError(f"回测数据包缺失候选股行情: {code} @ {td}")
+                    raw_close = float(bar[4])
+                    raw_pc = float(bar[5]) or raw_close
+                    _, lu = calc_limit_prices(raw_pc, code, is_st=False, trade_date=td, st_change_date=st_change_date)
+
+                    sizing = calc_single_order_size(
+                        raw_close,
+                        remaining_cash=rem_cash,
+                        remaining_slots=rem_slots,
+                        total_equity=cur_eq,
+                        account_cfg=cfg,
+                    )
+                    if not sizing["eligible"]:
+                        continue
+                    exec_px = min(round_half_up(raw_close * (1.0 + slip), 2), lu) if lu > 0 else round_half_up(raw_close * (1.0 + slip), 2)
+                    shares = int(sizing["shares"])
+                    gross = round_half_up(shares * exec_px, 2)
+                    f = calc_buy_fee(gross, fees_cfg)
+                    net_amt = round_half_up(gross + f["total"], 2)
+                    if net_amt > state["cash"] + 1e-9:
+                        continue
+                    if roundtrip_fee_pct(gross, fees_cfg) > f_max + 1e-12 and cur_eq >= a_min:
+                        continue
+
+                    state["cash"] = round_half_up(state["cash"] - net_amt, 2)
+                    rem_cash = state["cash"]
+                    rem_slots -= 1
+                    total_fees_paid = round_half_up(total_fees_paid + f["total"], 2)
+                    state["positions"].append(
+                        {
+                            "code": code,
+                            "shares": shares,
+                            "sellable_shares": 0,
+                            "avg_cost": round_half_up(net_amt / shares, 4),
+                            "buy_date": td,
+                            "hold_days": 0,
+                            "last_close": round_half_up(raw_close, 2),
+                            "stop_loss": stop_loss_v,
+                            "take_profit": take_profit_v,
+                            "pending_sell_rollover": False,
+                            "rollover_reason": "",
+                            "last_ex_div_date": "",
+                        }
+                    )
+                    trades.append(
+                        {
+                            "trade_id": f"{td}:BUY:{code}",
+                            "trade_date": td,
+                            "side": "BUY",
+                            "code": code,
+                            "name": _stock_name(code),
+                            "shares": shares,
+                            "exec_price": exec_px,
+                            "gross_amount": gross,
+                            "fee_total": f["total"],
+                            "net_amount": net_amt,
+                            "realized_pnl": 0.0,
+                            "trigger_source": "close_t",
+                            "reason": f"代理分{round_half_up(score, 1):.1f} 情绪{int(round_half_up(sentiment_score, 0))}",
+                        }
+                    )
+                    if sizing["consolidated"] or (cur_eq >= a_min and rem_cash < a_min):
+                        break
+            else:
+                # Queue ALL non-held candidates with Day-T signal_close for Phase A next morning
+                queued: list[dict[str, Any]] = []
+                for c_row in non_held_cands:
+                    code = str(c_row[0])
+                    bar = (bars_idx.get(code) or {}).get(day_idx)
+                    if bar is None:
+                        continue
+                    queued.append(
+                        {
+                            "code": code,
+                            "score": float(c_row[1]),
+                            "raw_ma5_equiv": float(c_row[2]),
+                            "max_buy_price": float(c_row[3]),
+                            "signal_close": float(bar[4]),
+                        }
+                    )
+                pending_t1_buys = queued
+
+        # B3. EOD mark-to-market, drawdown pause & 5-benchmark NAVs
+        eod_mv = round_half_up(sum(int(p["shares"]) * float(p["last_close"]) for p in state["positions"]), 2)
         eod_eq = round_half_up(state["cash"] + eod_mv, 2)
-        unit_nav = round(eod_eq / state["total_shares_units"], 6)
-        peak_nav = max(state["peak_unit_nav"], unit_nav)
-        dd_pct = round(max(0.0, (peak_nav - unit_nav) / peak_nav), 6) if peak_nav > 0 else 0.0
-        state["unit_nav"] = unit_nav
-        state["peak_unit_nav"] = peak_nav
-        state["current_drawdown_pct"] = dd_pct
-        if dd_pct > max_dd_pct:
+        unit_nav_exact = eod_eq / state["total_shares_units"]
+        peak_nav_exact = max(state["peak_unit_nav_exact"], unit_nav_exact)
+        dd_ratio = max(0.0, (peak_nav_exact - unit_nav_exact) / peak_nav_exact) if peak_nav_exact > 0 else 0.0
+        state["unit_nav_exact"] = unit_nav_exact
+        state["peak_unit_nav_exact"] = peak_nav_exact
+        state["current_drawdown_ratio"] = dd_ratio
+        if dd_ratio > max_dd_pct:
             state["buy_paused"] = True
 
-        bench_nav = round(b_close / bench_base, 6) if (b_close > 0 and bench_base > 0) else 1.0
+        bench_dict: dict[str, dict[str, float]] = {}
+        for bc in BENCHMARK_CODES:
+            b_arr = benchmarks.get(bc) or []
+            b_cl = float(b_arr[day_idx]) if day_idx < len(b_arr) else 0.0
+            b_nav_exact = (b_cl / bench_bases[bc]) if (b_cl > 0 and bench_bases[bc] > 0) else 1.0
+            bench_dict[bc] = {
+                "nav": round_half_up(b_nav_exact, 4),
+                "excess_pct": round_half_up((unit_nav_exact - b_nav_exact) * 100.0, 2),
+            }
+
         nav_curve.append(
             {
                 "trade_date": td,
                 "equity": eod_eq,
-                "unit_nav": unit_nav,
-                "drawdown_pct": dd_pct,
-                "benchmark_nav": bench_nav,
-                "excess_return_pct": round((unit_nav - bench_nav) * 100.0, 2),
-                "sentiment": sentiment_score,
+                "unit_nav": round_half_up(unit_nav_exact, 4),
+                "drawdown_pct": round_half_up(dd_ratio * 100.0, 2),
+                "sentiment": round_half_up(sentiment_score, 1),
                 "positions": len(state["positions"]),
-                "buy_paused": state["buy_paused"],
+                "buy_paused": bool(state["buy_paused"]),
+                "benchmarks": bench_dict,
             }
         )
 
-    # Summary statistics
-    final_nav = nav_curve[-1]["unit_nav"]
-    final_bench_nav = nav_curve[-1]["benchmark_nav"]
-    total_return_pct = round((final_nav - 1.0) * 100.0, 2)
-    bench_return_pct = round((final_bench_nav - 1.0) * 100.0, 2)
-    excess_return_pct = round((final_nav - final_bench_nav) * 100.0, 2)
-    max_drawdown_pct = round(max(r["drawdown_pct"] for r in nav_curve) * 100.0, 2)
+    # Summary statistics (100% round_half_up parity with site/js/backtest.js)
+    last_row = nav_curve[-1]
+    final_nav_exact = state["unit_nav_exact"]
+    last_bench_cl = float((benchmarks.get(benchmark_code) or [0.0])[sim_indices[-1]]) if sim_indices[-1] < len(benchmarks.get(benchmark_code) or []) else 0.0
+    final_bench_exact = (last_bench_cl / bench_bases.get(benchmark_code, 0.0)) if (last_bench_cl > 0 and bench_bases.get(benchmark_code, 0.0) > 0) else 1.0
+
+    final_nav = round_half_up(final_nav_exact, 4)
+    total_return_pct = round_half_up((final_nav_exact - 1.0) * 100.0, 2)
+    bench_return_pct = round_half_up((final_bench_exact - 1.0) * 100.0, 2)
+    excess_return_pct = round_half_up((final_nav_exact - final_bench_exact) * 100.0, 2)
+    max_drawdown_pct = round_half_up(max(r["drawdown_pct"] for r in nav_curve), 2)
 
     sell_trades = [t for t in trades if t["side"] == "SELL"]
     wins = [t for t in sell_trades if float(t["realized_pnl"]) > 0]
     losses = [t for t in sell_trades if float(t["realized_pnl"]) <= 0]
-    win_rate_pct = round((len(wins) / len(sell_trades)) * 100.0, 1) if sell_trades else 0.0
+    win_rate_pct = round_half_up((len(wins) / len(sell_trades)) * 100.0, 1) if sell_trades else 0.0
     avg_win = (sum(float(t["realized_pnl"]) for t in wins) / len(wins)) if wins else 0.0
     avg_loss = (abs(sum(float(t["realized_pnl"]) for t in losses)) / len(losses)) if losses else 0.0
-    profit_loss_ratio = round(avg_win / avg_loss, 2) if avg_loss > 0 else 0.0
-    fee_drag_pct = round((total_fees_paid / initial_capital) * 100.0, 2)
+    profit_loss_ratio = round_half_up(avg_win / avg_loss, 2) if avg_loss > 0 else 0.0
+    fee_drag_pct = round_half_up((total_fees_paid / initial_capital) * 100.0, 2)
 
     bench_name = ((settings.get("benchmark") or {}).get("supported") or {}).get(benchmark_code, {}).get("name", benchmark_code)
-    return {
-        "start_date": sim_days[0],
-        "end_date": sim_days[-1],
-        "trading_days_count": len(sim_days),
+    summary: dict[str, Any] = {
+        "start_date": days[sim_indices[0]],
+        "end_date": days[sim_indices[-1]],
+        "trading_days_count": len(sim_indices),
         "initial_capital": round_half_up(initial_capital, 2),
         "entry_mode": entry_mode,
         "benchmark_code": benchmark_code,
         "benchmark_name": bench_name,
-        "final_equity": nav_curve[-1]["equity"],
-        "final_nav": round(final_nav, 4),
+        "final_equity": last_row["equity"],
+        "final_nav": final_nav,
         "total_return_pct": total_return_pct,
         "benchmark_return_pct": bench_return_pct,
         "excess_return_pct": excess_return_pct,
         "underperformed_benchmark": excess_return_pct < 0,
         "max_drawdown_pct": max_drawdown_pct,
         "triggered_drawdown_pause": bool(state["buy_paused"]),
+        "open_positions_count": len(state["positions"]),
         "total_buys": sum(1 for t in trades if t["side"] == "BUY"),
         "total_sells": len(sell_trades),
         "win_rate_pct": win_rate_pct,
         "profit_loss_ratio": profit_loss_ratio,
         "total_fees_paid": total_fees_paid,
         "fee_drag_pct": fee_drag_pct,
+    }
+    return {
+        **summary,
+        "summary": summary,
         "daily_signals": daily_signals,
         "trades": trades,
         "nav_curve": nav_curve,
     }
+
+
+def run_backtest_simulation(
+    dataset: BacktestDataset,
+    *,
+    start_date: str,
+    end_date: str,
+    initial_capital: float,
+    benchmark_code: str = "000001",
+    score_benchmark_code: str = "000001",
+    entry_mode: str = "close_t",
+    account_cfg: Mapping[str, Any] | None = None,
+    settings_cfg: Mapping[str, Any] | None = None,
+    cal: TradingCalendar | None = None,
+    max_hold_trading_days: int = 10,
+) -> dict[str, Any]:
+    """Thin backward-compatible wrapper delegating to extract_backtest_pack -> run_pack_backtest_simulation."""
+    pack = extract_backtest_pack(
+        dataset,
+        start_date=start_date,
+        end_date=end_date,
+        score_benchmark_code=score_benchmark_code,
+        settings_cfg=settings_cfg,
+        account_cfg=account_cfg,
+        cal=cal,
+        max_hold_trading_days=max_hold_trading_days,
+    )
+    return run_pack_backtest_simulation(
+        pack,
+        start_date=start_date,
+        end_date=end_date,
+        initial_capital=initial_capital,
+        benchmark_code=benchmark_code,
+        entry_mode=entry_mode,
+        account_cfg=account_cfg,
+        settings_cfg=settings_cfg,
+        max_hold_trading_days=max_hold_trading_days,
+    )
 
 
 def format_backtest_report(
@@ -818,7 +1278,7 @@ def format_backtest_report(
         "",
         "| 指标 | 主口径（T日收盘近似14:35） |" + (" 敏感性对照（T+1日开盘） |" if t1_open_res else ""),
         "| :--- | ---: |" + (" ---: |" if t1_open_res else ""),
-        f"| 回测区间 | {primary_res['start_date']} ~ {primary_res['end_date']} ({primary_res['trading_days_count']}交易日) |" + (f" 同左 |" if t1_open_res else ""),
+        f"| 回测区间 | {primary_res['start_date']} ~ {primary_res['end_date']} ({primary_res['trading_days_count']}交易日) |" + (" 同左 |" if t1_open_res else ""),
         f"| 自定义初始本金 | {primary_res['initial_capital']:.2f} 元 |" + (f" {t1_open_res['initial_capital']:.2f} 元 |" if t1_open_res else ""),
         f"| 期末权益 / 净值 | {primary_res['final_equity']:.2f} 元 ({primary_res['final_nav']:.4f}) |" + (f" {t1_open_res['final_equity']:.2f} 元 ({t1_open_res['final_nav']:.4f}) |" if t1_open_res else ""),
         f"| 策略累计收益 | {primary_res['total_return_pct']:+.2f}% |" + (f" {t1_open_res['total_return_pct']:+.2f}% |" if t1_open_res else ""),
@@ -834,7 +1294,7 @@ def format_backtest_report(
 
 
 class BaostockDataLoader:
-    """Resumable single-threaded baostock SH+SZ data fetcher cached under data/backtest_cache/."""
+    """Resumable single-threaded baostock SH+SZ data fetcher cached under data/backtest_cache/ (local research only)."""
 
     def __init__(self, cache_dir: Path = DEFAULT_CACHE_DIR) -> None:
         self.cache_dir = cache_dir
@@ -880,14 +1340,18 @@ class BaostockDataLoader:
         """Download/resume SH+SZ monthly union (incl. delisted), IPO dates, dividends, raw & Main-Board HFQ bars."""
         bs = self._login()
         try:
-            # Lookback 60 calendar days before start_date for 20-day MAs & volume baseline
             fetch_start = (date.fromisoformat(start_date) - timedelta(days=90)).isoformat()
             trading_days = [d for d in cal._days if fetch_start <= d <= end_date]
 
-            # 1. Monthly stock union (SH+SZ incl. delisted) to prevent survivorship bias
             uni_cache = self.cache_dir / f"universe_{start_date}_{end_date}.json"
+            stock_names: dict[str, str] = {}
             if uni_cache.exists():
-                all_bs_codes = json.loads(uni_cache.read_text(encoding="utf-8"))
+                cached_uni = json.loads(uni_cache.read_text(encoding="utf-8"))
+                if isinstance(cached_uni, dict):
+                    all_bs_codes = cached_uni["codes"]
+                    stock_names = cached_uni.get("names") or {}
+                else:
+                    all_bs_codes = cached_uni
             else:
                 sample_dates: list[str] = []
                 seen_ym: set[str] = set()
@@ -907,14 +1371,18 @@ class BaostockDataLoader:
                         c6 = from_bs_code(bc)
                         if bc.startswith(("sh.60", "sh.68", "sz.00", "sz.30")) and len(c6) == 6:
                             union_set.add(bc)
+                            if len(r) >= 3 and str(r[2]).strip():
+                                stock_names[c6] = str(r[2]).strip()
                 all_bs_codes = sorted(union_set)
                 uni_cache.parent.mkdir(parents=True, exist_ok=True)
-                uni_cache.write_text(json.dumps(all_bs_codes, ensure_ascii=False), encoding="utf-8")
+                uni_cache.write_text(
+                    json.dumps({"codes": all_bs_codes, "names": stock_names}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
 
             if max_stocks is not None:
                 all_bs_codes = all_bs_codes[:max_stocks]
 
-            # 2. IPO dates cache via query_stock_basic
             ipo_cache = self.cache_dir / "ipo_dates.json"
             ipo_dates: dict[str, str] = json.loads(ipo_cache.read_text(encoding="utf-8")) if ipo_cache.exists() else {}
             missing_ipo = [bc for bc in all_bs_codes if from_bs_code(bc) not in ipo_dates]
@@ -926,7 +1394,6 @@ class BaostockDataLoader:
                 ipo_cache.parent.mkdir(parents=True, exist_ok=True)
                 ipo_cache.write_text(json.dumps(ipo_dates, ensure_ascii=False), encoding="utf-8")
 
-            # 3. 5 benchmarks
             benchmarks: dict[str, dict[str, dict[str, Any]]] = {}
             for bcode, bs_bcode in BENCHMARK_TO_BS_CODE.items():
                 cp = self.cache_dir / "benchmarks" / f"{bcode}_{fetch_start}_{end_date}.csv"
@@ -940,7 +1407,6 @@ class BaostockDataLoader:
                     cache_path=cp,
                 )
 
-            # 4. Raw bars (all SH+SZ) + HFQ bars & dividends (Main Board 60/00 ONLY -> cuts RPCs in half!)
             raw_bars: dict[str, dict[str, dict[str, Any]]] = {}
             hfq_bars: dict[str, dict[str, dict[str, Any]]] = {}
             dividends: dict[str, list[dict[str, Any]]] = {}
@@ -979,6 +1445,7 @@ class BaostockDataLoader:
                 ipo_dates=ipo_dates,
                 dividends=dividends,
                 benchmarks=benchmarks,
+                stock_names=stock_names,
             )
         finally:
             try:

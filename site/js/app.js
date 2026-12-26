@@ -1,6 +1,8 @@
 import * as eng from "./engine.js";
+import * as bt from "./backtest.js";
 import * as st from "./storage.js";
 import { renderNavComparisonSvg } from "./charts.js";
+import { renderVerifySegmentedTabs, renderBacktestSubTab } from "./backtest_view.js";
 
 const SLOT_SHORT_LABELS = {
   premarket: "08:30 盘前",
@@ -30,6 +32,17 @@ const state = {
   catchupNotice: "",
   guideDismissed: st.isGuideDismissed(),
   lastSeenUpdatedAt: st.getLastSeenUpdatedAt(),
+  verifySubTab: "live",
+  backtestIndex: null,
+  backtestShards: {},
+  backtestLoading: false,
+  backtestError: "",
+  backtestSyncNotice: "",
+  backtestForm: null,
+  backtestResult: null,
+  backtestShowAllTrades: false,
+  backtestAdvancedOpen: false,
+  backtestInFlight: null,
 };
 
 function getBeijingNowParts(now = new Date()) {
@@ -123,6 +136,205 @@ async function fetchJson(relPath) {
   return res.json();
 }
 
+async function fetchBacktestIndex() {
+  const res = await fetch("./data/backtest/index.json");
+  if (!res.ok) throw new Error(`历史索引加载失败 (HTTP ${res.status})`);
+  return res.json();
+}
+
+async function fetchBacktestShard(file, version) {
+  const qs = version ? `?v=${encodeURIComponent(version)}` : "";
+  const res = await fetch(`./data/backtest/${file}${qs}`);
+  if (!res.ok) throw new Error(`月度分片 ${file} 加载失败 (HTTP ${res.status})`);
+  return res.json();
+}
+
+function pruneEvictedBacktestCache(index) {
+  if (typeof caches === "undefined" || !index || !Array.isArray(index.months)) return;
+  const activeFiles = new Set(index.months.map(m => String(m.file || "")));
+  caches
+    .open("ashare-backtest-pack-v1")
+    .then(cache =>
+      cache.keys().then(keys =>
+        Promise.all(
+          keys
+            .filter(req => {
+              const pathname = new URL(req.url).pathname;
+              const m = /\/data\/backtest\/(\d{4}-\d{2}\.json)$/.exec(pathname);
+              return m && !activeFiles.has(m[1]);
+            })
+            .map(req => cache.delete(req))
+        )
+      )
+    )
+    .catch(() => {});
+}
+
+function syncBacktestFormFromAccountSettings({ overwriteCapital = true } = {}) {
+  const s = state.settings || {};
+  const rawRate = Number(s.commissionRate ?? 0.0005);
+  let rate = Number.isFinite(rawRate) && rawRate >= 0 ? rawRate : 0.0005;
+  let notice = "";
+  if (rate > 0.003) {
+    rate = 0.003;
+    notice = "当前账户佣金率超过万30上限，已自动按万30测算。";
+  }
+  const prev = state.backtestForm || {};
+  const capVal =
+    overwriteCapital && state.account && Number(state.account.initialCapital) > 0
+      ? String(state.account.initialCapital)
+      : String(prev.capital ?? "");
+  state.backtestSyncNotice = notice;
+  state.backtestForm = {
+    capital: capVal,
+    startDate: prev.startDate || "",
+    endDate: prev.endDate || "",
+    preset: prev.preset || "3m",
+    benchmark: s.benchmark || "000001",
+    commissionRate: String(rate),
+    free5: Number(s.commissionMin ?? 5.0) <= 0,
+    maxPositions: Number(s.maxPositions) === 1 ? 1 : 2,
+    entryMode: prev.entryMode === "open_t1" ? "open_t1" : "close_t",
+  };
+}
+
+function initBacktestFormIfNeeded(index) {
+  if (!state.backtestForm) {
+    syncBacktestFormFromAccountSettings({ overwriteCapital: true });
+  }
+  const f = state.backtestForm;
+  if (index && (!f.startDate || !f.endDate)) {
+    const resolved = bt.resolveBacktestDateRange(index, { preset: f.preset || "3m" });
+    if (resolved.ok) {
+      f.startDate = resolved.startDate;
+      f.endDate = resolved.endDate;
+    } else {
+      const b = bt.getIndexDateBounds(index);
+      f.startDate = b.minDate;
+      f.endDate = b.maxDate;
+    }
+  }
+}
+
+async function ensureBacktestIndexLoaded({ autoRun = true, forceReloadIndex = false } = {}) {
+  if (state.backtestInFlight) return state.backtestInFlight;
+  const run = (async () => {
+    state.backtestLoading = true;
+    state.backtestError = "";
+    if (state.tab === "verify" && state.verifySubTab === "backtest") renderAll();
+    try {
+      if (!state.backtestIndex || forceReloadIndex) {
+        const idx = await fetchBacktestIndex();
+        state.backtestIndex = idx;
+        pruneEvictedBacktestCache(idx);
+      }
+      initBacktestFormIfNeeded(state.backtestIndex);
+      if (autoRun && String(state.backtestForm?.capital || "").trim()) {
+        await runLocalBacktest({ resetShowAll: true, skipLoadingToggle: true });
+      }
+    } catch (err) {
+      state.backtestError = err?.message || "历史数据包加载失败";
+    } finally {
+      state.backtestLoading = false;
+      state.backtestInFlight = null;
+      if (state.tab === "verify" && state.verifySubTab === "backtest") renderAll();
+    }
+  })();
+  state.backtestInFlight = run;
+  return run;
+}
+
+async function runLocalBacktest({ resetShowAll = true, skipLoadingToggle = false } = {}) {
+  if (!state.backtestIndex) {
+    await ensureBacktestIndexLoaded({ autoRun: true });
+    return;
+  }
+  const f = state.backtestForm || {};
+  const capCheck = eng.validateCapitalInput(f.capital);
+  if (!capCheck.ok) {
+    state.backtestError = capCheck.error;
+    state.backtestResult = null;
+    if (state.tab === "verify" && state.verifySubTab === "backtest") renderAll();
+    return;
+  }
+  const rangeRes = bt.resolveBacktestDateRange(state.backtestIndex, {
+    startDate: f.startDate,
+    endDate: f.endDate,
+    preset: f.preset || "custom",
+  });
+  if (!rangeRes.ok) {
+    state.backtestError = rangeRes.error;
+    state.backtestResult = null;
+    if (state.tab === "verify" && state.verifySubTab === "backtest") renderAll();
+    return;
+  }
+  f.startDate = rangeRes.startDate;
+  f.endDate = rangeRes.endDate;
+
+  if (!skipLoadingToggle) {
+    state.backtestLoading = true;
+    state.backtestError = "";
+    if (state.tab === "verify" && state.verifySubTab === "backtest") renderAll();
+  }
+  try {
+    const monthMetaByYm = new Map((state.backtestIndex.months || []).map(m => [String(m.ym), m]));
+    const missingYms = rangeRes.requiredMonths.filter(ym => {
+      const meta = monthMetaByYm.get(ym);
+      const cached = state.backtestShards[ym];
+      return !cached || (meta && String(cached.version || "") !== String(meta.version || ""));
+    });
+    if (missingYms.length > 0) {
+      const fetched = await Promise.all(
+        missingYms.map(async ym => {
+          const meta = monthMetaByYm.get(ym);
+          const sh = await fetchBacktestShard(meta ? meta.file : `${ym}.json`, meta ? meta.version : "");
+          return [ym, sh];
+        })
+      );
+      for (const [ym, sh] of fetched) {
+        state.backtestShards[ym] = sh;
+      }
+    }
+
+    const neededShards = rangeRes.requiredMonths.map(ym => state.backtestShards[ym]);
+    const mergedPack = bt.mergeBacktestShards(state.backtestIndex, neededShards);
+    const benchNames = {};
+    for (const [k, v] of Object.entries(state.manifest?.benchmarks_meta || {})) {
+      benchNames[k] = v?.name || k;
+    }
+    const simRes = bt.runBacktestFromPack(mergedPack, {
+      startDate: rangeRes.startDate,
+      endDate: rangeRes.endDate,
+      initialCapital: capCheck.value,
+      benchmarkCode: f.benchmark || "000001",
+      benchmarkNames: benchNames,
+      entryMode: f.entryMode === "open_t1" ? "open_t1" : "close_t",
+      userSettings: {
+        benchmark: f.benchmark || "000001",
+        commissionRate: Number(f.commissionRate ?? 0.0005),
+        commissionMin: f.free5 ? 0 : 5.0,
+        maxPositions: Number(f.maxPositions) === 1 ? 1 : 2,
+      },
+    });
+    if (!simRes.ok) {
+      state.backtestError = simRes.error;
+      state.backtestResult = null;
+    } else {
+      state.backtestError = "";
+      state.backtestResult = simRes;
+      if (resetShowAll) state.backtestShowAllTrades = false;
+    }
+  } catch (err) {
+    state.backtestError = err?.message || "历史回测运行失败";
+    state.backtestResult = null;
+  } finally {
+    if (!skipLoadingToggle) {
+      state.backtestLoading = false;
+      if (state.tab === "verify" && state.verifySubTab === "backtest") renderAll();
+    }
+  }
+}
+
 function getEffectiveFees() {
   return eng.buildEffectiveAccountCfg(state.settings).fees;
 }
@@ -183,6 +395,7 @@ async function loadAllData({ markSeen = false } = {}) {
   state.todayFeed = todayFeed;
   state.publicTrack = publicTrack;
   state.trackedQuotes = trackedQuotes;
+  state.backtestIndex = null;
 
   const latestTs = String(manifest.updated_at_bj || "");
   if (markSeen || !prevSeen) {
@@ -206,6 +419,9 @@ async function loadAllData({ markSeen = false } = {}) {
   }
 
   renderAll();
+  if (state.tab === "verify" && state.verifySubTab === "backtest") {
+    ensureBacktestIndexLoaded({ autoRun: true, forceReloadIndex: true });
+  }
 }
 
 async function pollForUpdates() {
@@ -825,6 +1041,22 @@ function renderAccountTab() {
 }
 
 function renderVerifyTab() {
+  const segTabs = renderVerifySegmentedTabs(state.verifySubTab);
+  if (state.verifySubTab === "backtest") {
+    return `${segTabs}${renderBacktestSubTab({
+      index: state.backtestIndex,
+      form: state.backtestForm,
+      loading: state.backtestLoading,
+      error: state.backtestError,
+      syncNotice: state.backtestSyncNotice,
+      result: state.backtestResult,
+      showAllTrades: state.backtestShowAllTrades,
+      advancedOpen: state.backtestAdvancedOpen,
+      manifest: state.manifest,
+      settings: state.settings,
+    })}`;
+  }
+
   const pt = state.publicTrack || { unit_nav: 1.0, drawdown_pct: 0, nav_history: [], positions: [], recent_trades: [] };
   const ver = state.manifest?.verification || { verified: false, tag: "【未验证】", span_days: 0, snapshot_days: 0, min_days: 180, min_snapshots: 120 };
   const benchCode = state.settings.benchmark || "000001";
@@ -852,6 +1084,7 @@ function renderVerifyTab() {
     : `<div class="muted">选择上方日期即可回看近60日记录</div>`;
 
   return `
+    ${segTabs}
     <div class="card">
       <div class="card-header">
         <span class="card-title">公开策略验证档案 ${ver.tag ? `<span class="badge badge-warn">${esc(ver.tag)}</span>` : `<span class="badge badge-green">已验证</span>`}</span>
@@ -915,7 +1148,7 @@ function openGuideModal() {
       · <strong>今日</strong>：当前时段结论、大盘情绪分、尾盘买卖建议 / 盘后观察股与快讯。<br/>
       · <strong>板块</strong>：当天热门板块处于“刚启动 / 走强 / 过热 / 退潮”哪个阶段，以及差什么条件没入选的主板观察股。<br/>
       · <strong>账本</strong>：你自己的本地模拟持仓、止损止盈线、交易流水、追加/转出本金与 JSON 导出备份。<br/>
-      · <strong>验证</strong>：公开策略长期单位净值曲线（对比 5 大指数）与近 60 天历史回看。跑满 180 天且 ≥120 个交易日前会始终标注【未验证】。</div>
+      · <strong>验证</strong>：包含「实盘验证」（公开策略长期单位净值曲线、近 60 天回看，跑满 180 天且 ≥120 个交易日前始终标注【未验证】）与「历史回测」（填任意本金与起止日期，手机本地按月分片秒跑离线日线代理压测）。</div>
     <div class="guide-step"><strong>四、选股硬边界</strong><br/>只选沪深主板（60、00 开头），绝不推创业板(30)、科创板(68)、北交所；自动剔除 ST、次新(&lt;60交易日)、停牌、低成交、近期减持/解禁/立案/预亏股。科创ETF栏仅为观察科技风向参考，绝不顶替个股。</div>
   `);
 }
@@ -1007,6 +1240,11 @@ function wireEvents() {
     const btn = e.target.closest(".nav-btn");
     if (!btn) return;
     state.tab = btn.dataset.tab;
+    if (state.tab === "verify" && state.verifySubTab === "backtest") {
+      renderAll();
+      ensureBacktestIndexLoaded({ autoRun: true });
+      return;
+    }
     if (state.tab === "verify" && state.selectedHistoryDate && !state.selectedHistoryDoc) {
       try {
         state.selectedHistoryDoc = await fetchJson(`./data/history/${state.selectedHistoryDate}.json`);
@@ -1017,8 +1255,89 @@ function wireEvents() {
     renderAll();
   });
 
+  document.body.addEventListener("input", e => {
+    const t = e.target;
+    if (!state.backtestForm) return;
+    if (t.id === "backtest-capital-input") {
+      state.backtestForm.capital = t.value;
+    } else if (t.id === "backtest-rate-input") {
+      state.backtestForm.commissionRate = t.value;
+    }
+  });
+
+  document.body.addEventListener(
+    "toggle",
+    e => {
+      if (e.target && e.target.id === "backtest-advanced") {
+        state.backtestAdvancedOpen = Boolean(e.target.open);
+      }
+    },
+    true
+  );
+
   document.body.addEventListener("click", async e => {
     const target = e.target;
+    const subTabBtn = target.closest?.("[data-verify-subtab]");
+    if (subTabBtn) {
+      const nextSub = subTabBtn.dataset.verifySubtab === "backtest" ? "backtest" : "live";
+      if (state.verifySubTab !== nextSub) {
+        state.verifySubTab = nextSub;
+        renderAll();
+        if (nextSub === "backtest") {
+          ensureBacktestIndexLoaded({ autoRun: true });
+        }
+      }
+      return;
+    }
+
+    const btPresetBtn = target.closest?.("[data-bt-preset]");
+    if (btPresetBtn && state.backtestIndex) {
+      initBacktestFormIfNeeded(state.backtestIndex);
+      const preset = btPresetBtn.dataset.btPreset;
+      state.backtestForm.preset = preset;
+      const r = bt.resolveBacktestDateRange(state.backtestIndex, { preset });
+      if (r.ok) {
+        state.backtestForm.startDate = r.startDate;
+        state.backtestForm.endDate = r.endDate;
+      }
+      if (String(state.backtestForm.capital || "").trim()) {
+        await runLocalBacktest({ resetShowAll: true });
+      } else {
+        renderAll();
+      }
+      return;
+    }
+
+    const btCapBtn = target.closest?.("[data-bt-cap]");
+    if (btCapBtn) {
+      initBacktestFormIfNeeded(state.backtestIndex);
+      state.backtestForm.capital = String(btCapBtn.dataset.btCap || "");
+      await runLocalBacktest({ resetShowAll: true });
+      return;
+    }
+
+    if (target.id === "btn-bt-sync-settings") {
+      syncBacktestFormFromAccountSettings({ overwriteCapital: true });
+      initBacktestFormIfNeeded(state.backtestIndex);
+      if (String(state.backtestForm.capital || "").trim()) {
+        await runLocalBacktest({ resetShowAll: true });
+      } else {
+        renderAll();
+      }
+      return;
+    }
+
+    if (target.id === "btn-bt-retry") {
+      await ensureBacktestIndexLoaded({ autoRun: true, forceReloadIndex: true });
+      return;
+    }
+
+    if (target.id === "btn-bt-toggle-trades") {
+      state.backtestShowAllTrades = !state.backtestShowAllTrades;
+      renderAll();
+      return;
+    }
+
     if (target.id === "modal-close" || target.id === "modal-backdrop") {
       closeModal();
       return;
@@ -1267,11 +1586,12 @@ function wireEvents() {
   });
 
   document.body.addEventListener("change", async e => {
-    if (e.target.id === "verify-bench-select") {
+    const id = e.target.id;
+    if (id === "verify-bench-select") {
       state.settings.benchmark = e.target.value;
       st.saveUserSettings(null, state.settings);
       renderAll();
-    } else if (e.target.id === "history-date-select") {
+    } else if (id === "history-date-select") {
       state.selectedHistoryDate = e.target.value;
       try {
         state.selectedHistoryDoc = await fetchJson(`./data/history/${state.selectedHistoryDate}.json`);
@@ -1279,10 +1599,55 @@ function wireEvents() {
         state.selectedHistoryDoc = null;
       }
       renderAll();
+    } else if (
+      id === "backtest-start-date" ||
+      id === "backtest-end-date" ||
+      id === "backtest-bench-select" ||
+      id === "backtest-entry-select" ||
+      id === "backtest-free5" ||
+      id === "backtest-maxpos-select"
+    ) {
+      // Explicitly excludes <input type="number"> so tapping between capital & commission never loses focus!
+      initBacktestFormIfNeeded(state.backtestIndex);
+      if (id === "backtest-start-date") {
+        state.backtestForm.startDate = e.target.value;
+        state.backtestForm.preset = "custom";
+      } else if (id === "backtest-end-date") {
+        state.backtestForm.endDate = e.target.value;
+        state.backtestForm.preset = "custom";
+      } else if (id === "backtest-bench-select") {
+        state.backtestForm.benchmark = e.target.value;
+      } else if (id === "backtest-entry-select") {
+        state.backtestForm.entryMode = e.target.value === "open_t1" ? "open_t1" : "close_t";
+      } else if (id === "backtest-free5") {
+        state.backtestForm.free5 = Boolean(e.target.checked);
+      } else if (id === "backtest-maxpos-select") {
+        state.backtestForm.maxPositions = Number(e.target.value) === 1 ? 1 : 2;
+      }
+      if (String(state.backtestForm.capital || "").trim()) {
+        await runLocalBacktest({ resetShowAll: true });
+      } else {
+        renderAll();
+      }
     }
   });
 
   document.body.addEventListener("submit", async e => {
+    if (e.target.id === "backtest-form") {
+      e.preventDefault();
+      initBacktestFormIfNeeded(state.backtestIndex);
+      const capEl = document.getElementById("backtest-capital-input");
+      const rateEl = document.getElementById("backtest-rate-input");
+      const startEl = document.getElementById("backtest-start-date");
+      const endEl = document.getElementById("backtest-end-date");
+      if (capEl) state.backtestForm.capital = capEl.value;
+      if (rateEl) state.backtestForm.commissionRate = rateEl.value;
+      if (startEl && startEl.value) state.backtestForm.startDate = startEl.value;
+      if (endEl && endEl.value) state.backtestForm.endDate = endEl.value;
+      await runLocalBacktest({ resetShowAll: true });
+      return;
+    }
+
     if (e.target.id === "capital-form") {
       e.preventDefault();
       const raw = document.getElementById("capital-input")?.value;

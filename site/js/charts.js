@@ -1,6 +1,6 @@
 /**
  * Zero-dependency responsive native SVG NAV vs 5-benchmark chart.
- * Handles 0, 1, or N data points safely with zero NaN or external CDN dependencies.
+ * Handles 0, 1, or N data points safely with cross-year labels & custom empty state.
  */
 
 function escXml(s) {
@@ -31,10 +31,14 @@ export function renderNavComparisonSvg(navHistory, benchmarkCode = "000001", ben
 
   const points = Array.isArray(navHistory) ? navHistory : [];
   if (points.length === 0) {
+    const emptyTitle = escXml(options.emptyTitle || "暂无收盘净值曲线");
+    const emptySub = escXml(
+      options.emptySubtitle || `首个交易日 20:30 自动结算后，将绘制策略与${benchmarkName}对比曲线`
+    );
     return `<svg viewBox="0 0 ${width} ${height}" style="width:100%;height:auto;display:block;" role="img" aria-label="净值对比图">
       <rect x="1" y="1" width="${width - 2}" height="${height - 2}" rx="12" fill="${bg}" stroke="${grid}" stroke-width="1"/>
-      <text x="${width / 2}" y="${height / 2 - 8}" text-anchor="middle" fill="${textStrong}" font-size="13" font-weight="600">暂无收盘净值曲线</text>
-      <text x="${width / 2}" y="${height / 2 + 14}" text-anchor="middle" fill="${text}" font-size="11">首个交易日 20:30 自动结算后，将绘制策略与${safeBenchName}对比曲线</text>
+      <text x="${width / 2}" y="${height / 2 - 8}" text-anchor="middle" fill="${textStrong}" font-size="13" font-weight="600">${emptyTitle}</text>
+      <text x="${width / 2}" y="${height / 2 + 14}" text-anchor="middle" fill="${text}" font-size="11">${emptySub}</text>
     </svg>`;
   }
 
@@ -67,8 +71,11 @@ export function renderNavComparisonSvg(navHistory, benchmarkCode = "000001", ben
     vals.map((v, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(" ");
 
   const y1 = yAt(1.0);
-  const firstDate = String(points[0].trade_date || "").slice(5);
-  const lastDate = String(points[points.length - 1].trade_date || "").slice(5);
+  const firstRaw = String(points[0].trade_date || "");
+  const lastRaw = String(points[points.length - 1].trade_date || "");
+  const isCrossYear = firstRaw.length >= 10 && lastRaw.length >= 10 && firstRaw.slice(0, 4) !== lastRaw.slice(0, 4);
+  const firstDate = escXml(isCrossYear ? firstRaw : firstRaw.slice(5));
+  const lastDate = escXml(isCrossYear ? lastRaw : lastRaw.slice(5));
   const lastStrat = stratVals[stratVals.length - 1];
   const lastBench = benchVals[benchVals.length - 1];
 

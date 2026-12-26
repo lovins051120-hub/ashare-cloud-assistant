@@ -22,6 +22,8 @@ def test_pwa_assets_bootstrap_data_and_no_external_cdns() -> None:
         "icons/icon.svg",
         "css/app.css",
         "js/engine.js",
+        "js/backtest.js",
+        "js/backtest_view.js",
         "js/storage.js",
         "js/charts.js",
         "js/app.js",
@@ -30,6 +32,7 @@ def test_pwa_assets_bootstrap_data_and_no_external_cdns() -> None:
         "data/today_feed.json",
         "data/public_track.json",
         "data/tracked_quotes.json",
+        "data/backtest/index.json",
     ]
     for rel in required_files:
         fp = SITE_DIR / rel
@@ -51,18 +54,25 @@ def test_pwa_assets_bootstrap_data_and_no_external_cdns() -> None:
     assert not re.search(r'<link[^>]+href=["\']https?://', html, flags=re.IGNORECASE)
     assert "不构成任何证券投资建议" in html
 
-    # Zero banned AI clichés and zero hardcoded 6400 across all site text files
+    # Zero banned AI clichés across all UI/live files (backtest monthly shards checked on metadata only),
+    # and zero hardcoded 6400 across all UI & live site files (exempting historical market data under site/data/backtest/)
     for fp in SITE_DIR.rglob("*"):
         if fp.suffix in (".html", ".css", ".js", ".json", ".webmanifest"):
+            rel_posix = fp.relative_to(SITE_DIR).as_posix()
+            is_backtest_data = rel_posix.startswith("data/backtest/")
             content = fp.read_text(encoding="utf-8")
-            assert "6400" not in content, f"Hardcoded 6400 found in {fp}"
-            for phrase in BANNED_AI_PHRASES:
-                assert phrase not in content, f"Banned AI cliché '{phrase}' in {fp}"
+            if not is_backtest_data:
+                assert "6400" not in content, f"Hardcoded 6400 found in {fp}"
+                for phrase in BANNED_AI_PHRASES:
+                    assert phrase not in content, f"Banned AI cliché '{phrase}' in {fp}"
+            elif fp.name == "index.json":
+                for phrase in BANNED_AI_PHRASES:
+                    assert phrase not in content, f"Banned AI cliché '{phrase}' in {fp}"
 
 
 def test_svg_charts_handles_zero_one_and_many_points_and_js_syntax() -> None:
     # Syntax-check all browser JS files via Node
-    for rel in ("js/engine.js", "js/storage.js", "js/charts.js", "js/app.js", "sw.js"):
+    for rel in ("js/engine.js", "js/backtest.js", "js/backtest_view.js", "js/storage.js", "js/charts.js", "js/app.js", "sw.js"):
         proc = subprocess.run(["node", "--check", str(SITE_DIR / rel)], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"Syntax error in {rel}: {proc.stderr}"
 
@@ -153,10 +163,93 @@ def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
     assert "enableMiddayTrading" in app_js
     assert "午盘买入建议" in app_js
     assert "micro_tag" in app_js or "microstructure" in app_js
-    assert "ashare-pwa-shell-v5" in sw_js
+    assert "ashare-pwa-shell-v6" in sw_js
 
     # Sticky overlap regression guard: .capital-bar must NOT hardcode sticky top offset under variable-height .topbar
     css = (SITE_DIR / "css" / "app.css").read_text(encoding="utf-8")
     cap_block = css.split(".capital-bar {", 1)[1].split("}", 1)[0]
     assert "position: sticky" not in cap_block
     assert "top: 55px" not in cap_block
+
+
+def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
+    backtest_view_js = SITE_DIR / "js" / "backtest_view.js"
+    backtest_index = SITE_DIR / "data" / "backtest" / "index.json"
+    assert backtest_view_js.exists(), "Missing site/js/backtest_view.js"
+    assert backtest_index.exists(), "Missing site/data/backtest/index.json"
+
+    for rel in ("js/backtest.js", "js/backtest_view.js"):
+        proc = subprocess.run(["node", "--check", str(SITE_DIR / rel)], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"Syntax error in {rel}: {proc.stderr}"
+
+    # Verify charts.js cross-year YYYY-MM-DD, same-year MM-DD, custom emptyTitle/emptySubtitle + XML escaping
+    script = f"""
+    import {{ renderNavComparisonSvg }} from {json.dumps(CHARTS_JS_URL)};
+    const emptyCustom = renderNavComparisonSvg([], "000001", "上证指数", {{
+      emptyTitle: "填写本金后<立即>回测",
+      emptySubtitle: "支持任意金额 & 区间",
+    }});
+    const crossYear = renderNavComparisonSvg([
+      {{ trade_date: "2025-12-26", unit_nav: 1.0, benchmarks: {{ "000001": {{ nav: 1.0, excess_pct: 0 }} }} }},
+      {{ trade_date: "2026-12-25", unit_nav: 1.12, benchmarks: {{ "000001": {{ nav: 1.05, excess_pct: 7 }} }} }},
+    ], "000001", "上证指数");
+    const sameYear = renderNavComparisonSvg([
+      {{ trade_date: "2026-06-01", unit_nav: 1.0, benchmarks: {{ "000001": {{ nav: 1.0, excess_pct: 0 }} }} }},
+      {{ trade_date: "2026-08-31", unit_nav: 1.05, benchmarks: {{ "000001": {{ nav: 1.02, excess_pct: 3 }} }} }},
+    ], "000001", "上证指数");
+    console.log(JSON.stringify({{ emptyCustom, crossYear, sameYear }}));
+    """
+    proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
+    out = json.loads(proc.stdout.strip())
+    assert "填写本金后&lt;立即&gt;回测" in out["emptyCustom"]
+    assert "支持任意金额 &amp; 区间" in out["emptyCustom"]
+    assert "<立即>" not in out["emptyCustom"]
+    assert ">2025-12-26<" in out["crossYear"] and ">2026-12-25<" in out["crossYear"]
+    assert ">06-01<" in out["sameYear"] and ">08-31<" in out["sameYear"]
+
+    # Verify sw.js v6 + independent BACKTEST_CACHE + route priority before generic /data/ + old ?v= cleanup
+    sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
+    assert "ashare-pwa-shell-v6" in sw_js
+    assert "ashare-backtest-pack-v1" in sw_js
+    assert sw_js.index("/data/backtest/") < sw_js.index('url.pathname.includes("/data/")')
+    assert "./js/backtest.js" in sw_js and "./js/backtest_view.js" in sw_js
+
+    # Verify backtest_view.js renders clean no-parentheses labels, independent #backtest-form, <details>, and honest disclaimer
+    bv_url = backtest_view_js.resolve().as_uri()
+    bv_script = f"""
+    import {{ renderVerifySegmentedTabs, renderBacktestSubTab }} from {json.dumps(bv_url)};
+    const tabsHtml = renderVerifySegmentedTabs("backtest");
+    const formHtml = renderBacktestSubTab({{
+      index: {{ start_date: "2026-11-02", end_date: "2026-12-25", updated_at_bj: "2026-12-26 15:30:00", trading_days: ["2026-11-02", "2026-12-25"], months: [] }},
+      form: {{ capital: "18888", startDate: "2026-11-02", endDate: "2026-12-25", preset: "3m", benchmark: "000001", commissionRate: "0.0005", free5: false, maxPositions: 2, entryMode: "close_t" }},
+      loading: false,
+      error: "",
+      result: null,
+      showAllTrades: false,
+      manifest: {{ latest_trade_date: "2026-12-25", benchmarks_meta: {{ "000001": {{ name: "上证指数" }} }} }},
+      settings: {{ theme: "light" }},
+    }});
+    console.log(JSON.stringify({{ tabsHtml, formHtml }}));
+    """
+    proc2 = subprocess.run(["node", "--input-type=module", "-e", bv_script], capture_output=True, text=True, encoding="utf-8", check=True)
+    bv_out = json.loads(proc2.stdout.strip())
+    assert ">实盘验证<" in bv_out["tabsHtml"] and ">历史回测<" in bv_out["tabsHtml"]
+    assert "（" not in bv_out["tabsHtml"] and "(" not in bv_out["tabsHtml"]
+    assert 'id="backtest-form"' in bv_out["formHtml"]
+    assert 'id="backtest-capital-input"' in bv_out["formHtml"]
+    assert "<details" in bv_out["formHtml"]
+    assert ">当天尾盘<" in bv_out["formHtml"] and ">次日开盘<" in bv_out["formHtml"]
+    assert "东财板块四阶段" in bv_out["formHtml"] and "11:35" in bv_out["formHtml"]
+
+    # Verify app.js uses dedicated shard loader & guards number inputs from change-triggered renderAll
+    app_js = (SITE_DIR / "js" / "app.js").read_text(encoding="utf-8")
+    assert "fetchBacktestShard" in app_js and "fetchBacktestIndex" in app_js
+    assert "renderVerifySegmentedTabs" in app_js and "renderBacktestSubTab" in app_js
+
+    # Verify index.json schema + zero banned AI phrases in backtest metadata
+    idx_data = json.loads(backtest_index.read_text(encoding="utf-8"))
+    assert idx_data["schema_version"] == 1
+    assert len(idx_data.get("trading_days") or []) >= 2
+    assert len(idx_data.get("months") or []) >= 1
+    for m in idx_data["months"]:
+        assert (SITE_DIR / "data" / "backtest" / m["file"]).exists()

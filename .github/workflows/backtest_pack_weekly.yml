@@ -1,0 +1,165 @@
+name: 周度按月分片历史回测数据滚动更新（GitHub Pages）
+
+on:
+  schedule:
+    # 每周日 21:00 北京时间（13:00 UTC），与周日 20:00 要闻及盘中看盘完全错峰
+    - cron: "0 13 * * 0"
+
+  workflow_dispatch:
+    inputs:
+      incremental:
+        description: "增量模式（true=仅重算活跃月份，false=重建近1年全部分片）"
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: "演练模式（拉数并自检，不写盘、不提交、不部署 Pages）"
+        required: false
+        default: false
+        type: boolean
+      date:
+        description: "可选：指定截止日期 YYYY-MM-DD（留空按最近交易日）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  build:
+    name: 无锁拉数、按月打包与精度自检
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      changed: ${{ steps.build_shards.outputs.changed }}
+      end_date: ${{ steps.build_shards.outputs.end_date }}
+    steps:
+      - name: 拉取仓库代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: 安装纯 HTTP 最小运行依赖（零 baostock）
+        run: python3 -m pip install --quiet -r requirements.txt
+
+      - name: 恢复近期历史日线缓存（按季度键滚动）
+        uses: actions/cache@v4
+        with:
+          path: data/backtest_cache/tx_newfqkline
+          key: backtest-http-cache-${{ github.run_id }}
+          restore-keys: |
+            backtest-http-cache-
+
+      - name: 执行纯 HTTP 增量构建与搜狐30股对拍自检
+        id: build_shards
+        env:
+          INPUT_INCREMENTAL: ${{ inputs.incremental }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_DATE: ${{ inputs.date }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ARGS=(--out-dir site/data/backtest --loader http --keep-months 13)
+          if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$INPUT_INCREMENTAL" != "false" ]; then
+            ARGS+=(--incremental)
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ -n "$INPUT_DATE" ]; then
+            ARGS+=(--date "$INPUT_DATE")
+          fi
+
+          python3 scripts/build_backtest_pack.py "${ARGS[@]}" | tee /tmp/build_pack_out.json
+
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "end_date=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -n "$(git status --porcelain site/data/backtest)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+          END_D=$(python3 -c "import json; d=json.load(open('site/data/backtest/index.json',encoding='utf-8')); print(d.get('end_date',''))")
+          echo "end_date=$END_D" >> "$GITHUB_OUTPUT"
+
+      - name: 上传已通过门禁校验的月度分片产物
+        if: steps.build_shards.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-shards
+          path: site/data/backtest
+          retention-days: 3
+
+  publish:
+    name: 短时加锁推送分片并部署 Pages
+    needs: build
+    if: inputs.dry_run != true && needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: ashare-state-write
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 拉取完整 Git 历史以支持安全 rebase
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 配置 Git 自动提交身份
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 清理旧分片目录以同步淘汰过期月份
+        run: |
+          rm -rf site/data/backtest
+          mkdir -p site/data/backtest
+
+      - name: 下载新构建的月度分片覆盖至工作区
+        uses: actions/download-artifact@v4
+        with:
+          name: backtest-shards
+          path: site/data/backtest
+
+      - name: 使用共享 git_commit_and_push 原子提交并推送
+        env:
+          TARGET_END_DATE: ${{ needs.build.outputs.end_date }}
+        run: |
+          python3 -c "
+          import sys
+          sys.path.insert(0, 'src')
+          from ashare.git_ops import git_commit_and_push
+          res = git_commit_and_push(
+              paths_to_add=['site/data/backtest'],
+              commit_msg=f'data(backtest): weekly roll shards through {sys.argv[1]}',
+          )
+          print(res)
+          " "$TARGET_END_DATE"
+
+      - name: 打包手机端静态站点（仅推送成功后执行）
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: 部署手机端 PWA 到 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

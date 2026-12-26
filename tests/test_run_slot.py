@@ -678,3 +678,54 @@ def test_midday_quant_slot_produces_tracked_quotes_pending_orders_and_coexists_w
     assert "超时禁买" in latest_late["summary"]["title"]
     pt_late = load_public_track_state(data_dir2 / "public_track")
     assert pt_late is not None and pt_late["pending_orders"] == []
+
+
+def test_weekly_backtest_pack_workflow_contract() -> None:
+    wf_path = REPO_ROOT / ".github" / "workflows" / "backtest_pack_weekly.yml"
+    text = wf_path.read_text(encoding="utf-8")
+    doc = yaml.safe_load(text)
+    assert isinstance(doc, dict)
+
+    on_cfg = doc.get("on") or doc.get(True)
+    assert any(item.get("cron") == "0 13 * * 0" for item in on_cfg["schedule"])
+    assert doc["permissions"]["contents"] == "write"
+    assert doc["permissions"]["pages"] == "write"
+    assert doc["permissions"]["id-token"] == "write"
+
+    jobs = doc["jobs"]
+    build_job = jobs["build"]
+    publish_job = jobs["publish"]
+
+    # Job 1 (build) must NOT hold ashare-state-write lock and must install only requirements.txt
+    assert "concurrency" not in build_job
+    assert build_job["timeout-minutes"] <= 30
+    build_text = json.dumps(build_job, ensure_ascii=False)
+    assert "requirements.txt" in build_text
+    assert "requirements-backtest.txt" not in build_text
+    assert "pip install" in build_text and "baostock" not in next(
+        s["run"] for s in build_job["steps"] if "pip install" in str(s.get("run", ""))
+    )
+    assert "actions/cache@v4" in build_text
+    assert "--loader http" in build_text
+    assert "--keep-months 13" in build_text
+    assert "--incremental" in build_text
+    assert "--dry-run" in build_text
+
+    # Job 2 (publish) must hold ashare-state-write lock, clear evicted shards, git push before Pages deploy
+    assert publish_job["needs"] == "build"
+    assert publish_job["concurrency"]["group"] == "ashare-state-write"
+    assert publish_job["environment"]["name"] == "github-pages"
+    pub_steps = publish_job["steps"]
+    checkout_step = next(s for s in pub_steps if str(s.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout_step["with"]["fetch-depth"] == 0
+
+    rm_idx = next(i for i, s in enumerate(pub_steps) if "rm -rf site/data/backtest" in str(s.get("run", "")))
+    dl_idx = next(i for i, s in enumerate(pub_steps) if str(s.get("uses", "")).startswith("actions/download-artifact@"))
+    push_idx = next(i for i, s in enumerate(pub_steps) if "git_commit_and_push" in str(s.get("run", "")))
+    up_idx = next(i for i, s in enumerate(pub_steps) if str(s.get("uses", "")).startswith("actions/upload-pages-artifact@"))
+    dep_idx = next(i for i, s in enumerate(pub_steps) if str(s.get("uses", "")).startswith("actions/deploy-pages@"))
+    assert rm_idx < dl_idx < push_idx < up_idx < dep_idx
+
+    for forbidden in ("MAIL_FROM", "MAIL_CODE", "MAIL_TO", "INITIAL_CAPITAL", "6400", "CRON_TZ", "@qq.com"):
+        assert forbidden not in text
+

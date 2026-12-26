@@ -20,9 +20,10 @@ _PUSH2HIS_SKIP_UNTIL = 0.0
 
 
 def round_half_up(value: float | Decimal | str, ndigits: int = 2) -> float:
-    """Banker-free half-up rounding matching China A-share price & fee tick rules."""
+    """Banker-free half-up rounding matching China A-share price & fee tick rules (15-sigfig float parity with JS)."""
     quant = Decimal("1") if ndigits <= 0 else Decimal("0." + "0" * (ndigits - 1) + "1")
-    return float(Decimal(str(value)).quantize(quant, rounding=ROUND_HALF_UP))
+    text = f"{value:.15g}" if isinstance(value, float) else str(value)
+    return float(Decimal(text).quantize(quant, rounding=ROUND_HALF_UP))
 
 
 def is_main_board_stock(code: str) -> bool:

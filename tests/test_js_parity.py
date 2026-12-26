@@ -550,3 +550,205 @@ def test_midday_js_parity_toggle_anti_washout_pending_deduction_and_no_lookahead
     assert js_out["clsAfterMidCodes"] == ["600502"]
     assert js_out["settledPosCodes"] == ["600501"]
     assert ["600501", "midday"] in js_out["settledTriggers"]
+
+
+def test_backtest_js_shard_merge_and_full_python_parity() -> None:
+    from datetime import date, timedelta
+
+    from ashare.backtest.engine import (
+        BENCHMARK_TO_BS_CODE,
+        BacktestDataset,
+        build_effective_account_cfg,
+        extract_backtest_pack,
+        run_pack_backtest_simulation,
+    )
+    from ashare.backtest.pack import merge_monthly_shards, split_pack_into_monthly_shards
+    from ashare.config import load_settings
+
+    backtest_js_url = (REPO_ROOT / "site" / "js" / "backtest.js").resolve().as_uri()
+    account_cfg = load_account_config()
+    settings = load_settings()
+
+    # Build 3-month synthetic dataset (2026-05-15 -> 70 weekdays across June, July, August)
+    days: list[str] = []
+    cur = date.fromisoformat("2026-05-15")
+    while len(days) < 70:
+        if cur.weekday() < 5:
+            days.append(cur.isoformat())
+        cur += timedelta(days=1)
+
+    raw_bars: dict[str, dict[str, dict]] = {}
+    hfq_bars: dict[str, dict[str, dict]] = {}
+    ipo_dates: dict[str, str] = {}
+    dividends: dict[str, list[dict]] = {}
+    stock_names: dict[str, str] = {}
+    benchmarks: dict[str, dict[str, dict]] = {bc: {} for bc in BENCHMARK_TO_BS_CODE}
+
+    for bc in BENCHMARK_TO_BS_CODE:
+        prev_c = 3000.0
+        step = 1.004 if bc == "399006" else (0.999 if bc == "000688" else 1.001)
+        for d in days:
+            cl = round(prev_c * step, 2)
+            benchmarks[bc][d] = {"open": prev_c, "high": max(prev_c, cl), "low": min(prev_c, cl), "close": cl, "preclose": prev_c, "amount": 5e11}
+            prev_c = cl
+
+    # Breadth stocks for ~65 sentiment
+    for i in range(10):
+        c = f"3000{i:02d}"
+        ipo_dates[c] = "2020-01-01"
+        raw_bars[c] = {}
+        for d in days:
+            cl = 12.00 if i < 2 else (10.20 if i < 6 else 9.90)
+            raw_bars[c][d] = {"open": 10.0, "high": max(10.0, cl), "low": min(10.0, cl), "close": cl, "preclose": 10.0, "volume": 100000, "amount": 1e8, "turn": 5.0, "tradestatus": 1, "isST": 0}
+
+    # Stock A: 600301 expensive (75元) — unaffordable for 2000/5000
+    # Stock B: 600302 affordable (~10元), cash+bonus dividend in July + closed_ld rollover
+    # Stock C: 600303 affordable (~12元), steady breakout
+    for code, name, base_px, amt_mult in (
+        ("600301", "高价蓝筹", 75.0, 2.9),
+        ("600302", "低价龙头", 10.0, 2.7),
+        ("600303", "电力中军", 12.0, 2.5),
+    ):
+        raw_bars[code] = {}
+        hfq_bars[code] = {}
+        ipo_dates[code] = "2018-01-01"
+        dividends[code] = []
+        stock_names[code] = name
+        prev_r = base_px
+        for idx, d in enumerate(days):
+            if idx < 22:
+                cl = round(prev_r * 1.001, 2)
+                amt = 2.0e8
+                tr = 1.0
+            elif idx in (22, 34, 48):
+                cl = round(prev_r * 1.052, 2)
+                amt = 2.0e8 * amt_mult
+                tr = 7.5
+            else:
+                cl = round(prev_r * 1.004, 2)
+                amt = 2.2e8
+                tr = 6.0
+            raw_bars[code][d] = {"open": prev_r, "high": round(max(prev_r, cl) * 1.005, 2), "low": round(min(prev_r, cl) * 0.995, 2), "close": cl, "preclose": prev_r, "volume": 300000, "amount": amt, "turn": tr, "tradestatus": 1, "isST": 0}
+            hfq_bars[code][d] = {"open": round(prev_r * 2.0, 2), "high": round(max(prev_r, cl) * 1.005 * 2.0, 2), "low": round(min(prev_r, cl) * 0.995 * 2.0, 2), "close": round(cl * 2.0, 2), "preclose": round(prev_r * 2.0, 2), "volume": 300000, "amount": amt}
+            prev_r = cl
+
+    # Inject cash + stock bonus dividend on 600302 in July
+    july_days = [d for d in days if d.startswith("2026-07")]
+    div_d = july_days[5]
+    pre_div_c = raw_bars["600302"][days[days.index(div_d) - 1]]["close"]
+    ex_pc = round((pre_div_c - 0.50) / 1.2, 2)
+    dividends["600302"].append({"code": "600302", "ex_dividend_date": div_d, "cash_div_per_share": 0.50, "stock_div_per_share": 0.20})
+    prev_ex = ex_pc
+    for d_after in days[days.index(div_d) :]:
+        nxt = round(prev_ex * 1.005, 2)
+        raw_bars["600302"][d_after].update({"preclose": prev_ex, "open": prev_ex, "high": round(nxt * 1.005, 2), "low": round(prev_ex * 0.995, 2), "close": nxt})
+        prev_ex = nxt
+
+    june_days = [d for d in days if d.startswith("2026-06")]
+    aug_days = [d for d in days if d.startswith("2026-08")]
+    start_d, end_d = june_days[0], aug_days[-1]
+
+    ds = BacktestDataset(
+        trading_days=days,
+        raw_bars=raw_bars,
+        hfq_bars=hfq_bars,
+        ipo_dates=ipo_dates,
+        dividends=dividends,
+        benchmarks=benchmarks,
+        stock_names=stock_names,
+    )
+    full_pack = extract_backtest_pack(ds, start_date=start_d, end_date=end_d)
+    index_obj, shards = split_pack_into_monthly_shards(full_pack, version="20261226-1")
+    merged_py = merge_monthly_shards(index_obj, shards)
+
+    scenarios = [
+        {"name": "tiny_2000_close", "capital": 2000.0, "rate": 0.0005, "cmin": 5.0, "max_pos": 2, "mode": "close_t", "bench": "000001", "start": start_d, "end": end_d},
+        {"name": "small_5000_open_free5", "capital": 5000.0, "rate": 0.0005, "cmin": 0.0, "max_pos": 2, "mode": "open_t1", "bench": "399006", "start": start_d, "end": end_d},
+        {"name": "odd_12345_high_comm_1pos", "capital": 12345.67, "rate": 0.0025, "cmin": 5.0, "max_pos": 1, "mode": "close_t", "bench": "000688", "start": july_days[0], "end": aug_days[-1]},
+        {"name": "large_100000_open_t1", "capital": 100000.0, "rate": 0.0005, "cmin": 5.0, "max_pos": 2, "mode": "open_t1", "bench": "000300", "start": start_d, "end": end_d},
+    ]
+
+    py_results = {}
+    for sc in scenarios:
+        eff_cfg = build_effective_account_cfg(
+            account_cfg,
+            commission_rate=sc["rate"],
+            commission_min=sc["cmin"],
+            max_positions=sc["max_pos"],
+        )
+        py_results[sc["name"]] = run_pack_backtest_simulation(
+            merged_py,
+            start_date=sc["start"],
+            end_date=sc["end"],
+            initial_capital=sc["capital"],
+            benchmark_code=sc["bench"],
+            entry_mode=sc["mode"],
+            account_cfg=eff_cfg,
+            settings_cfg=settings,
+        )
+
+    js_out = _run_node(
+        f"""
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        import * as bt from {json.dumps(backtest_js_url)};
+        const input = JSON.parse(await new Response(process.stdin).text());
+
+        // 1. Verify engine.js calcSingleOrderSize edge guards (remainingSlots<=0, remainingCash<=0, float 2500*1.15===2875)
+        const zeroSlot = eng.calcSingleOrderSize(10.0, {{ remainingCash: 10000, remainingSlots: 0, totalEquity: 10000 }});
+        const zeroCash = eng.calcSingleOrderSize(10.0, {{ remainingCash: 0, remainingSlots: 2, totalEquity: 10000 }});
+        const floatExact = eng.calcSingleOrderSize(1.15, {{ remainingCash: 5800, remainingSlots: 2, totalEquity: 5800 }});
+
+        // 2. Verify resolveBacktestDateRange presets, clamping, weekend convergence, and invalid ranges
+        const r1y = bt.resolveBacktestDateRange(input.index, {{ preset: "1y" }});
+        const rWeekend = bt.resolveBacktestDateRange(input.index, {{ preset: "custom", startDate: "2026-06-06", endDate: "2026-06-21" }});
+        const rInverted = bt.resolveBacktestDateRange(input.index, {{ preset: "custom", startDate: "2026-08-01", endDate: "2026-06-01" }});
+        const rOutRange = bt.resolveBacktestDateRange(input.index, {{ preset: "custom", startDate: "2025-01-01", endDate: "2026-06-15" }});
+        const rOneDay = bt.resolveBacktestDateRange(input.index, {{ preset: "custom", startDate: input.index.trading_days[0], endDate: input.index.trading_days[0] }});
+
+        // 3. Merge shards & run all scenarios
+        const merged = bt.mergeBacktestShards(input.index, Object.values(input.shards));
+        const results = {{}};
+        for (const sc of input.scenarios) {{
+          results[sc.name] = bt.runBacktestFromPack(merged, {{
+            startDate: sc.start,
+            endDate: sc.end,
+            initialCapital: sc.capital,
+            benchmarkCode: sc.bench,
+            entryMode: sc.mode,
+            userSettings: {{
+              commissionRate: sc.rate,
+              commissionMin: sc.cmin,
+              maxPositions: sc.max_pos,
+              benchmark: sc.bench,
+            }},
+            accountDefaults: input.account_cfg,
+          }});
+        }}
+        const badCap = bt.runBacktestFromPack(merged, {{ startDate: input.index.start_date, endDate: input.index.end_date, initialCapital: -100 }});
+        console.log(JSON.stringify({{ zeroSlot, zeroCash, floatExact, r1y, rWeekend, rInverted, rOutRange, rOneDay, results, badCap }}));
+        """,
+        {
+            "index": index_obj,
+            "shards": shards,
+            "scenarios": scenarios,
+            "account_cfg": account_cfg,
+        },
+    )
+
+    assert js_out["zeroSlot"]["eligible"] is False
+    assert js_out["zeroCash"]["eligible"] is False
+    assert js_out["floatExact"]["consolidated"] is False  # 2500 * 1.15 == 2875.00 >= a_min(2875), must NOT spuriously consolidate!
+    assert js_out["r1y"]["ok"] is True and js_out["r1y"]["startDate"] == index_obj["start_date"]
+    assert js_out["rWeekend"]["ok"] is True and js_out["rWeekend"]["startDate"] == "2026-06-08" and js_out["rWeekend"]["endDate"] == "2026-06-19"
+    assert js_out["rInverted"]["ok"] is False
+    assert js_out["rOutRange"]["ok"] is False
+    assert js_out["rOneDay"]["ok"] is False
+    assert js_out["badCap"]["ok"] is False
+
+    for sc in scenarios:
+        js_r = js_out["results"][sc["name"]]
+        py_r = py_results[sc["name"]]
+        assert js_r["ok"] is True, f"{sc['name']} failed in JS: {js_r.get('error')}"
+        assert js_r["summary"] == py_r["summary"], f"Summary mismatch in {sc['name']}"
+        assert js_r["navHistory"] == py_r["nav_curve"], f"NAV mismatch in {sc['name']}"
+        assert js_r["trades"] == py_r["trades"], f"Trades mismatch in {sc['name']}"

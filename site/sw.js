@@ -1,4 +1,5 @@
-const SHELL_CACHE = "ashare-pwa-shell-v5";
+const SHELL_CACHE = "ashare-pwa-shell-v6";
+const BACKTEST_CACHE = "ashare-backtest-pack-v1";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -6,10 +7,14 @@ const SHELL_ASSETS = [
   "./icons/icon.svg",
   "./css/app.css",
   "./js/engine.js",
+  "./js/backtest.js",
+  "./js/backtest_view.js",
   "./js/storage.js",
   "./js/charts.js",
   "./js/app.js",
 ];
+
+const BACKTEST_SHARD_RE = /\/data\/backtest\/\d{4}-\d{2}\.json$/;
 
 self.addEventListener("install", event => {
   event.waitUntil(
@@ -20,7 +25,13 @@ self.addEventListener("install", event => {
 self.addEventListener("activate", event => {
   event.waitUntil(
     caches.keys()
-      .then(keys => Promise.all(keys.filter(k => k !== SHELL_CACHE).map(k => caches.delete(k))))
+      .then(keys =>
+        Promise.all(
+          keys
+            .filter(k => k !== SHELL_CACHE && k !== BACKTEST_CACHE)
+            .map(k => caches.delete(k))
+        )
+      )
       .then(() => self.clients.claim())
   );
 });
@@ -30,7 +41,54 @@ self.addEventListener("fetch", event => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
 
-  // Network-first for live JSON feeds so users never get stuck on stale market data
+  // 1. Backtest monthly index: Network-first so weekly Sunday updates are immediately visible
+  if (url.pathname.endsWith("/data/backtest/index.json")) {
+    const idxKey = new Request(url.origin + url.pathname);
+    event.respondWith(
+      fetch(req)
+        .then(res => {
+          if (res.ok) {
+            const clone = res.clone();
+            caches.open(BACKTEST_CACHE).then(c => c.put(idxKey, clone));
+          }
+          return res;
+        })
+        .catch(() => caches.match(idxKey))
+    );
+    return;
+  }
+
+  // 2. Backtest monthly shards (?v=<version>): Cache-first with automatic eviction of older ?v= versions for same month
+  if (BACKTEST_SHARD_RE.test(url.pathname)) {
+    const versionedKey = new Request(url.origin + url.pathname + url.search);
+    event.respondWith(
+      caches.open(BACKTEST_CACHE).then(cache =>
+        cache.match(versionedKey).then(cached => {
+          if (cached) return cached;
+          return fetch(req).then(res => {
+            if (res.ok) {
+              const clone = res.clone();
+              const basePath = url.origin + url.pathname;
+              cache.keys().then(existingKeys =>
+                Promise.all(
+                  existingKeys
+                    .filter(k => {
+                      const ku = new URL(k.url);
+                      return ku.origin + ku.pathname === basePath && k.url !== versionedKey.url;
+                    })
+                    .map(k => cache.delete(k))
+                )
+              ).then(() => cache.put(versionedKey, clone));
+            }
+            return res;
+          });
+        })
+      )
+    );
+    return;
+  }
+
+  // 3. Live market JSON feeds: Network-first so users never get stuck on stale intraday data
   if (url.pathname.includes("/data/") && url.pathname.endsWith(".json")) {
     const cacheKey = new Request(url.origin + url.pathname);
     event.respondWith(
@@ -47,7 +105,7 @@ self.addEventListener("fetch", event => {
     return;
   }
 
-  // Stale-while-revalidate for static PWA shell
+  // 4. Stale-while-revalidate for static PWA shell
   event.respondWith(
     caches.match(req).then(cached => {
       const net = fetch(req)

@@ -1,0 +1,337 @@
+/**
+ * Pure HTML template renderers for the Verify tab's segmented switcher & local historical backtest view.
+ * Keeps UI labels clean (zero parenthetical clutter) and low-frequency parameters compact on 375px screens.
+ */
+
+import { BENCHMARK_CODES } from "./engine.js";
+import { renderNavComparisonSvg } from "./charts.js";
+
+const DEFAULT_BENCH_NAMES = Object.freeze({
+  "000001": "上证指数",
+  "000300": "沪深300",
+  "399001": "深证成指",
+  "399006": "创业板指",
+  "000688": "科创50",
+});
+
+function esc(raw) {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function fmtPct(v) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "--";
+  const n = Number(v);
+  return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+}
+
+function pctClass(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n === 0) return "";
+  return n > 0 ? "up" : "down";
+}
+
+function fmtYuan(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "--";
+  return `¥${n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function calendarDayDiff(dateA, dateB) {
+  if (!dateA || !dateB) return 0;
+  const a = Date.parse(`${String(dateA).slice(0, 10)}T00:00:00Z`);
+  const b = Date.parse(`${String(dateB).slice(0, 10)}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
+  return Math.floor((a - b) / (24 * 3600 * 1000));
+}
+
+export function renderVerifySegmentedTabs(activeSubTab = "live") {
+  const isLive = activeSubTab !== "backtest";
+  return `
+    <div class="segmented-tabs" role="tablist" aria-label="验证视角切换">
+      <button type="button" role="tab" aria-selected="${isLive}" class="seg-btn ${isLive ? "active" : ""}" data-verify-subtab="live">实盘验证</button>
+      <button type="button" role="tab" aria-selected="${!isLive}" class="seg-btn ${!isLive ? "active" : ""}" data-verify-subtab="backtest">历史回测</button>
+    </div>
+  `;
+}
+
+export function renderBacktestSubTab({
+  index,
+  form,
+  loading = false,
+  error = "",
+  syncNotice = "",
+  result = null,
+  showAllTrades = false,
+  advancedOpen = false,
+  manifest = null,
+  settings = {},
+}) {
+  const benchMeta = manifest?.benchmarks_meta || {};
+  const getBenchName = code => benchMeta[code]?.name || DEFAULT_BENCH_NAMES[code] || code;
+
+  const disclaimerCard = `
+    <div class="alert-banner warn" style="margin:0;">
+      离线日线量价代理压测：不含东财板块四阶段筛选、不含 11:35 午盘引擎、不含同花顺热榜、盘中炸板率、主力资金流、公告排雷与历史逐日摘帽表；仅用于检验仓位、手续费与风控机制，不替代 180 天实盘前向验证，也不摘除【未验证】标签。
+    </div>
+  `;
+
+  if (loading && !index) {
+    return `
+      ${disclaimerCard}
+      <div class="card">
+        <div class="card-title">正在加载历史回测索引…</div>
+        <div class="signal-foot">按月分片按需下载，仅拉取所选区间月份并本地缓存。</div>
+      </div>
+    `;
+  }
+
+  if (error && !index) {
+    return `
+      ${disclaimerCard}
+      <div class="card">
+        <div class="card-title up">历史数据包加载失败</div>
+        <div class="signal-foot">${esc(error)}</div>
+        <div class="signal-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-bt-retry">重新加载</button>
+        </div>
+      </div>
+    `;
+  }
+
+  const minDate = String(index?.start_date || "");
+  const maxDate = String(index?.end_date || "");
+  const latestLiveDate = String(manifest?.latest_trade_date || "");
+  const lagCalDays = calendarDayDiff(latestLiveDate, maxDate);
+  const staleHtml =
+    lagCalDays > 12
+      ? `<div class="alert-banner warn" style="margin:0;">历史样本截至 ${esc(maxDate)}，落后最新交易日 ${esc(latestLiveDate)} 已达 ${lagCalDays} 个自然日，请留意时效。</div>`
+      : "";
+
+  const f = form || {};
+  const benchCode = f.benchmark || "000001";
+  const benchName = getBenchName(benchCode);
+  const entryLabel = f.entryMode === "open_t1" ? "次日开盘" : "当天尾盘";
+  const rateNum = Number(f.commissionRate ?? 0.0005);
+  const wanStr = Number.isFinite(rateNum) ? `万${(rateNum * 10000).toFixed(1).replace(/\.0$/, "")}` : "万5";
+  const minFeeStr = f.free5 ? "免5" : "5元起";
+  const maxPos = Number(f.maxPositions) === 1 ? 1 : 2;
+  const advSummary = `${benchName} · ${entryLabel} · ${wanStr} · ${minFeeStr} · 最多${maxPos}只`;
+
+  const presetItems = [
+    { key: "1m", label: "近1月" },
+    { key: "3m", label: "近3月" },
+    { key: "6m", label: "近半年" },
+    { key: "1y", label: "近1年" },
+  ];
+  const presetHtml = presetItems
+    .map(
+      p => `<button type="button" class="bt-chip ${f.preset === p.key ? "active" : ""}" data-bt-preset="${p.key}">${p.label}</button>`
+    )
+    .join("");
+
+  const capChips = [
+    { val: "5000", label: "5000" },
+    { val: "10000", label: "1万" },
+    { val: "50000", label: "5万" },
+    { val: "100000", label: "10万" },
+  ]
+    .map(
+      c => `<button type="button" class="bt-chip ${String(f.capital || "") === c.val ? "active" : ""}" data-bt-cap="${c.val}">${c.label}</button>`
+    )
+    .join("");
+
+  const benchOptions = BENCHMARK_CODES.map(
+    c => `<option value="${c}" ${c === benchCode ? "selected" : ""}>${esc(getBenchName(c))}</option>`
+  ).join("");
+
+  const formCard = `
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">自定义历史行情压测</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-bt-sync-settings">同步当前账户设置</button>
+      </div>
+      <div class="signal-foot num" style="margin-top:0;margin-bottom:8px;">
+        样本区间 ${esc(minDate)} ~ ${esc(maxDate)} · 每周日 21:00 自动更新
+      </div>
+      ${syncNotice ? `<div class="signal-foot up" style="margin-bottom:6px;">${esc(syncNotice)}</div>` : ""}
+      <form id="backtest-form" novalidate>
+        <div class="field">
+          <label for="backtest-capital-input">回测本金 · 元</label>
+          <input id="backtest-capital-input" name="capital" type="number" inputmode="decimal" step="any" placeholder="例如 10000、18888、50000" value="${esc(f.capital ?? "")}" />
+          <div class="bt-chips" style="margin-top:6px;">${capChips}</div>
+        </div>
+
+        <div class="field">
+          <label>回测时间段</label>
+          <div class="bt-chips" style="margin-bottom:6px;">${presetHtml}</div>
+          <div class="bt-date-row">
+            <input id="backtest-start-date" name="startDate" type="date" min="${esc(minDate)}" max="${esc(maxDate)}" value="${esc(f.startDate || minDate)}" aria-label="开始日期" />
+            <span class="muted">至</span>
+            <input id="backtest-end-date" name="endDate" type="date" min="${esc(minDate)}" max="${esc(maxDate)}" value="${esc(f.endDate || maxDate)}" aria-label="结束日期" />
+          </div>
+        </div>
+
+        <details class="bt-advanced" id="backtest-advanced" ${advancedOpen ? "open" : ""}>
+          <summary>参数设置：${esc(advSummary)}</summary>
+          <div class="bt-advanced-body">
+            <div class="bt-two-col">
+              <div class="field">
+                <label for="backtest-bench-select">对比基准</label>
+                <select id="backtest-bench-select" name="benchmark">${benchOptions}</select>
+              </div>
+              <div class="field">
+                <label for="backtest-entry-select">入场方式</label>
+                <select id="backtest-entry-select" name="entryMode">
+                  <option value="close_t" ${f.entryMode !== "open_t1" ? "selected" : ""}>当天尾盘</option>
+                  <option value="open_t1" ${f.entryMode === "open_t1" ? "selected" : ""}>次日开盘</option>
+                </select>
+              </div>
+            </div>
+            <div class="bt-two-col">
+              <div class="field">
+                <label for="backtest-rate-input">佣金率</label>
+                <input id="backtest-rate-input" name="commissionRate" type="number" inputmode="decimal" step="0.0001" min="0" max="0.003" value="${esc(f.commissionRate ?? "0.0005")}" />
+              </div>
+              <div class="field">
+                <label for="backtest-maxpos-select">最多持仓</label>
+                <select id="backtest-maxpos-select" name="maxPositions">
+                  <option value="1" ${maxPos === 1 ? "selected" : ""}>1只</option>
+                  <option value="2" ${maxPos === 2 ? "selected" : ""}>2只</option>
+                </select>
+              </div>
+            </div>
+            <div class="field row-inline">
+              <input id="backtest-free5" name="free5" type="checkbox" ${f.free5 ? "checked" : ""} style="width:auto;" />
+              <label for="backtest-free5" style="margin:0;">免5佣金</label>
+            </div>
+            <div class="signal-foot">情绪区间、代理打分门槛、止损止盈与 15% 熔断均按实盘规则锁定，防止过度调参。</div>
+          </div>
+        </details>
+
+        <button type="submit" class="btn btn-primary" style="width:100%;margin-top:10px;" ${loading ? "disabled" : ""}>
+          ${loading ? "正在加载月分片并计算…" : "立即跑一次历史行情"}
+        </button>
+      </form>
+    </div>
+  `;
+
+  let resultCard = "";
+  if (error) {
+    resultCard = `
+      <div class="card">
+        <div class="card-title up">无法运行回测</div>
+        <div class="signal-foot">${esc(error)}</div>
+        <div class="signal-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-bt-retry">重试</button>
+        </div>
+      </div>
+    `;
+  } else if (!result) {
+    const emptySvg = renderNavComparisonSvg([], benchCode, benchName, {
+      darkMode: settings.theme === "dark",
+      emptyTitle: "填写本金后立即查看历史压测曲线",
+      emptySubtitle: `可点上方快捷金额或输入任意正数，本地秒出与${benchName}对比`,
+    });
+    resultCard = `
+      <div class="card">
+        <div class="card-header"><span class="card-title">回测净值曲线</span></div>
+        ${emptySvg}
+      </div>
+    `;
+  } else {
+    const s = result.summary;
+    const alerts = [];
+    if (s.triggered_drawdown_pause) {
+      alerts.push(`<div class="alert-banner" style="margin:0 0 8px;">触发 15% 回撤熔断：回撤超限后自动暂停新开仓，守住本金底线。</div>`);
+    }
+    if (s.underperformed_benchmark) {
+      alerts.push(
+        `<div class="alert-banner warn" style="margin:0 0 8px;">跑输提醒：本区间策略累计收益 ${fmtPct(s.total_return_pct)} 跑输 ${esc(s.benchmark_name)} ${fmtPct(s.benchmark_return_pct)}，超额 ${fmtPct(s.excess_return_pct)}。</div>`
+      );
+    }
+    if (s.total_buys === 0) {
+      alerts.push(
+        `<div class="signal-foot" style="margin-bottom:8px;">本区间内 0 笔成交：可能是当前本金买不起合规主板股一手，或区间内大盘情绪均未进入开仓窗口。</div>`
+      );
+    }
+
+    const svg = renderNavComparisonSvg(result.navHistory || [], s.benchmark_code, s.benchmark_name, {
+      darkMode: settings.theme === "dark",
+      emptyTitle: "所选区间暂无有效净值点",
+      emptySubtitle: "请调整起止日期后重新测算",
+    });
+
+    const allTrades = result.trades || [];
+    const displayTrades = showAllTrades ? allTrades : allTrades.slice(0, 20);
+    const tradesHtml =
+      displayTrades.length > 0
+        ? displayTrades
+            .map(t => {
+              const sideLabel = t.side === "BUY" ? "买入" : t.side === "SELL" ? "卖出" : "除权";
+              const badgeCls = t.side === "BUY" ? "badge-red" : t.side === "SELL" ? "badge-green" : "badge-blue";
+              const pnlPart =
+                t.side === "SELL"
+                  ? `<span class="${pctClass(t.realized_pnl)} num">${t.realized_pnl >= 0 ? "+" : ""}${Number(t.realized_pnl).toFixed(2)}元</span>`
+                  : t.side === "DIVIDEND"
+                  ? `<span class="up num">+${Number(t.net_amount).toFixed(2)}元</span>`
+                  : `<span class="muted num">费${Number(t.fee_total).toFixed(2)}元</span>`;
+              return `
+                <div class="list-row">
+                  <div style="min-width:0;">
+                    <div><span class="badge ${badgeCls}">${sideLabel}</span> <strong>${esc(t.name)}</strong> <span class="muted num">${esc(t.code)}</span></div>
+                    <div class="signal-foot num">${esc(t.trade_date)} · ${t.side === "DIVIDEND" ? `送转${t.shares}股` : `${t.shares}股 @ ${Number(t.exec_price).toFixed(2)}`} · ${esc(t.reason)}</div>
+                  </div>
+                  <div style="text-align:right;flex-shrink:0;">${pnlPart}</div>
+                </div>
+              `;
+            })
+            .join("")
+        : `<div class="muted">本区间暂无模拟成交流水</div>`;
+
+    const toggleTradesBtn =
+      allTrades.length > 20
+        ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-bt-toggle-trades" style="width:100%;margin-top:8px;">${showAllTrades ? "收起明细" : `展开全部 ${allTrades.length} 笔流水`}</button>`
+        : "";
+
+    const openPosNote =
+      s.open_positions_count > 0
+        ? `<div class="signal-foot">截至 ${esc(s.end_date)} 仍有 ${s.open_positions_count} 只未平仓持仓，已按期末收盘价计入总资产，不强制平仓。</div>`
+        : "";
+
+    resultCard = `
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">压测结果 · ${esc(s.start_date)} 至 ${esc(s.end_date)}</span>
+          <span class="badge num">${s.trading_days_count} 交易日</span>
+        </div>
+        ${alerts.join("")}
+        <div class="metrics-grid num">
+          <div class="metric-box"><div class="metric-label">策略累计收益</div><div class="metric-val ${pctClass(s.total_return_pct)}">${fmtPct(s.total_return_pct)}</div></div>
+          <div class="metric-box"><div class="metric-label">相对${esc(s.benchmark_name)}</div><div class="metric-val ${pctClass(s.excess_return_pct)}">${fmtPct(s.excess_return_pct)}</div></div>
+          <div class="metric-box"><div class="metric-label">最大回撤</div><div class="metric-val">${Number(s.max_drawdown_pct).toFixed(2)}%</div></div>
+          <div class="metric-box"><div class="metric-label">期末总资产</div><div class="metric-val">${fmtYuan(s.final_equity)}</div></div>
+          <div class="metric-box"><div class="metric-label">胜率 · 盈亏比</div><div class="metric-val">${Number(s.win_rate_pct).toFixed(1)}% · ${Number(s.profit_loss_ratio).toFixed(2)}</div></div>
+          <div class="metric-box"><div class="metric-label">累计手续费</div><div class="metric-val">${Number(s.total_fees_paid).toFixed(1)}元 · ${Number(s.fee_drag_pct).toFixed(2)}%</div></div>
+        </div>
+        <div style="margin-top:10px;">${svg}</div>
+        ${openPosNote}
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">模拟成交明细</span>
+          <span class="badge num">买${s.total_buys} · 卖${s.total_sells}</span>
+        </div>
+        ${tradesHtml}
+        ${toggleTradesBtn}
+      </div>
+    `;
+  }
+
+  return `${disclaimerCard}${staleHtml}${formCard}${resultCard}`;
+}
