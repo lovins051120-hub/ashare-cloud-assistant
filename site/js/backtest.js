@@ -6,6 +6,7 @@
 import {
   BENCHMARK_CODES,
   DEFAULT_ACCOUNT_CFG,
+  DEFAULT_STRATEGY_CFG,
   MARKET_REGIME_INDICES,
   buildEffectiveAccountCfg,
   calcBuyFee,
@@ -356,7 +357,7 @@ export function runBacktestFromPack(
   const cooldownDays = Number(riskCfg.cooldown_trading_days ?? 10);
   const resumeMinSent = Number(riskCfg.resume_min_sentiment ?? 50.0);
   const resumeReqAttack = Boolean(riskCfg.resume_require_attack_regime ?? true);
-  const packStrategy = pack.strategy || {};
+  const packStrategy = { ...DEFAULT_STRATEGY_CFG, ...(pack.strategy || {}) };
   const ma10ExitEnabled = packStrategy.ma10_exit_enabled !== false;
   const stChangeDate = String(packStrategy.st_limit_change_date || (cfg.rules || {}).st_limit_change_date || "2026-07-06");
   const aMin = calcMinEconomicAmount(feesCfg);
@@ -716,8 +717,18 @@ export function runBacktestFromPack(
       let sellReason = "";
       let triggerSrc = "";
 
-      if (pos.sellable_shares > 0 && !oneWordLd) {
-        if (pos.stop_loss > 0 && lowP <= pos.stop_loss) {
+      if (pos.sellable_shares > 0) {
+        if (oneWordLd) {
+          const hitMa10 = ma10ExitEnabled && rawMa10 > 0 && closeP < rawMa10;
+          const hitHold = effMaxHold > 0 && pos.hold_days >= effMaxHold;
+          if (hitMa10 || hitHold) {
+            pos.pending_sell_rollover = true;
+            if (!pos.rollover_reason) {
+              const why = hitMa10 ? "收盘跌破10日线" : `持仓满${effMaxHold}交易日`;
+              pos.rollover_reason = `${why} 一字跌停顺延`;
+            }
+          }
+        } else if (pos.stop_loss > 0 && lowP <= pos.stop_loss) {
           rawSellPx = pos.stop_loss;
           const cls = classifyStopExit(pos.trailing_stage, { isGapOpen: false });
           triggerSrc = cls.triggerSource;
@@ -843,7 +854,7 @@ export function runBacktestFromPack(
             net_amount: netAmt,
             realized_pnl: 0.0,
             trigger_source: "close_t",
-            reason: `代理分${score.toFixed(1)} 情绪${roundHalfUp(sentimentScore, 0)}`,
+            reason: `代理分${roundHalfUp(score, 1).toFixed(1)} 情绪${roundHalfUp(sentimentScore, 0)}`,
           });
           if (sizing.consolidated || (curEq >= aMin && remCash < aMin)) break;
         }

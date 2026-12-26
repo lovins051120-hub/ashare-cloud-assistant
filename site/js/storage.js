@@ -93,7 +93,28 @@ export function isValidLocalAccount(obj) {
   return true;
 }
 
+const VALID_TRAILING_STAGES = new Set(["initial", "breakeven", "trailing_1", "trailing_2"]);
+
 export function normalizeLocalAccount(parsed) {
+  const unitNav = isFiniteNum(parsed.unitNav) && parsed.unitNav > 0 ? parsed.unitNav : 1.0;
+  const peakUnitNav = isFiniteNum(parsed.peakUnitNav) && parsed.peakUnitNav > 0 ? parsed.peakUnitNav : unitNav;
+  const rawAllTime = isFiniteNum(parsed.allTimePeakUnitNav) && parsed.allTimePeakUnitNav > 0 ? parsed.allTimePeakUnitNav : 0;
+  const allTimePeakUnitNav = Number(Math.max(rawAllTime, peakUnitNav, unitNav).toFixed(6));
+  const currentDrawdownPct =
+    isFiniteNum(parsed.currentDrawdownPct) && parsed.currentDrawdownPct >= 0 ? parsed.currentDrawdownPct : 0.0;
+  const globalDrawdownPct =
+    isFiniteNum(parsed.globalDrawdownPct) && parsed.globalDrawdownPct >= 0
+      ? parsed.globalDrawdownPct
+      : allTimePeakUnitNav > 0
+      ? Number(Math.max(0, (allTimePeakUnitNav - unitNav) / allTimePeakUnitNav).toFixed(6))
+      : 0.0;
+  const pauseTradingDays =
+    isFiniteNum(parsed.pauseTradingDays) && parsed.pauseTradingDays >= 0 ? Math.floor(parsed.pauseTradingDays) : 0;
+  const pauseEventsCount =
+    isFiniteNum(parsed.pauseEventsCount) && parsed.pauseEventsCount >= 0 ? Math.floor(parsed.pauseEventsCount) : 0;
+  const resumeEventsCount =
+    isFiniteNum(parsed.resumeEventsCount) && parsed.resumeEventsCount >= 0 ? Math.floor(parsed.resumeEventsCount) : 0;
+
   return {
     schemaVersion: 1,
     createdDate: String(parsed.createdDate || parsed.asOfDate || ""),
@@ -102,33 +123,47 @@ export function normalizeLocalAccount(parsed) {
     initialCapital: Number(parsed.initialCapital),
     cash: Number(parsed.cash),
     totalSharesUnits: Number(parsed.totalSharesUnits),
-    unitNav: isFiniteNum(parsed.unitNav) && parsed.unitNav > 0 ? parsed.unitNav : 1.0,
-    peakUnitNav: isFiniteNum(parsed.peakUnitNav) && parsed.peakUnitNav > 0 ? parsed.peakUnitNav : 1.0,
-    currentDrawdownPct:
-      isFiniteNum(parsed.currentDrawdownPct) && parsed.currentDrawdownPct >= 0 ? parsed.currentDrawdownPct : 0.0,
+    unitNav,
+    peakUnitNav,
+    allTimePeakUnitNav,
+    currentDrawdownPct,
+    globalDrawdownPct,
     buyPaused: Boolean(parsed.buyPaused),
     pauseReason: String(parsed.pauseReason || ""),
+    pauseTradingDays,
+    pauseEventsCount,
+    resumeEventsCount,
     unlockedAt: parsed.unlockedAt || null,
     benchmarkBaseCloses:
       parsed.benchmarkBaseCloses && typeof parsed.benchmarkBaseCloses === "object" && !Array.isArray(parsed.benchmarkBaseCloses)
         ? parsed.benchmarkBaseCloses
         : {},
-    positions: parsed.positions.map(p => ({
-      code: String(p.code),
-      name: String(p.name || p.code),
-      boardCode: String(p.boardCode || ""),
-      boardName: String(p.boardName || ""),
-      shares: Number(p.shares),
-      sellableShares: isFiniteNum(p.sellableShares) && p.sellableShares >= 0 ? p.sellableShares : 0,
-      avgCost: Number(p.avgCost),
-      buyDate: String(p.buyDate || parsed.asOfDate || ""),
-      lastClose: Number(p.lastClose),
-      stopLoss: isFiniteNum(p.stopLoss) && p.stopLoss >= 0 ? p.stopLoss : 0,
-      takeProfit: isFiniteNum(p.takeProfit) && p.takeProfit >= 0 ? p.takeProfit : 0,
-      pendingSellRollover: Boolean(p.pendingSellRollover),
-      rolloverReason: String(p.rolloverReason || ""),
-      trackingStatus: String(p.trackingStatus || "tracked"),
-    })),
+    positions: parsed.positions.map(p => {
+      const avgCost = Number(p.avgCost);
+      const lastClose = Number(p.lastClose);
+      const peakPrice =
+        isFiniteNum(p.peakPrice) && p.peakPrice > 0 ? Number(p.peakPrice) : Math.max(avgCost, lastClose);
+      const trailingStage = VALID_TRAILING_STAGES.has(String(p.trailingStage || "")) ? String(p.trailingStage) : "initial";
+      return {
+        code: String(p.code),
+        name: String(p.name || p.code),
+        boardCode: String(p.boardCode || ""),
+        boardName: String(p.boardName || ""),
+        shares: Number(p.shares),
+        sellableShares: isFiniteNum(p.sellableShares) && p.sellableShares >= 0 ? p.sellableShares : 0,
+        avgCost,
+        buyDate: String(p.buyDate || parsed.asOfDate || ""),
+        lastClose,
+        peakPrice,
+        trailingStage,
+        stopLoss: isFiniteNum(p.stopLoss) && p.stopLoss >= 0 ? p.stopLoss : 0,
+        takeProfit: isFiniteNum(p.takeProfit) && p.takeProfit >= 0 ? p.takeProfit : 0,
+        lastExDivDate: String(p.lastExDivDate || ""),
+        pendingSellRollover: Boolean(p.pendingSellRollover),
+        rolloverReason: String(p.rolloverReason || ""),
+        trackingStatus: String(p.trackingStatus || "tracked"),
+      };
+    }),
     pendingOrders: Array.isArray(parsed.pendingOrders)
       ? parsed.pendingOrders.map(o => ({
           ...o,

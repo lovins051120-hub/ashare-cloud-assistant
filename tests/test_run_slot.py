@@ -820,4 +820,46 @@ def test_live_market_regime_3of4_degrade_2of4_fatal_and_zero_timeout_ma10(
     manifest4 = json.loads((site_data4 / "manifest.json").read_text(encoding="utf-8"))
     assert manifest4["latest_status"] == "error"
 
+    # 5. Important #4: _compute_local_ma10 MUST return 0.0 when an [异常] missing trading day gap breaks adjacency
+    from ashare.calendar import TradingCalendar
+
+    cal = TradingCalendar.load()
+    # Build 9 prior days with an intentional 1-trading-day gap (missing 2026-12-23) where price dropped 10%
+    gap_series = [
+        {"date": d, "close": 20.0, "prev_close": 20.0, "corporate_actions": []}
+        for d in ["2026-12-10", "2026-12-11", "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21", "2026-12-22"]
+    ] + [{"date": "2026-12-24", "close": 18.0, "prev_close": 19.0, "corporate_actions": []}]
+    # Must NOT misclassify the missing 2026-12-23 gap drop as an ex-dividend split; must return 0.0 for safe fqt=1 backfill!
+    assert rs._compute_local_ma10(gap_series[-9:], 18.0, current_prev_close=18.0, target_date="2026-12-25", cal=cal) == 0.0
+
+    # 6. Important #5: public_track holding with truncated fqt=1 kline (<9 bars -> ma10==0) MUST fail-fast Fatal (exit code 2)
+    def _kline_short_holding(code: str, limit: int = 65, fqt: int = 1, **kw: Any):
+        if not kw.get("is_index") and str(code) == "600501" and fqt == 1:
+            return [{"date": "2026-12-25", "open": 20.0, "high": 20.5, "low": 19.8, "close": 20.2, "volume": 100000, "amount": 2e8, "pct_chg": 1.0, "turnover_rate": 3.0}]
+        return orig_kline(code, limit=limit, fqt=fqt, **kw)
+
+    monkeypatch.setattr(rs.market_src, "fetch_daily_kline", _kline_short_holding)
+    data_dir5 = tmp_path / "data5"
+    site_data5 = tmp_path / "site5" / "data"
+    # Seed a public_track holding for 600501
+    (data_dir5).mkdir(parents=True, exist_ok=True)
+    pt_dir5 = data_dir5 / "public_track"
+    pt_seed, _ = rs.load_or_init_public_track(pt_dir5, as_of_date="2026-12-24")
+    pt_seed["positions"] = [{
+        "code": "600501", "name": "强势主板A", "board_code": "BK1", "board_name": "半导体设备",
+        "weight_shares": 0.025, "sellable": True, "avg_cost": 20.0, "buy_date": "2026-12-20",
+        "last_close": 20.0, "peak_price": 20.0, "trailing_stage": "initial",
+        "stop_loss": 19.0, "take_profit": 0.0, "pending_sell_rollover": False, "rollover_reason": "",
+    }]
+    rs.save_public_track_state(pt_seed, pt_dir5)
+    r_short = rs.run_slot(
+        "close_decision",
+        data_dir=data_dir5,
+        site_data_dir=site_data5,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 25, 14, 30, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_short["exit_code"] == 2 and not r_short["ok"]
+
 

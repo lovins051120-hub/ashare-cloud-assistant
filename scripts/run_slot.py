@@ -332,11 +332,26 @@ def _compute_local_ma10(
     current_close: float,
     *,
     current_prev_close: float = 0.0,
+    target_date: str = "",
+    cal: TradingCalendar | None = None,
 ) -> float:
     """Compute forward-adjusted MA10 locally from 9 prior history closes + current close (0 HTTP calls)."""
     if current_close <= 0 or len(prior_series) < 9:
         return 0.0
     prior = prior_series[-9:]
+    if cal is not None and target_date:
+        try:
+            for k in range(1, len(prior)):
+                d_prev = str(prior[k - 1].get("date") or "")
+                d_cur = str(prior[k].get("date") or "")
+                if not d_prev or not d_cur or cal.next_trading_day(d_prev) != d_cur:
+                    return 0.0
+            last_d = str(prior[-1].get("date") or "")
+            if not last_d or cal.next_trading_day(last_d) != target_date:
+                return 0.0
+        except Exception:  # noqa: BLE001
+            return 0.0
+
     cum_factor = 1.0
     last_c = float(prior[-1].get("close") or 0.0)
     if last_c > 0 and current_prev_close > 0 and abs(last_c - current_prev_close) > 0.005:
@@ -413,6 +428,7 @@ def _fetch_afterhours_settlement_bars(
     st_change_date: str = "2026-07-06",
     prior_close_by_code: Mapping[str, float] | None = None,
     prior_series_by_code: Mapping[str, list[dict[str, Any]]] | None = None,
+    cal: TradingCalendar | None = None,
     degraded_notes: list[str] | None = None,
     max_cold_backfill: int = 20,
 ) -> tuple[dict[str, dict[str, Any] | None], dict[str, dict[str, Any]]]:
@@ -469,6 +485,8 @@ def _fetch_afterhours_settlement_bars(
                 ma10_val = _compute_kline_ma10_from_fqt1(
                     fqt1_bars, target_date=target_date, current_close=float(bar_copy["close"])
                 )
+                if ma10_val <= 0:
+                    raise ValueError(f"{STALE_DATA}: 公开持仓 {code} 前复权MA10样本不足或过期")
                 bar_copy["ma10"] = ma10_val
                 bars_by_code[code] = bar_copy
                 prev_c = float(bar_copy.get("prev_close") or bar_copy["open"])
@@ -550,6 +568,8 @@ def _fetch_afterhours_settlement_bars(
                     (prior_series_by_code or {}).get(code, []),
                     close_px,
                     current_prev_close=prev_c,
+                    target_date=target_date,
+                    cal=cal,
                 )
                 if ma10_ex <= 0 and backfill_used < max_cold_backfill:
                     backfill_used += 1
@@ -860,6 +880,8 @@ def run_slot(
                         ma10_v = _compute_kline_ma10_from_fqt1(
                             pt_fqt1, target_date=target_date, current_close=float(q_copy.get("price") or 0.0)
                         )
+                        if ma10_v <= 0:
+                            raise ValueError(f"{STALE_DATA}: 公开持仓 {qc} 前复权MA10样本不足或过期")
                         q_copy["ma10"] = ma10_v
                         pt_pos_ma10[qc] = ma10_v
                     live_position_quotes[qc] = q_copy
@@ -1080,7 +1102,17 @@ def run_slot(
                     ma10_live = (
                         pt_pos_ma10.get(qc)
                         or cand_ma10_map.get(qc)
-                        or (0.0 if susp else _compute_local_ma10(prior_series_live.get(qc, []), px_q, current_prev_close=pc_q))
+                        or (
+                            0.0
+                            if susp
+                            else _compute_local_ma10(
+                                prior_series_live.get(qc, []),
+                                px_q,
+                                current_prev_close=pc_q,
+                                target_date=target_date,
+                                cal=cal,
+                            )
+                        )
                     )
                     live_tracked_map[qc] = {
                         "price": px_q,
@@ -1134,6 +1166,7 @@ def run_slot(
                 st_change_date=st_change_date,
                 prior_close_by_code=prior_close_by_code,
                 prior_series_by_code=prior_series_by_code,
+                cal=cal,
                 degraded_notes=degraded_notes,
             )
 

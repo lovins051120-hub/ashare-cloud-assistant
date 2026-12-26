@@ -366,7 +366,9 @@ def test_drawdown_pause_unlock_unitized_deposit_withdraw_and_manual_ops(tmp_path
     st = load_account_state(acct_dir)
     assert st["cash"] == 5000.0
     assert st["positions"][0]["stop_loss"] == 14.25
-    assert st["positions"][0]["take_profit"] == 16.20
+    assert st["positions"][0]["take_profit"] == 0.0
+    assert st["positions"][0]["peak_price"] == 15.0
+    assert st["positions"][0]["trailing_stage"] == "initial"
     assert st["positions"][0]["board_code"] == ""
 
     # 3. Simulate big drop causing >15% drawdown (15.00 -> 11.00, equity=16000, nav=0.80, dd=20% > 15%)

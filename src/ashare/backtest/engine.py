@@ -1150,8 +1150,16 @@ def run_pack_backtest_simulation(
             sell_reason = ""
             trigger_src = ""
 
-            if sellable > 0 and not one_word_ld:
-                if pos["stop_loss"] > 0 and low_p <= pos["stop_loss"]:
+            if sellable > 0:
+                if one_word_ld:
+                    hit_ma10 = ma10_exit_enabled and raw_ma10_equiv > 0 and close_p < raw_ma10_equiv
+                    hit_hold = eff_max_hold > 0 and int(pos.get("hold_days", 0)) >= eff_max_hold
+                    if hit_ma10 or hit_hold:
+                        pos["pending_sell_rollover"] = True
+                        if not pos.get("rollover_reason"):
+                            why = "收盘跌破10日线" if hit_ma10 else f"持仓满{eff_max_hold}交易日"
+                            pos["rollover_reason"] = f"{why} 一字跌停顺延"
+                elif pos["stop_loss"] > 0 and low_p <= pos["stop_loss"]:
                     raw_sell_px = pos["stop_loss"]
                     trigger_src, sell_reason = classify_stop_exit(str(pos.get("trailing_stage") or "initial"), is_gap_open=False)
                 elif pos["take_profit"] > 0 and high_p >= pos["take_profit"]:

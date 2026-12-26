@@ -153,6 +153,7 @@ def split_pack_into_monthly_shards(
                 m_divs[code] = out_divs
 
             # Compute stateful carry_over for next month
+            ma10_exit_enabled = bool((pack.get("strategy") or {}).get("ma10_exit_enabled", True))
             if max_hold == 0:
                 # Exact MA10-survival reachability for unlimited holding period
                 alive = code in cur_carry
@@ -171,7 +172,7 @@ def split_pack_into_monthly_shards(
                                 raw_ma10 = float(b[6])
                                 ld, _ = calc_limit_prices(pc, code, is_st=is_st, trade_date=m_days[loc], st_change_date=st_change_date)
                                 closed_ld = ld > 0 and close_p <= ld + 1e-6
-                                if (not closed_ld) and raw_ma10 > 0 and close_p < raw_ma10:
+                                if ma10_exit_enabled and (not closed_ld) and raw_ma10 > 0 and close_p < raw_ma10:
                                     alive = False
                     if (loc in clocs) or ((loc - 1) in clocs):
                         alive = True

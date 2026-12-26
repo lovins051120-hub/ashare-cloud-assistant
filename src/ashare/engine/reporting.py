@@ -384,9 +384,12 @@ def render_slot_report(
             header_lines.append(f"提醒：{renewal_warn}")
         pos_lines = []
         for p in acct.get("positions") or []:
+            tp_val = float(p.get("take_profit") or 0.0)
+            peak_val = float(p.get("peak_price") or p.get("last_close") or p.get("avg_cost") or 0.0)
+            tp_part = f"止盈{tp_val:.2f}" if tp_val > 0 else f"移动止盈(最高{peak_val:.2f})"
             pos_lines.append(
                 f"- 持仓 {p['name']}({p['code']}) {p['shares']}股 成本{p['avg_cost']:.2f} "
-                f"止损{p['stop_loss']:.2f} 止盈{p['take_profit']:.2f}"
+                f"止损{p['stop_loss']:.2f} {tp_part}"
             )
         if pos_lines:
             header_lines.extend(["", "【当前持仓与条件单线】"] + pos_lines)

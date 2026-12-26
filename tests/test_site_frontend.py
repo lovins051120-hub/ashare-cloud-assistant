@@ -337,3 +337,9 @@ def test_task6_expandable_params_pill_drawdown_mode_badges_and_live_views() -> N
     assert "已冷静" in app_js
     assert "global_drawdown_pct" in app_js and "globalDrawdownPct" in app_js
     assert "8%回撤预警" in app_js
+
+    # 5. Critical #2 & Important #6: formatRegimeBadge MUST read above_count / total_count (not nonexistent keys) & render in Verify tab
+    assert "marketRegime.above_count" in app_js
+    assert "marketRegime.total_count" in app_js
+    verify_block = app_js.split("function renderVerifyTab()", 1)[1].split("function renderAll()", 1)[0]
+    assert "formatRegimeBadge(" in verify_block

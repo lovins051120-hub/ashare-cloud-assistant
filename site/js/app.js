@@ -543,8 +543,8 @@ function renderTopBars() {
 
 function formatRegimeBadge(marketRegime) {
   if (!marketRegime || !marketRegime.regime) return "";
-  const above = Number(marketRegime.above_ma20_count ?? 0);
-  const total = Number(marketRegime.valid_index_count ?? 4);
+  const above = Number(marketRegime.above_count ?? marketRegime.above_ma20_count ?? 0);
+  const total = Number(marketRegime.total_count ?? marketRegime.valid_index_count ?? 4);
   if (marketRegime.regime === "attack") {
     return `<span class="badge badge-red">进攻期 · ${above}/${total}站上20日线</span>`;
   }
@@ -1165,6 +1165,8 @@ function renderVerifyTab() {
         .join("") || `<div class="muted">当日无节点记录</div>`
     : `<div class="muted">选择上方日期即可回看近60日记录</div>`;
 
+  const verifyRegimeBadge = formatRegimeBadge(getActiveCard()?.market_regime || state.latest?.market_regime);
+
   return `
     ${segTabs}
     <div class="card">
@@ -1172,6 +1174,7 @@ function renderVerifyTab() {
         <span class="card-title">公开策略验证档案 ${ver.tag ? `<span class="badge badge-warn">${esc(ver.tag)}</span>` : `<span class="badge badge-green">已验证</span>`}</span>
         <select id="verify-bench-select" style="width:auto;padding:4px 8px;border-radius:8px;border:1px solid var(--border);background:var(--surface-alt);color:var(--text);font-size:12px;">${benchOptions}</select>
       </div>
+      ${verifyRegimeBadge ? `<div style="margin-bottom:8px;">${verifyRegimeBadge}</div>` : ""}
       <div class="metrics-grid num">
         <div class="metric-box"><div class="metric-label">策略单位净值</div><div class="metric-val ${pt.unit_nav >= 1 ? "up" : "down"}">${Number(pt.unit_nav).toFixed(4)}</div></div>
         <div class="metric-box"><div class="metric-label">本轮 / 全程回撤</div><div class="metric-val">${Number(pt.drawdown_pct || 0).toFixed(2)}% / ${ptGlobalDd.toFixed(2)}%</div></div>

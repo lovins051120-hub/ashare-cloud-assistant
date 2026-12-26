@@ -1239,15 +1239,17 @@ def generate_close_decision_signals(
         # Sync intraday conditional triggers (low <= stop_loss or high >= take_profit)
         if sellable > 0 and not suspended:
             if stop_loss > 0 and low_p <= stop_loss:
+                trig_src, trig_reason = classify_stop_exit(str(pos.get("trailing_stage") or "initial"), is_gap_open=False)
+                trig_label = "移动止盈" if trig_src == "trailing_profit" else ("保本" if trig_src == "breakeven_exit" else "止损")
                 intraday_triggered.append(
                     {
                         "code": code,
                         "name": pos.get("name", code),
-                        "trigger_type": "止损",
+                        "trigger_type": trig_label,
                         "trigger_price": stop_loss,
                         "intraday_extreme": low_p,
                         "live_price": live_price,
-                        "note": f"盘中最低{low_p:.2f}已触及止损{stop_loss:.2f}（盘中已触发条件单）",
+                        "note": f"盘中最低{low_p:.2f}已触及{trig_label}线{stop_loss:.2f}（{trig_reason}）",
                     }
                 )
             elif take_profit > 0 and high_p >= take_profit:
@@ -1359,7 +1361,12 @@ def generate_close_decision_signals(
     slots_left = max(eff_max_positions - len(positions) - len(pending_buy_orders), 0)
 
     if live_buy_paused:
-        buy_blocked_reasons.append(f"回撤熔断中（当前回撤{live_dd_pct*100:.1f}%，超15%暂停新买入）")
+        if bool(account_state.get("buy_paused", False)):
+            buy_blocked_reasons.append(
+                f"回撤熔断冷静期中（已冷静{int(account_state.get('pause_trading_days') or 0)}/10交易日，暂停新买入）"
+            )
+        else:
+            buy_blocked_reasons.append(f"回撤熔断中（当前回撤{live_dd_pct*100:.1f}%，超15%暂停新买入）")
     elif eff_max_positions <= 0 and reg_eff["blocked_reason"]:
         buy_blocked_reasons.append(reg_eff["blocked_reason"])
     elif slots_left <= 0:

@@ -1028,4 +1028,204 @@ def test_task5_backtest_drawdown_modes_and_trailing_js_parity() -> None:
         assert js_r["trades"] == py_r["trades"], f"Trades mismatch in {key}"
 
 
+def test_review_fixes_storage_roundtrip_one_word_ld_ma10_and_sparse_pack_strategy() -> None:
+    from ashare.account.paper import settle_afterhours
+    from ashare.backtest.engine import BENCHMARK_TO_BS_CODE, run_pack_backtest_simulation
+    from ashare.config import load_settings
+
+    account_cfg = load_account_config()
+    settings = load_settings()
+    storage_js_url = (Path(__file__).resolve().parents[1] / "site" / "js" / "storage.js").resolve().as_uri()
+    backtest_js_url = (Path(__file__).resolve().parents[1] / "site" / "js" / "backtest.js").resolve().as_uri()
+
+    # 1. Critical #1: storage.js saveLocalAccount -> loadLocalAccount & backup round-trip MUST preserve all 8 risk/trailing fields
+    # 2. Important #3: one-word limit-down closing below MA10 (with limit_down > stop_loss) MUST set pending_sell_rollover=True
+    # 3. Important #7: sparse pack.strategy={} in open_t1 MUST default to trailing (take_profit=0.0), matching Python
+    sparse_pack = {
+        "schema_version": 1,
+        "max_hold_trading_days": 0,
+        "strategy": {},
+        "days": ["2026-06-01", "2026-06-02", "2026-06-03", "2026-06-04"],
+        "sentiment": [65.0, 65.0, 65.0, 65.0],
+        "market_regime": [2, 2, 2, 2],
+        "benchmarks": {bc: [3000.0, 3010.0, 3020.0, 3030.0] for bc in BENCHMARK_TO_BS_CODE},
+        "stocks": {"600101": "稀疏包测试", "600102": "跌停破MA10"},
+        "daily_candidates": [
+            [["600101", 85.0, 9.9, 10.15, 9.40, 0.0]],
+            [],
+            [],
+            [],
+        ],
+        "bars": {
+            "600101": [
+                [0, 10.00, 10.10, 9.95, 10.00, 9.90, 9.80, 1],
+                # Day 1 open_t1 buys at 10.01 -> Day 2 rallies +10% to 11.00 (old +8% fixed TP would sell; trailing holds!)
+                [1, 10.00, 10.15, 9.95, 10.10, 10.00, 9.85, 1],
+                [2, 10.20, 11.00, 10.15, 10.95, 10.10, 9.90, 1],
+                [3, 10.95, 11.20, 10.90, 11.10, 10.95, 10.00, 1],
+            ]
+        },
+        "dividends": {},
+    }
+    py_sparse = run_pack_backtest_simulation(
+        sparse_pack, initial_capital=20000.0, entry_mode="open_t1", drawdown_mode="cooldown", account_cfg=account_cfg, settings_cfg=settings
+    )
+    assert [t["side"] for t in py_sparse["trades"]] == ["BUY"]  # Held past +8%!
+
+    # Backtest one-word limit-down below MA10 while limit_down > stop_loss (cost=10, stop=9.40, day1 close=10.50 -> day2 one-word LD=9.45 > 9.40, ma10=9.80)
+    ld_ma10_pack = {
+        "schema_version": 1,
+        "max_hold_trading_days": 0,
+        "strategy": settings["strategy"],
+        "days": ["2026-06-01", "2026-06-02", "2026-06-03", "2026-06-04"],
+        "sentiment": [65.0, 65.0, 65.0, 65.0],
+        "market_regime": [2, 2, 2, 2],
+        "benchmarks": {bc: [3000.0] * 4 for bc in BENCHMARK_TO_BS_CODE},
+        "stocks": {"600102": "跌停破MA10"},
+        "daily_candidates": [[["600102", 85.0, 9.9, 10.15, 9.40, 0.0]], [], [], []],
+        "bars": {
+            "600102": [
+                [0, 10.00, 10.05, 9.95, 10.00, 9.90, 9.80, 1],
+                [1, 10.10, 10.50, 10.05, 10.50, 10.00, 9.85, 1],  # +5% (below +6% BE -> stop stays 9.40)
+                [2, 9.45, 9.45, 9.45, 9.45, 10.50, 9.80, 1],      # One-word LD at 9.45 (>9.40 stop!) & < ma10(9.80) -> MUST rollover!
+                [3, 9.60, 9.90, 9.55, 9.85, 9.45, 9.75, 1],       # Day 3 opens at 9.60 -> MUST execute rollover_sell!
+            ]
+        },
+        "dividends": {},
+    }
+    py_ld = run_pack_backtest_simulation(
+        ld_ma10_pack, initial_capital=20000.0, entry_mode="close_t", drawdown_mode="cooldown", account_cfg=account_cfg, settings_cfg=settings
+    )
+    assert any(t["side"] == "SELL" and t["trade_date"] == "2026-06-04" and t["trigger_source"] == "rollover_sell" for t in py_ld["trades"])
+
+    # Paper account live settle_afterhours one-word LD below MA10
+    py_paper = {
+        "initial_capital": 20000.0,
+        "cash": 10000.0,
+        "total_shares_units": 20000.0,
+        "unit_nav": 1.0,
+        "peak_unit_nav": 1.0,
+        "all_time_peak_unit_nav": 1.0,
+        "current_drawdown_pct": 0.0,
+        "global_drawdown_pct": 0.0,
+        "buy_paused": False,
+        "pause_trading_days": 0,
+        "positions": [
+            {
+                "code": "600102", "name": "跌停破MA10", "board_code": "BK1", "board_name": "测试",
+                "shares": 1000, "sellable_shares": 1000, "avg_cost": 10.0, "buy_date": "2026-06-01",
+                "last_close": 10.50, "peak_price": 10.50, "trailing_stage": "initial",
+                "stop_loss": 9.40, "take_profit": 0.0, "pending_sell_rollover": False, "rollover_reason": "",
+            }
+        ],
+        "pending_orders": [],
+        "trades": [],
+        "nav_history": [],
+        "benchmark_base_closes": {"000001": 3000.0},
+    }
+    settle_afterhours(
+        py_paper,
+        target_trade_date="2026-06-03",
+        daily_bars_by_code={
+            "600102": {"open": 9.45, "high": 9.45, "low": 9.45, "close": 9.45, "prev_close": 10.50, "ma10": 9.80, "volume_lots": 50000, "amount_yuan": 4.7e7}
+        },
+        zt_codes=set(),
+        benchmark_closes={"000001": 3000.0},
+        benchmark_prev_closes={"000001": 3000.0},
+        account_cfg=account_cfg,
+        settings_cfg=settings,
+    )
+    assert py_paper["positions"][0]["pending_sell_rollover"] is True
+
+    js_out = _run_node(
+        f"""
+        import * as st from {json.dumps(storage_js_url)};
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        import * as bt from {json.dumps(backtest_js_url)};
+        const inp = JSON.parse(await new Response(process.stdin).text());
+
+        // Storage round-trip test
+        const mem = new Map();
+        const fakeStore = {{
+          getItem: k => mem.has(k) ? mem.get(k) : null,
+          setItem: (k, v) => mem.set(k, String(v)),
+          removeItem: k => mem.delete(k),
+        }};
+        const richAcct = {{
+          ...eng.initLocalAccount(20000, "2026-06-05", "2026-06-05"),
+          unitNav: 0.90,
+          peakUnitNav: 0.95,
+          allTimePeakUnitNav: 1.25,
+          currentDrawdownPct: 0.0526,
+          globalDrawdownPct: 0.28,
+          buyPaused: true,
+          pauseTradingDays: 7,
+          pauseEventsCount: 2,
+          resumeEventsCount: 1,
+          positions: [{{
+            code: "600101", name: "测试", boardCode: "BK1", boardName: "半导体",
+            shares: 500, sellableShares: 500, avgCost: 10.0, buyDate: "2026-06-01",
+            lastClose: 12.1, peakPrice: 12.6, trailingStage: "trailing_2",
+            stopLoss: 11.84, takeProfit: 0.0, lastExDivDate: "2026-06-04",
+            pendingSellRollover: false, rolloverReason: "", trackingStatus: "tracked",
+          }}],
+        }};
+        st.saveLocalAccount(fakeStore, richAcct);
+        const reloaded = st.loadLocalAccount(fakeStore);
+        const backupRaw = st.exportBackupJson({{ settings: st.DEFAULT_USER_SETTINGS, account: richAcct }});
+        const imported = st.parseAndValidateBackupJson(backupRaw);
+
+        // LocalAccount one-word LD below MA10
+        const ldAcct = eng.initLocalAccount(20000, "2026-06-02", "2026-06-02");
+        ldAcct.cash = 10000;
+        ldAcct.positions = [{{
+          code: "600102", name: "跌停破MA10", boardCode: "BK1", boardName: "测试",
+          shares: 1000, sellableShares: 1000, avgCost: 10.0, buyDate: "2026-06-01",
+          lastClose: 10.50, peakPrice: 10.50, trailingStage: "initial",
+          stopLoss: 9.40, takeProfit: 0.0, pendingSellRollover: false, rolloverReason: "", trackingStatus: "tracked",
+        }}];
+        const ldSettled = eng.settleLocalAccountDay(ldAcct, {{
+          trade_date: "2026-06-03",
+          market_regime: {{ regime: "attack", regime_code: 2 }},
+          sentiment_score: 65,
+          quotes_by_code: {{
+            "600102": {{ open: 9.45, high: 9.45, low: 9.45, close: 9.45, prev_close: 10.50, ma10: 9.80, limit_down: 9.45, limit_up: 11.55, suspended: false, corporate_actions: [] }}
+          }},
+          zt_codes: [], boards_by_code: {{}},
+          benchmark_closes: {{ "000001": 3000 }}, benchmark_prev_closes: {{ "000001": 3000 }},
+        }}, {{ tradeDate: "2026-06-03", feesCfg: inp.account_cfg.fees, maxPositions: 2, riskCfg: inp.account_cfg.risk }});
+
+        const jsSparse = bt.runBacktestFromPack(inp.sparse_pack, {{
+          initialCapital: 20000.0, entryMode: "open_t1", drawdownMode: "cooldown",
+          userSettings: {{ maxPositions: 2, commissionRate: 0.0005, commissionMin: 5.0 }},
+          accountDefaults: inp.account_cfg,
+        }});
+        const jsLd = bt.runBacktestFromPack(inp.ld_ma10_pack, {{
+          initialCapital: 20000.0, entryMode: "close_t", drawdownMode: "cooldown",
+          userSettings: {{ maxPositions: 2, commissionRate: 0.0005, commissionMin: 5.0 }},
+          accountDefaults: inp.account_cfg,
+        }});
+
+        console.log(JSON.stringify({{ reloaded, imported: imported.account, ldRollover: ldSettled.account.positions[0].pendingSellRollover, jsSparse, jsLd }}));
+        """,
+        {"account_cfg": account_cfg, "sparse_pack": sparse_pack, "ld_ma10_pack": ld_ma10_pack},
+    )
+
+    for copy_acct in (js_out["reloaded"], js_out["imported"]):
+        assert copy_acct["allTimePeakUnitNav"] == 1.25
+        assert copy_acct["globalDrawdownPct"] == 0.28
+        assert copy_acct["pauseTradingDays"] == 7
+        assert copy_acct["pauseEventsCount"] == 2
+        assert copy_acct["resumeEventsCount"] == 1
+        assert copy_acct["positions"][0]["peakPrice"] == 12.6
+        assert copy_acct["positions"][0]["trailingStage"] == "trailing_2"
+        assert copy_acct["positions"][0]["lastExDivDate"] == "2026-06-04"
+
+    assert js_out["ldRollover"] is True
+    assert js_out["jsSparse"]["summary"] == py_sparse["summary"]
+    assert js_out["jsSparse"]["trades"] == py_sparse["trades"]
+    assert js_out["jsLd"]["summary"] == py_ld["summary"]
+    assert js_out["jsLd"]["trades"] == py_ld["trades"]
+
+
 

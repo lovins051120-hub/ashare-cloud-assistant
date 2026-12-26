@@ -24,6 +24,28 @@ export const DEFAULT_ACCOUNT_CFG = Object.freeze({
   },
 });
 
+export const DEFAULT_STRATEGY_CFG = Object.freeze({
+  market_regime_indices: ["000001", "000300", "399006", "000688"],
+  market_regime_ma_window: 20,
+  market_regime_attack_min_above: 2,
+  sentiment_buy_min: 45,
+  sentiment_buy_max: 82,
+  min_stock_score: 72,
+  stop_loss_min_pct: 0.03,
+  stop_loss_max_pct: 0.06,
+  take_profit_mode: "trailing",
+  take_profit_pct: 0.0,
+  breakeven_trigger_pct: 0.06,
+  breakeven_buffer_pct: 0.002,
+  trailing_tier1_trigger_pct: 0.10,
+  trailing_tier1_drawdown_pct: 0.07,
+  trailing_tier1_min_lock_pct: 0.02,
+  trailing_tier2_trigger_pct: 0.20,
+  trailing_tier2_drawdown_pct: 0.06,
+  ma10_exit_enabled: true,
+  max_hold_trading_days: 0,
+});
+
 export const BENCHMARK_CODES = Object.freeze(["000001", "000300", "399001", "399006", "000688"]);
 export const MARKET_REGIME_INDICES = Object.freeze(["000001", "000300", "399006", "000688"]);
 export const TRAILING_STAGE_ORDER = Object.freeze({ initial: 0, breakeven: 1, trailing_1: 2, trailing_2: 3 });
@@ -849,7 +871,11 @@ export function evaluateUserSignals({
     blockedReasons.push(`${slot} 时段不生成买入指令`);
   }
   if (liveBuyPaused) {
-    blockedReasons.push(`个人账本回撤${(liveDrawdownPct * 100).toFixed(1)}%超15%暂停新买入`);
+    if (localAccount?.buyPaused) {
+      blockedReasons.push(`个人账本处于15%回撤熔断冷静期（已冷静${Number(localAccount.pauseTradingDays || 0)}/10交易日），暂停新买入`);
+    } else {
+      blockedReasons.push(`个人账本回撤${(liveDrawdownPct * 100).toFixed(1)}%超15%暂停新买入`);
+    }
   } else if (hasAccount && effMaxPositions <= 0 && regEff.blocked_reason) {
     blockedReasons.push(regEff.blocked_reason);
   } else if (hasAccount && slotsLeft <= 0) {
@@ -1214,7 +1240,8 @@ export function settleLocalAccountDay(
   const cooldownDays = Number(effRisk.cooldown_trading_days ?? 10);
   const resumeMinSent = Number(effRisk.resume_min_sentiment ?? 50.0);
   const resumeReqAttack = Boolean(effRisk.resume_require_attack_regime ?? true);
-  const ma10ExitEnabled = strategyCfg?.ma10_exit_enabled !== false;
+  const effStrategyCfg = { ...DEFAULT_STRATEGY_CFG, ...(strategyCfg || {}) };
+  const ma10ExitEnabled = effStrategyCfg.ma10_exit_enabled !== false;
 
   const slip = Number(feesCfg.slippage_one_way_pct ?? 0.0010);
   const fMax = Number(feesCfg.max_roundtrip_fee_pct ?? 0.0040);
@@ -1311,9 +1338,12 @@ export function settleLocalAccountDay(
 
     if (pos.sellableShares > 0) {
       if (oneWordLD) {
-        if (pos.pendingSellRollover || sellOrder || (pos.stopLoss > 0 && openP <= pos.stopLoss)) {
+        const hitMa10Ld = ma10ExitEnabled && Number(q.ma10 || 0) > 0 && closeP < Number(q.ma10);
+        if (pos.pendingSellRollover || sellOrder || (pos.stopLoss > 0 && openP <= pos.stopLoss) || hitMa10Ld) {
           pos.pendingSellRollover = true;
-          pos.rolloverReason = pos.rolloverReason || "一字跌停卖不出，顺延次日开盘卖出";
+          pos.rolloverReason =
+            pos.rolloverReason ||
+            (sellOrder ? sellOrder.reason : hitMa10Ld && !(pos.stopLoss > 0 && openP <= pos.stopLoss) ? `一字跌停且收盘跌破10日线，顺延次日开盘卖出` : "一字跌停卖不出，顺延次日开盘卖出");
         }
       } else if (pos.pendingSellRollover) {
         rawSellPrice = openP;
@@ -1462,7 +1492,7 @@ export function settleLocalAccountDay(
       peakPrice: initPeak,
       currentStopLoss: initSl,
       currentStage: "initial",
-      strategyCfg,
+      strategyCfg: effStrategyCfg,
     });
     next.positions.push({
       code: order.code,
@@ -1512,7 +1542,7 @@ export function settleLocalAccountDay(
         peakPrice: pos.peakPrice,
         currentStopLoss: pos.stopLoss,
         currentStage: pos.trailingStage || "initial",
-        strategyCfg,
+        strategyCfg: effStrategyCfg,
       });
       pos.stopLoss = tr.stop_loss;
       pos.trailingStage = tr.trailing_stage;

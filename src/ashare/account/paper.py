@@ -620,12 +620,16 @@ def settle_afterhours(
         if sellable > 0:
             if one_word_limit_down:
                 # Cannot sell during all-day sealed limit-down -> persist rollover for next trading day
-                if pos.get("pending_sell_rollover") or sell_order is not None or (stop_loss > 0 and open_p <= stop_loss):
+                hit_ma10_ld = ma10_exit_enabled and float(bar.get("ma10") or 0.0) > 0 and close_p < float(bar["ma10"])
+                if pos.get("pending_sell_rollover") or sell_order is not None or (stop_loss > 0 and open_p <= stop_loss) or hit_ma10_ld:
                     pos["pending_sell_rollover"] = True
                     if not pos.get("rollover_reason"):
-                        pos["rollover_reason"] = (
-                            str(sell_order["reason"]) if sell_order else f"一字跌停卖不出(止损{stop_loss:.2f})顺延"
-                        )
+                        if sell_order:
+                            pos["rollover_reason"] = str(sell_order["reason"])
+                        elif stop_loss > 0 and open_p <= stop_loss:
+                            pos["rollover_reason"] = f"一字跌停卖不出(止损{stop_loss:.2f})顺延"
+                        else:
+                            pos["rollover_reason"] = f"收盘{close_p:.2f}跌破10日线{float(bar['ma10']):.2f}，一字跌停顺延"
             elif pos.get("pending_sell_rollover"):
                 raw_sell_price = open_p
                 trigger_source = "rollover_sell"
@@ -1123,7 +1127,7 @@ def apply_set_position(
         raise PaperAccountError(f"成本价必须大于 0，当前为 {cost}")
 
     sl = round_half_up(stop_loss if stop_loss and stop_loss > 0 else cost * 0.95, 2)
-    tp = round_half_up(take_profit if take_profit and take_profit > 0 else cost * 1.08, 2)
+    tp = round_half_up(take_profit, 2) if take_profit and take_profit > 0 else 0.0
     if sl >= cost:
         raise PaperAccountError(f"止损价 {sl:.2f} 必须低于成本价 {cost:.2f}")
 
@@ -1151,6 +1155,8 @@ def apply_set_position(
         "avg_cost": round_half_up(cost, 4),
         "buy_date": buy_date,
         "last_close": round_half_up(cost, 2),
+        "peak_price": round_half_up(cost, 2),
+        "trailing_stage": "initial",
         "stop_loss": sl,
         "take_profit": tp,
         "abandon_rule": "人工同步持仓",
@@ -1666,7 +1672,10 @@ def select_public_track_orders(
 
     blocked: list[str] = []
     if live_buy_paused:
-        blocked.append(f"公开验证账回撤{live_dd*100:.1f}%超15%熔断")
+        if bool(state.get("buy_paused", False)):
+            blocked.append(f"公开验证账处于15%回撤冷静期(已冷静{int(state.get('pause_trading_days') or 0)}/10交易日)")
+        else:
+            blocked.append(f"公开验证账回撤{live_dd*100:.1f}%超15%熔断")
     elif eff_max_positions <= 0 and reg_eff["blocked_reason"]:
         blocked.append(reg_eff["blocked_reason"])
     elif slots_left <= 0:
@@ -1869,10 +1878,16 @@ def settle_public_verification_track(
 
         if pos.get("sellable"):
             if one_word_limit_down:
-                if pos.get("pending_sell_rollover") or sell_order is not None or (stop_loss > 0 and open_p <= stop_loss):
+                hit_ma10_ld = ma10_exit_enabled and float(bar.get("ma10") or 0.0) > 0 and close_p < float(bar["ma10"])
+                if pos.get("pending_sell_rollover") or sell_order is not None or (stop_loss > 0 and open_p <= stop_loss) or hit_ma10_ld:
                     pos["pending_sell_rollover"] = True
                     if not pos.get("rollover_reason"):
-                        pos["rollover_reason"] = str(sell_order["reason"]) if sell_order else f"一字跌停卖不出(止损{stop_loss:.2f})顺延"
+                        if sell_order:
+                            pos["rollover_reason"] = str(sell_order["reason"])
+                        elif stop_loss > 0 and open_p <= stop_loss:
+                            pos["rollover_reason"] = f"一字跌停卖不出(止损{stop_loss:.2f})顺延"
+                        else:
+                            pos["rollover_reason"] = f"收盘{close_p:.2f}跌破10日线{float(bar['ma10']):.2f}，一字跌停顺延"
             elif pos.get("pending_sell_rollover"):
                 raw_sell_price = open_p
                 trigger_source = "rollover_sell"
