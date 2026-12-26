@@ -41,6 +41,7 @@ const state = {
   backtestForm: null,
   backtestResult: null,
   backtestShowAllTrades: false,
+  backtestTradeViewMode: "rounds",
   backtestAdvancedOpen: false,
   backtestInFlight: null,
   backtestRunSeq: 0,
@@ -136,6 +137,13 @@ function pctClass(v) {
 function fmtYuan(v) {
   const n = Number(v || 0);
   return `¥${n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function fmtSignedYuan(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "--";
+  const sign = n > 0 ? "+" : n < 0 ? "-" : "";
+  return `${sign}${Math.abs(n).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}元`;
 }
 
 function applyTheme() {
@@ -1124,7 +1132,7 @@ function renderAccountTab() {
         ${acct.pendingOrders
           .map(
             o => `<div class="list-row num">
-              <div><span class="badge badge-red">${esc(o.side)}</span> <span class="badge badge-blue">${o.sourceSlot === "midday" ? "午盘" : "尾盘"}</span> <strong>${esc(o.name)}</strong>(${esc(o.code)}) ${o.shares}股 @ ${Number(o.refPrice).toFixed(2)}</div>
+              <div><span class="badge badge-red">${esc(o.side === "SELL" ? "卖出" : "买入")}</span> <span class="badge badge-blue">${o.sourceSlot === "midday" ? "午盘" : "尾盘"}</span> <strong>${esc(o.name)}</strong> ${esc(o.code)} · ${o.side === "SELL" ? "卖" : "买"} ${Number(o.refPrice).toFixed(2)}元 · ${o.shares}股</div>
               <button class="btn btn-ghost btn-sm" data-action="cancel-pending" data-code="${esc(o.code)}" type="button">撤销</button>
             </div>`
           )
@@ -1145,17 +1153,49 @@ function renderAccountTab() {
   const tradesHtml = (acct.trades || []).slice(0, 15).map(
     t => {
       const isRisk = t.side === "RISK_PAUSE" || t.side === "RISK_RESUME";
-      const rightMain = isRisk
+      const isSell = t.side === "SELL";
+      const isBuy = t.side === "BUY";
+      let costPrice = Number(t.costPrice);
+      if (!(Number.isFinite(costPrice) && costPrice > 0) && isSell && Number(t.shares) > 0) {
+        const derivedBasis = Number(t.netAmount) - Number(t.realizedPnl);
+        if (Number.isFinite(derivedBasis) && derivedBasis > 0) {
+          costPrice = derivedBasis / Number(t.shares);
+        }
+      }
+      let retPct = t.returnPct !== undefined && t.returnPct !== null && Number.isFinite(Number(t.returnPct)) ? Number(t.returnPct) : null;
+      if (retPct === null && isSell) {
+        const derivedBasis = Number(t.netAmount) - Number(t.realizedPnl);
+        if (Number.isFinite(derivedBasis) && derivedBasis > 0) {
+          retPct = (Number(t.realizedPnl) / derivedBasis) * 100;
+        }
+      }
+      const sellPxCls =
+        isSell && Number.isFinite(costPrice) && costPrice > 0
+          ? Number(t.execPrice) > costPrice + 1e-6
+            ? "up"
+            : Number(t.execPrice) < costPrice - 1e-6
+            ? "down"
+            : ""
+          : "";
+      const sideText = isBuy ? "买入" : isSell ? "卖出" : t.side;
+      const priceDetail = isRisk
         ? `净值 ${Number(t.execPrice || 0).toFixed(4)}`
+        : isSell && t.shares
+        ? `卖 <span class="bt-px ${sellPxCls}">${Number(t.execPrice).toFixed(2)}元</span> · ${t.shares}股`
+        : isBuy && t.shares
+        ? `买 ${Number(t.execPrice).toFixed(2)}元 · ${t.shares}股`
         : t.shares
-        ? `${t.shares}股 @ ${Number(t.execPrice).toFixed(2)}`
+        ? `${Number(t.execPrice).toFixed(2)}元 · ${t.shares}股`
         : fmtYuan(t.netAmount);
+      const pnlCls = pctClass(t.realizedPnl);
+      const rightCol = isSell
+        ? `<div class="bt-pnl-stack num">
+            ${retPct !== null ? `<div class="bt-pnl-pct ${pnlCls}">${fmtPct(retPct)}</div><div class="bt-pnl-amt ${pnlCls}">${fmtSignedYuan(t.realizedPnl)}</div>` : `<div class="bt-pnl-pct ${pnlCls}">${fmtSignedYuan(t.realizedPnl)}</div>`}
+          </div>`
+        : `<div class="num">${priceDetail}</div>`;
       return `<div class="list-row num">
-      <div>${slotTag(t.triggerSource)}<strong>${esc(isRisk ? t.name : `${t.side} ${t.name}`)}</strong> <span class="muted">${esc(t.tradeDate)}</span><div class="muted" style="font-size:11px;">${esc(t.reason)}</div></div>
-      <div style="text-align:right;">
-        <div>${rightMain}</div>
-        ${t.side === "SELL" ? `<div class="${pctClass(t.realizedPnl)}" style="font-size:11px;">盈亏 ${fmtYuan(t.realizedPnl)}</div>` : ""}
-      </div>
+      <div style="min-width:0;">${slotTag(t.triggerSource)}<strong>${esc(isRisk ? t.name : `${sideText} ${t.name}`)}</strong> <span class="muted">${esc(t.tradeDate)}</span><div class="muted" style="font-size:11px;">${isSell ? `${priceDetail} · ` : ""}${esc(t.reason)}</div></div>
+      <div style="text-align:right;flex-shrink:0;">${rightCol}</div>
     </div>`;
     }
   ).join("") || `<div class="muted">暂无交易流水</div>`;
@@ -1216,6 +1256,7 @@ function renderVerifyTab() {
       runSeq: state.backtestRunSeq,
       lastRunElapsedMs: state.backtestLastElapsedMs,
       justCompleted: state.backtestJustCompleted,
+      tradeViewMode: state.backtestTradeViewMode,
     })}`;
   }
 
@@ -1523,6 +1564,17 @@ function wireEvents() {
     if (target.id === "btn-bt-toggle-trades") {
       state.backtestShowAllTrades = !state.backtestShowAllTrades;
       renderAll();
+      return;
+    }
+
+    const tradeViewBtn = target.closest?.("[data-bt-trade-view]");
+    if (tradeViewBtn) {
+      const nextMode = tradeViewBtn.dataset.btTradeView === "raw" ? "raw" : "rounds";
+      if (state.backtestTradeViewMode !== nextMode) {
+        state.backtestTradeViewMode = nextMode;
+        state.backtestShowAllTrades = false;
+        renderAll();
+      }
       return;
     }
 

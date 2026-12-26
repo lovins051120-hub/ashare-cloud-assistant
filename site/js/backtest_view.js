@@ -4,7 +4,7 @@
  */
 
 import { BENCHMARK_CODES } from "./engine.js";
-import { renderNavComparisonSvg } from "./charts.js";
+import { renderNavComparisonSvg, renderTradePnlBarsSvg } from "./charts.js";
 
 const DEFAULT_BENCH_NAMES = Object.freeze({
   "000001": "上证指数",
@@ -45,6 +45,81 @@ function fmtYuan(v) {
   const n = Number(v);
   if (!Number.isFinite(n)) return "--";
   return `¥${n.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function fmtSignedYuan(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "--";
+  const sign = n > 0 ? "+" : n < 0 ? "-" : "";
+  return `${sign}${Math.abs(n).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}元`;
+}
+
+function priceMoveClass(sellPrice, refPrice) {
+  const sp = Number(sellPrice);
+  const rp = Number(refPrice);
+  if (!Number.isFinite(sp) || !Number.isFinite(rp) || rp <= 0) return "";
+  if (sp > rp + 1e-6) return "up";
+  if (sp < rp - 1e-6) return "down";
+  return "";
+}
+
+function fmtShortDate(iso, isCrossYear) {
+  const s = String(iso || "");
+  if (s.length < 10) return s;
+  return isCrossYear ? s.slice(2, 10) : s.slice(5, 10);
+}
+
+function classifySellBadge(t) {
+  const src = String(t?.trigger_source || "");
+  const reason = String(t?.reason || "");
+  if (src === "trailing_profit") return { label: "移动止盈", cls: "badge-red" };
+  if (src === "breakeven_exit") return { label: "保本", cls: "badge-blue" };
+  if (src === "take_profit") return { label: "止盈", cls: "badge-red" };
+  if (src === "stop_loss" || reason.includes("止损")) return { label: "止损", cls: "badge-green" };
+  if (src === "close_exit" && reason.includes("10日线")) {
+    return { label: "趋势离场", cls: Number(t?.realized_pnl) > 0 ? "badge-red" : "badge-green" };
+  }
+  if (src === "rollover_sell") return { label: "顺延卖出", cls: "badge-green" };
+  return { label: "卖出", cls: "badge-green" };
+}
+
+function deriveSellReturnPct(t) {
+  if (t?.return_pct !== undefined && t?.return_pct !== null && Number.isFinite(Number(t.return_pct))) {
+    return Number(t.return_pct);
+  }
+  const pnl = Number(t?.realized_pnl);
+  const net = Number(t?.net_amount);
+  if (Number.isFinite(pnl) && Number.isFinite(net)) {
+    const basis = net - pnl;
+    if (basis > 0) return (pnl / basis) * 100;
+  }
+  return null;
+}
+
+function getTradeRefPrice(t) {
+  const cost = Number(t?.cost_price);
+  const buy = Number(t?.buy_price);
+  if (t?.had_corporate_action && Number.isFinite(cost) && cost > 0) return cost;
+  if (Number.isFinite(buy) && buy > 0) return buy;
+  if (Number.isFinite(cost) && cost > 0) return cost;
+  const pnl = Number(t?.realized_pnl);
+  const net = Number(t?.net_amount);
+  const sh = Number(t?.shares);
+  if (Number.isFinite(pnl) && Number.isFinite(net) && Number.isFinite(sh) && sh > 0) {
+    const basis = net - pnl;
+    if (basis > 0) return basis / sh;
+  }
+  return 0;
+}
+
+function renderPnlStack(retPct, pnlYuan) {
+  const pnlNum = Number(pnlYuan);
+  const cls = Number.isFinite(pnlNum) && pnlNum !== 0 ? pctClass(pnlNum) : pctClass(retPct);
+  const pctStr = retPct !== null && Number.isFinite(Number(retPct)) ? fmtPct(retPct) : "--";
+  return `<div class="bt-pnl-stack num">
+    <div class="bt-pnl-pct ${cls}">${pctStr}</div>
+    <div class="bt-pnl-amt ${cls}">${fmtSignedYuan(pnlYuan)}</div>
+  </div>`;
 }
 
 function fmtCapChipAmount(v) {
@@ -90,6 +165,7 @@ export function renderBacktestSubTab({
   runSeq = 0,
   lastRunElapsedMs = null,
   justCompleted = false,
+  tradeViewMode = "rounds",
 }) {
   const benchMeta = manifest?.benchmarks_meta || {};
   const getBenchName = code => benchMeta[code]?.name || DEFAULT_BENCH_NAMES[code] || code;
@@ -352,71 +428,193 @@ export function renderBacktestSubTab({
     });
 
     const allTrades = result.trades || [];
-    const displayTrades = showAllTrades ? allTrades : allTrades.slice(0, 20);
-    const tradesHtml =
-      displayTrades.length > 0
-        ? displayTrades
-            .map(t => {
-              let sideLabel = "卖出";
-              let badgeCls = "badge-green";
-              if (t.side === "BUY") {
-                sideLabel = "买入";
-                badgeCls = "badge-red";
-              } else if (t.side === "SELL") {
-                if (t.trigger_source === "breakeven_exit") {
-                  sideLabel = "保本";
-                  badgeCls = "badge-blue";
-                } else if (t.trigger_source === "trailing_profit") {
-                  sideLabel = "移动止盈";
-                  badgeCls = "badge-red";
-                } else {
-                  sideLabel = "卖出";
-                  badgeCls = "badge-green";
+    const openPositions = Array.isArray(result.openPositions)
+      ? result.openPositions
+      : Array.isArray(result.open_positions)
+      ? result.open_positions
+      : [];
+    const sellTrades = allTrades.filter(t => t.side === "SELL");
+    const isCrossYear =
+      String(s.start_date || "").length >= 4 &&
+      String(s.end_date || "").length >= 4 &&
+      String(s.start_date).slice(0, 4) !== String(s.end_date).slice(0, 4);
+    const isRounds = tradeViewMode !== "raw";
+
+    const pnlBarsSvg = renderTradePnlBarsSvg(
+      sellTrades.map(t => ({ ...t, return_pct: deriveSellReturnPct(t) ?? 0 })),
+      { darkMode: settings.theme === "dark" }
+    );
+
+    let tradesHtml = "";
+    let totalDisplayCount = 0;
+
+    if (isRounds) {
+      const roundItems = [];
+      for (const t of allTrades) {
+        if (t.side === "SELL") {
+          roundItems.push({ kind: "SELL", trade: t, retPct: deriveSellReturnPct(t) });
+        } else if (t.side === "RISK_PAUSE" || t.side === "RISK_RESUME") {
+          roundItems.push({ kind: t.side, trade: t });
+        }
+      }
+      for (const op of openPositions) {
+        roundItems.push({ kind: "OPEN", pos: op, retPct: Number(op.return_pct ?? 0) });
+      }
+      totalDisplayCount = roundItems.length;
+      const maxAbsPct = Math.max(
+        5,
+        ...roundItems
+          .filter(it => (it.kind === "SELL" || it.kind === "OPEN") && Number.isFinite(Number(it.retPct)))
+          .map(it => Math.abs(Number(it.retPct)))
+      );
+      const visibleItems = showAllTrades ? roundItems : roundItems.slice(0, 20);
+      tradesHtml =
+        visibleItems.length > 0
+          ? visibleItems
+              .map(it => {
+                if (it.kind === "RISK_PAUSE" || it.kind === "RISK_RESUME") {
+                  const t = it.trade;
+                  const isPause = it.kind === "RISK_PAUSE";
+                  return `
+                    <div class="bt-risk-row">
+                      <div style="min-width:0;">
+                        <div><span class="badge ${isPause ? "badge-warn" : "badge-blue"}">${isPause ? "熔断" : "重启"}</span> <strong>${esc(t.name)}</strong> <span class="muted num">${esc(fmtShortDate(t.trade_date, isCrossYear))}</span></div>
+                        <div class="signal-foot num">净值 ${Number(t.exec_price).toFixed(4)} · ${esc(t.reason)}</div>
+                      </div>
+                      <span class="${isPause ? "down" : "up"}" style="flex-shrink:0;font-weight:700;">${isPause ? "暂停新买" : "恢复开仓"}</span>
+                    </div>
+                  `;
                 }
-              } else if (t.side === "DIVIDEND") {
-                sideLabel = "除权";
-                badgeCls = "badge-blue";
-              } else if (t.side === "RISK_PAUSE") {
-                sideLabel = "熔断";
-                badgeCls = "badge-warn";
-              } else if (t.side === "RISK_RESUME") {
-                sideLabel = "重启";
-                badgeCls = "badge-blue";
-              }
-
-              const detailText =
-                t.side === "DIVIDEND"
-                  ? `送转${t.shares}股`
-                  : t.side === "RISK_PAUSE" || t.side === "RISK_RESUME"
-                  ? `净值 ${Number(t.exec_price).toFixed(4)}`
-                  : `${t.shares}股 @ ${Number(t.exec_price).toFixed(2)}`;
-
-              const pnlPart =
-                t.side === "SELL"
-                  ? `<span class="${pctClass(t.realized_pnl)} num">${t.realized_pnl >= 0 ? "+" : ""}${Number(t.realized_pnl).toFixed(2)}元</span>`
-                  : t.side === "DIVIDEND"
-                  ? `<span class="up num">+${Number(t.net_amount).toFixed(2)}元</span>`
-                  : t.side === "RISK_PAUSE"
-                  ? `<span class="down">暂停新买</span>`
-                  : t.side === "RISK_RESUME"
-                  ? `<span class="up">恢复开仓</span>`
-                  : `<span class="muted num">费${Number(t.fee_total).toFixed(2)}元</span>`;
-              return `
-                <div class="list-row">
-                  <div style="min-width:0;">
-                    <div><span class="badge ${badgeCls}">${sideLabel}</span> <strong>${esc(t.name)}</strong> ${t.side === "RISK_PAUSE" || t.side === "RISK_RESUME" ? "" : `<span class="muted num">${esc(t.code)}</span>`}</div>
-                    <div class="signal-foot num">${esc(t.trade_date)} · ${detailText} · ${esc(t.reason)}</div>
+                if (it.kind === "OPEN") {
+                  const op = it.pos;
+                  const refPx = getTradeRefPrice(op);
+                  const pxCls = priceMoveClass(op.last_close, refPx);
+                  const holdStr = Number(op.hold_trading_days || 0) <= 0 ? "当日开仓" : `持${Number(op.hold_trading_days)}天`;
+                  const barCls = pctClass(op.unrealized_pnl ?? op.return_pct);
+                  const barW = Math.min(100, Math.max(8, Math.round((Math.abs(Number(op.return_pct || 0)) / maxAbsPct) * 100)));
+                  const exBadge = op.had_corporate_action ? `<span class="badge badge-blue">含除权</span>` : "";
+                  return `
+                    <div class="bt-round-card">
+                      <div class="bt-round-top">
+                        <div class="bt-round-title">
+                          <span class="badge badge-blue">持仓中</span>
+                          <strong>${esc(op.name)}</strong>
+                          <span class="muted num">${esc(op.code)}</span>
+                          ${exBadge}
+                        </div>
+                        ${renderPnlStack(op.return_pct, op.unrealized_pnl)}
+                      </div>
+                      <div class="bt-round-price num">
+                        ${esc(fmtShortDate(op.buy_date, isCrossYear))} 买 ${Number(op.buy_price).toFixed(2)} → 现 <span class="bt-px ${pxCls}">${Number(op.last_close).toFixed(2)}</span> · ${op.shares}股 · ${holdStr}
+                      </div>
+                      <div class="bt-round-foot">
+                        <div class="bt-pnl-bar-track"><div class="bt-pnl-bar ${barCls}" style="width:${barW}%"></div></div>
+                        <span class="bt-round-reason">期末按收盘价估 · 保护止损 ${Number(op.stop_loss || 0).toFixed(2)}</span>
+                      </div>
+                    </div>
+                  `;
+                }
+                const t = it.trade;
+                const badge = classifySellBadge(t);
+                const refPx = getTradeRefPrice(t);
+                const pxCls = priceMoveClass(t.exec_price, refPx);
+                const hasBuyMeta = Boolean(t.buy_date) && Number(t.buy_price) > 0;
+                const holdDays = Number(t.hold_trading_days);
+                const holdStr = Number.isFinite(holdDays) && holdDays >= 0 ? (holdDays === 0 ? " · 当日" : ` · 持${holdDays}天`) : "";
+                const priceLine = hasBuyMeta
+                  ? `${esc(fmtShortDate(t.buy_date, isCrossYear))} 买 ${Number(t.buy_price).toFixed(2)} → ${esc(fmtShortDate(t.trade_date, isCrossYear))} 卖 <span class="bt-px ${pxCls}">${Number(t.exec_price).toFixed(2)}</span> · ${t.shares}股${holdStr}`
+                  : `${esc(fmtShortDate(t.trade_date, isCrossYear))} 卖 <span class="bt-px ${pxCls}">${Number(t.exec_price).toFixed(2)}</span> · ${t.shares}股`;
+                const barCls = pctClass(t.realized_pnl);
+                const barW = Math.min(100, Math.max(8, Math.round((Math.abs(Number(it.retPct || 0)) / maxAbsPct) * 100)));
+                const exBadge = t.had_corporate_action ? `<span class="badge badge-blue">含除权</span>` : "";
+                return `
+                  <div class="bt-round-card">
+                    <div class="bt-round-top">
+                      <div class="bt-round-title">
+                        <span class="badge ${badge.cls}">${badge.label}</span>
+                        <strong>${esc(t.name)}</strong>
+                        <span class="muted num">${esc(t.code)}</span>
+                        ${exBadge}
+                      </div>
+                      ${renderPnlStack(it.retPct, t.realized_pnl)}
+                    </div>
+                    <div class="bt-round-price num">${priceLine}</div>
+                    <div class="bt-round-foot">
+                      <div class="bt-pnl-bar-track"><div class="bt-pnl-bar ${barCls}" style="width:${barW}%"></div></div>
+                      <span class="bt-round-reason">${esc(t.reason)}</span>
+                    </div>
                   </div>
-                  <div style="text-align:right;flex-shrink:0;">${pnlPart}</div>
-                </div>
-              `;
-            })
-            .join("")
-        : `<div class="muted">本区间暂无模拟成交流水</div>`;
+                `;
+              })
+              .join("")
+          : `<div class="muted">本区间暂无模拟成交流水</div>`;
+    } else {
+      totalDisplayCount = allTrades.length;
+      const displayTrades = showAllTrades ? allTrades : allTrades.slice(0, 20);
+      tradesHtml =
+        displayTrades.length > 0
+          ? displayTrades
+              .map(t => {
+                let sideLabel = "卖出";
+                let badgeCls = "badge-green";
+                if (t.side === "BUY") {
+                  sideLabel = "买入";
+                  badgeCls = "badge-red";
+                } else if (t.side === "SELL") {
+                  const b = classifySellBadge(t);
+                  sideLabel = b.label;
+                  badgeCls = b.cls;
+                } else if (t.side === "DIVIDEND") {
+                  sideLabel = "除权";
+                  badgeCls = "badge-blue";
+                } else if (t.side === "RISK_PAUSE") {
+                  sideLabel = "熔断";
+                  badgeCls = "badge-warn";
+                } else if (t.side === "RISK_RESUME") {
+                  sideLabel = "重启";
+                  badgeCls = "badge-blue";
+                }
+
+                let detailHtml = "";
+                if (t.side === "DIVIDEND") {
+                  detailHtml = `送转${t.shares}股`;
+                } else if (t.side === "RISK_PAUSE" || t.side === "RISK_RESUME") {
+                  detailHtml = `净值 ${Number(t.exec_price).toFixed(4)}`;
+                } else if (t.side === "BUY") {
+                  detailHtml = `买 ${Number(t.exec_price).toFixed(2)}元 · ${t.shares}股`;
+                } else {
+                  const pxCls = priceMoveClass(t.exec_price, getTradeRefPrice(t));
+                  detailHtml = `卖 <span class="bt-px ${pxCls}">${Number(t.exec_price).toFixed(2)}元</span> · ${t.shares}股`;
+                }
+
+                const rightHtml =
+                  t.side === "SELL"
+                    ? renderPnlStack(deriveSellReturnPct(t), t.realized_pnl)
+                    : t.side === "DIVIDEND"
+                    ? `<span class="up num">${fmtSignedYuan(t.net_amount)}</span>`
+                    : t.side === "RISK_PAUSE"
+                    ? `<span class="down">暂停新买</span>`
+                    : t.side === "RISK_RESUME"
+                    ? `<span class="up">恢复开仓</span>`
+                    : `<div class="bt-pnl-stack num"><div class="muted" style="font-size:12px;font-weight:700;">开仓</div><div class="muted" style="font-size:11px;">费${Number(t.fee_total).toFixed(2)}元</div></div>`;
+
+                return `
+                  <div class="list-row">
+                    <div style="min-width:0;">
+                      <div><span class="badge ${badgeCls}">${sideLabel}</span> <strong>${esc(t.name)}</strong> ${t.side === "RISK_PAUSE" || t.side === "RISK_RESUME" ? "" : `<span class="muted num">${esc(t.code)}</span>`}</div>
+                      <div class="signal-foot num">${esc(t.trade_date)} · ${detailHtml} · ${esc(t.reason)}</div>
+                    </div>
+                    <div style="text-align:right;flex-shrink:0;">${rightHtml}</div>
+                  </div>
+                `;
+              })
+              .join("")
+          : `<div class="muted">本区间暂无模拟成交流水</div>`;
+    }
 
     const toggleTradesBtn =
-      allTrades.length > 20
-        ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-bt-toggle-trades" style="width:100%;margin-top:8px;">${showAllTrades ? "收起明细" : `展开全部 ${allTrades.length} 笔流水`}</button>`
+      totalDisplayCount > 20
+        ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-bt-toggle-trades" style="width:100%;margin-top:8px;">${showAllTrades ? "收起明细" : `展开全部 ${totalDisplayCount} 条明细`}</button>`
         : "";
 
     const openPosNote =
@@ -448,9 +646,16 @@ export function renderBacktestSubTab({
 
       <div class="card">
         <div class="card-header">
-          <span class="card-title">模拟成交明细</span>
-          <span class="badge num">买${s.total_buys} · 卖${s.total_sells}</span>
+          <div>
+            <span class="card-title">模拟成交明细</span>
+            <span class="muted num" style="font-size:11.5px;margin-left:6px;">买${s.total_buys} · 卖${s.total_sells}</span>
+          </div>
+          <div class="bt-trade-toggle" role="tablist" aria-label="明细视图切换">
+            <button type="button" role="tab" aria-selected="${isRounds}" class="bt-trade-toggle-btn ${isRounds ? "active" : ""}" data-bt-trade-view="rounds">回合复盘</button>
+            <button type="button" role="tab" aria-selected="${!isRounds}" class="bt-trade-toggle-btn ${!isRounds ? "active" : ""}" data-bt-trade-view="raw">逐笔流水</button>
+          </div>
         </div>
+        ${pnlBarsSvg ? `<div class="bt-pnl-chart-wrap">${pnlBarsSvg}</div>` : ""}
         ${tradesHtml}
         ${toggleTradesBtn}
       </div>

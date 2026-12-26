@@ -163,7 +163,7 @@ def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
     assert "enableMiddayTrading" in app_js
     assert "午盘买入建议" in app_js
     assert "micro_tag" in app_js or "microstructure" in app_js
-    assert "ashare-pwa-shell-v8" in sw_js
+    assert "ashare-pwa-shell-v9" in sw_js
 
     # Sticky overlap regression guard: .capital-bar must NOT hardcode sticky top offset under variable-height .topbar
     css = (SITE_DIR / "css" / "app.css").read_text(encoding="utf-8")
@@ -207,9 +207,9 @@ def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
     assert ">2025-12-26<" in out["crossYear"] and ">2026-12-25<" in out["crossYear"]
     assert ">06-01<" in out["sameYear"] and ">08-31<" in out["sameYear"]
 
-    # Verify sw.js v8 + independent BACKTEST_CACHE v2 + route priority before generic /data/ + old ?v= cleanup
+    # Verify sw.js v9 + independent BACKTEST_CACHE v2 + route priority before generic /data/ + old ?v= cleanup
     sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
-    assert "ashare-pwa-shell-v8" in sw_js
+    assert "ashare-pwa-shell-v9" in sw_js
     assert "ashare-backtest-pack-v2" in sw_js
     assert sw_js.index("/data/backtest/") < sw_js.index('url.pathname.includes("/data/")')
     assert "./js/backtest.js" in sw_js and "./js/backtest_view.js" in sw_js
@@ -266,8 +266,8 @@ def test_task6_expandable_params_pill_drawdown_mode_badges_and_live_views() -> N
     assert ".bt-adv-pill-open" in css and ".bt-adv-pill-close" in css
     assert ".bt-advanced[open]" in css
 
-    # 2. SW cache v8 / v2 synced with app.js cache eviction
-    assert 'SHELL_CACHE = "ashare-pwa-shell-v8"' in sw_js
+    # 2. SW cache v9 / v2 synced with app.js cache eviction
+    assert 'SHELL_CACHE = "ashare-pwa-shell-v9"' in sw_js
     assert 'BACKTEST_CACHE = "ashare-backtest-pack-v2"' in sw_js
     assert '"ashare-backtest-pack-v2"' in app_js
     assert '"ashare-backtest-pack-v1"' not in app_js
@@ -460,4 +460,104 @@ def test_trade_pnl_bars_svg_handles_edge_cases() -> None:
     assert "最差 -5.10%" in out["s1Neg"] and "盈 0 · 亏 1" in out["s1Neg"]
     assert "最高 +18.50%" in out["sAllWin"]
     assert "最差 -6.80%" in out["sAllLoss"]
+
+
+def test_option_c_visual_trade_details_and_zero_at_sign() -> None:
+    css = (SITE_DIR / "css" / "app.css").read_text(encoding="utf-8")
+    app_js = (SITE_DIR / "js" / "app.js").read_text(encoding="utf-8")
+    bv_src = (SITE_DIR / "js" / "backtest_view.js").read_text(encoding="utf-8")
+    bv_url = (SITE_DIR / "js" / "backtest_view.js").resolve().as_uri()
+
+    # 1. Zero "@" trade formatting in backtest_view.js & app.js
+    assert "股 @ " not in bv_src
+    assert "股 @ " not in app_js
+
+    # 2. CSS classes for Option C visual trade details & toggle
+    for cls in (".bt-trade-toggle", ".bt-round-card", ".bt-pnl-stack", ".bt-pnl-pct", ".bt-pnl-amt", ".bt-pnl-bar", ".bt-px"):
+        assert cls in css, f"Missing CSS class {cls}"
+
+    # 3. app.js wires tradeViewMode switcher & account tab % + colored sell price
+    assert "backtestTradeViewMode" in app_js
+    assert "data-bt-trade-view" in app_js
+    assert "returnPct" in app_js or "costPrice" in app_js
+
+    # 4. Render rounds & raw views and verify sell-price coloring, stacked % + same-color small amount, open positions & zero @
+    bv_script = f"""
+    import {{ renderBacktestSubTab }} from {json.dumps(bv_url)};
+    const idx = {{ start_date: "2025-12-26", end_date: "2026-12-25", trading_days: ["2025-12-26", "2026-12-25"], months: [] }};
+    const form = {{
+      capital: "18888", startDate: "2025-12-26", endDate: "2026-12-25", preset: "1y",
+      benchmark: "000300", commissionRate: "0.0005", free5: false, maxPositions: 2,
+      entryMode: "close_t", drawdownMode: "cooldown",
+    }};
+    const res = {{
+      summary: {{
+        start_date: "2025-12-26", end_date: "2026-12-25", trading_days_count: 242,
+        benchmark_code: "000300", benchmark_name: "沪深300",
+        total_return_pct: 18.4, benchmark_return_pct: 3.1, excess_return_pct: 15.3,
+        max_drawdown_pct: 11.2, final_equity: 22363.4,
+        win_rate_pct: 66.7, profit_loss_ratio: 2.1,
+        total_fees_paid: 62.0, fee_drag_pct: 0.33,
+        total_buys: 5, total_sells: 3, open_positions_count: 2,
+        drawdown_mode: "cooldown", pause_events_count: 1, resume_events_count: 1,
+        currently_buy_paused: false, triggered_drawdown_pause: true,
+        underperformed_benchmark: false,
+      }},
+      navHistory: [
+        {{ trade_date: "2025-12-26", unit_nav: 1.0, benchmarks: {{ "000300": {{ nav: 1.0, excess_pct: 0 }} }} }},
+        {{ trade_date: "2026-12-25", unit_nav: 1.184, benchmarks: {{ "000300": {{ nav: 1.031, excess_pct: 15.3 }} }} }},
+      ],
+      trades: [
+        {{ trade_date: "2026-01-10", side: "BUY", code: "002281", name: "光迅科技", shares: 100, exec_price: 82.40, fee_total: 5.08, net_amount: 8245.08, realized_pnl: 0, trigger_source: "close_t", reason: "代理分90 情绪68" }},
+        {{ trade_date: "2026-01-22", side: "SELL", code: "002281", name: "光迅科技", shares: 100, exec_price: 94.80, buy_date: "2026-01-10", buy_price: 82.40, cost_price: 82.4508, fee_total: 9.83, net_amount: 9470.17, realized_pnl: 1218.50, return_pct: 14.82, hold_trading_days: 9, had_corporate_action: false, cash_div_received: 0, trigger_source: "trailing_profit", reason: "盘中触及移动止盈" }},
+        {{ trade_date: "2026-01-25", side: "BUY", code: "600584", name: "长电科技", shares: 200, exec_price: 48.00, fee_total: 5.10, net_amount: 9605.10, realized_pnl: 0, trigger_source: "close_t", reason: "代理分86 情绪60" }},
+        {{ trade_date: "2026-01-27", side: "SELL", code: "600584", name: "长电科技", shares: 200, exec_price: 46.02, buy_date: "2026-01-25", buy_price: 48.00, cost_price: 48.0255, fee_total: 9.69, net_amount: 9194.31, realized_pnl: -396.00, return_pct: -4.35, hold_trading_days: 2, had_corporate_action: false, cash_div_received: 0, trigger_source: "stop_loss", reason: "盘中触发止损" }},
+        {{ trade_date: "2026-02-05", side: "SELL", code: "600200", name: "除权测试股", shares: 750, exec_price: 13.78, buy_date: "2026-02-02", buy_price: 20.02, cost_price: 12.68, fee_total: 10.20, net_amount: 10324.80, realized_pnl: 845.00, return_pct: 8.45, hold_trading_days: 3, had_corporate_action: true, cash_div_received: 500.0, trigger_source: "close_exit", reason: "收盘跌破10日线" }},
+        {{ trade_date: "2026-02-10", side: "RISK_PAUSE", code: "RISK", name: "回撤熔断", shares: 0, exec_price: 0.84, fee_total: 0, net_amount: 0, realized_pnl: 0, trigger_source: "risk_pause", reason: "回撤超15%触发熔断" }},
+        {{ trade_date: "2026-03-01", side: "RISK_RESUME", code: "RISK", name: "冷静期重启", shares: 0, exec_price: 0.88, fee_total: 0, net_amount: 0, realized_pnl: 0, trigger_source: "risk_resume", reason: "冷静满10交易日自动重启" }},
+      ],
+      openPositions: [
+        {{ code: "002463", name: "沪电股份", shares: 200, buy_date: "2026-12-22", buy_price: 38.50, cost_price: 38.525, last_close: 39.73, unrealized_pnl: 241.00, return_pct: 3.13, hold_trading_days: 3, trailing_stage: "initial", stop_loss: 36.20, had_corporate_action: false, cash_div_received: 0 }},
+        {{ code: "600999", name: "当日新仓", shares: 300, buy_date: "2026-12-25", buy_price: 15.00, cost_price: 15.017, last_close: 14.98, unrealized_pnl: -11.10, return_pct: -0.25, hold_trading_days: 0, trailing_stage: "initial", stop_loss: 14.20, had_corporate_action: false, cash_div_received: 0 }},
+      ],
+    }};
+    const manifest = {{ latest_trade_date: "2026-12-25", benchmarks_meta: {{ "000300": {{ name: "沪深300" }} }} }};
+    const roundsHtml = renderBacktestSubTab({{ index: idx, form, result: res, manifest, settings: {{ theme: "dark" }}, tradeViewMode: "rounds" }});
+    const rawHtml = renderBacktestSubTab({{ index: idx, form, result: res, manifest, settings: {{ theme: "light" }}, tradeViewMode: "raw" }});
+    console.log(JSON.stringify({{ roundsHtml, rawHtml }}));
+    """
+    proc = subprocess.run(["node", "--input-type=module", "-e", bv_script], capture_output=True, text=True, encoding="utf-8", check=True)
+    out = json.loads(proc.stdout)
+    r_html = out["roundsHtml"]
+    raw_html = out["rawHtml"]
+
+    # Rounds view checks
+    assert "@" not in r_html
+    assert 'data-bt-trade-view="rounds"' in r_html and 'data-bt-trade-view="raw"' in r_html
+    assert ">回合复盘<" in r_html and ">逐笔流水<" in r_html
+    assert 'aria-label="逐笔盈亏柱状图"' in r_html
+    assert "bt-round-card" in r_html and "bt-pnl-stack" in r_html and "bt-pnl-bar" in r_html
+    # Profitable trade: bold +14.82%, same-color small +1,218.50元, red sell price 94.80
+    assert "+14.82%" in r_html and "+1,218.50元" in r_html
+    assert '<span class="bt-px up">94.80</span>' in r_html
+    # Loss trade: bold -4.35%, same-color small -396.00元, green sell price 46.02
+    assert "-4.35%" in r_html and "-396.00元" in r_html
+    assert '<span class="bt-px down">46.02</span>' in r_html
+    # Corporate action profitable trade: 含除权 badge + red sell price 13.78 (vs ex-div cost 12.68, not raw buy 20.02!)
+    assert "含除权" in r_html and '<span class="bt-px up">13.78</span>' in r_html
+    # Open positions: 持仓中, colored current prices, 当日开仓 for hold_trading_days == 0
+    assert "持仓中" in r_html and "+3.13%" in r_html and "+241.00元" in r_html
+    assert '<span class="bt-px up">39.73</span>' in r_html
+    assert '<span class="bt-px down">14.98</span>' in r_html and "当日开仓" in r_html
+    # Risk banners preserved
+    assert ">熔断<" in r_html and ">重启<" in r_html
+
+    # Raw view checks
+    assert "@" not in raw_html
+    assert "买 82.40元 · 100股" in raw_html
+    assert '<span class="bt-px up">94.80元</span>' in raw_html
+    assert '<span class="bt-px down">46.02元</span>' in raw_html
+    assert "+14.82%" in raw_html and "+1,218.50元" in raw_html
+    assert "-4.35%" in raw_html and "-396.00元" in raw_html
+
 
