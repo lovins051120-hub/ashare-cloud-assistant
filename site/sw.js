@@ -1,10 +1,14 @@
-const SHELL_CACHE = "ashare-pwa-shell-v13";
+const SHELL_CACHE = "ashare-pwa-shell-v14";
 const BACKTEST_CACHE = "ashare-backtest-pack-v2";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
   "./manifest.webmanifest",
   "./icons/icon.svg",
+  "./icons/apple-touch-icon.png",
+  "./icons/icon-192.png",
+  "./icons/icon-512.png",
+  "./icons/favicon-32.png",
   "./css/app.css",
   "./js/engine.js",
   "./js/backtest.js",

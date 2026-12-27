@@ -171,7 +171,7 @@ def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
     assert "enableMiddayTrading" in app_js
     assert "午盘买入建议" in app_js
     assert "micro_tag" in app_js or "microstructure" in app_js
-    assert "ashare-pwa-shell-v13" in sw_js
+    assert "ashare-pwa-shell-v14" in sw_js
     assert "./js/diagnose.js" in sw_js and "./js/diagnose_view.js" in sw_js
     assert "url.origin !== self.location.origin" in sw_js
 
@@ -219,7 +219,7 @@ def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
 
     # Verify sw.js v9 + independent BACKTEST_CACHE v2 + route priority before generic /data/ + old ?v= cleanup
     sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
-    assert "ashare-pwa-shell-v13" in sw_js
+    assert "ashare-pwa-shell-v14" in sw_js
     assert "ashare-backtest-pack-v2" in sw_js
     assert sw_js.index("/data/backtest/") < sw_js.index('url.pathname.includes("/data/")')
     assert "./js/backtest.js" in sw_js and "./js/backtest_view.js" in sw_js
@@ -277,7 +277,7 @@ def test_task6_expandable_params_pill_drawdown_mode_badges_and_live_views() -> N
     assert ".bt-advanced[open]" in css
 
     # 2. SW cache v9 / v2 synced with app.js cache eviction
-    assert 'SHELL_CACHE = "ashare-pwa-shell-v13"' in sw_js
+    assert 'SHELL_CACHE = "ashare-pwa-shell-v14"' in sw_js
     assert 'BACKTEST_CACHE = "ashare-backtest-pack-v2"' in sw_js
     assert '"ashare-backtest-pack-v2"' in app_js
     assert '"ashare-backtest-pack-v1"' not in app_js
@@ -1022,6 +1022,46 @@ def test_diagnose_ui_redesign_and_name_search_autocomplete() -> None:
     assert "keyCode !== 229" in app_js
     assert "updateDiagnoseSuggestDropdown" in app_js
     assert "resolveStockQuery" in app_js
+
+
+def test_safari_apple_touch_icon_and_pwa_png_icons() -> None:
+    """Verify iOS Safari apple-touch-icon and PWA PNG icons exist, are valid opaque PNGs, and are wired in HTML/manifest/SW."""
+    import struct
+
+    def read_png_header(path: Path) -> tuple[int, int, int]:
+        raw = path.read_bytes()
+        assert raw[:8] == b"\x89PNG\r\n\x1a\n", f"{path.name} is not a valid PNG"
+        width, height, _bit_depth, color_type = struct.unpack(">IIBB", raw[16:26])
+        return width, height, color_type
+
+    apple_icon = SITE_DIR / "icons" / "apple-touch-icon.png"
+    icon_192 = SITE_DIR / "icons" / "icon-192.png"
+    icon_512 = SITE_DIR / "icons" / "icon-512.png"
+    fav_32 = SITE_DIR / "icons" / "favicon-32.png"
+    for p in (apple_icon, icon_192, icon_512, fav_32):
+        assert p.exists(), f"Missing icon: {p.name}"
+
+    # iOS home screen icons MUST be opaque RGB (color_type == 2) so iOS doesn't paint black corners
+    w180, h180, ct180 = read_png_header(apple_icon)
+    assert (w180, h180, ct180) == (180, 180, 2)
+    w192, h192, ct192 = read_png_header(icon_192)
+    assert (w192, h192, ct192) == (192, 192, 2)
+    w512, h512, ct512 = read_png_header(icon_512)
+    assert (w512, h512, ct512) == (512, 512, 2)
+    w32, h32, _ = read_png_header(fav_32)
+    assert (w32, h32) == (32, 32)
+
+    html = (SITE_DIR / "index.html").read_text(encoding="utf-8")
+    assert 'rel="apple-touch-icon"' in html and "./icons/apple-touch-icon.png" in html
+    assert "./icons/favicon-32.png" in html
+
+    manifest = json.loads((SITE_DIR / "manifest.webmanifest").read_text(encoding="utf-8"))
+    png_sizes = {it.get("sizes") for it in manifest.get("icons", []) if it.get("type") == "image/png"}
+    assert {"192x192", "512x512"}.issubset(png_sizes)
+
+    sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
+    assert "./icons/apple-touch-icon.png" in sw_js
+    assert "./icons/icon-192.png" in sw_js
 
 
 
