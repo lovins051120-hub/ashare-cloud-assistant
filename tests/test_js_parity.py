@@ -1568,6 +1568,146 @@ def test_stock_diagnosis_scoring_risk_and_fail_closed_js_parity() -> None:
     assert js_out["diagHeld"]["holdingCheck"]["shares"] == 200
 
 
+def test_review_fixes_diagnose_stale_date_pending_orders_midday_deepbear_and_parsers() -> None:
+    """RED->GREEN regression tests for all Critical & Important review findings on diagnose engine & parser."""
+    account_cfg = load_account_config()
+    diagnose_js_url = (REPO_ROOT / "site" / "js" / "diagnose.js").resolve().as_uri()
+    js_out = _run_node(
+        f"""
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        import * as diagMod from {json.dumps(diagnose_js_url)};
+        const inp = JSON.parse(await new Response(process.stdin).text());
+
+        // 1. Critical #1: Stale marketContext.targetTradeDate (2026-12-24) with live quote on 2026-12-25
+        // MUST keep 2026-12-24 bar in prior closes (NOT drop it!) and surface date-mismatch warning hint
+        const bars = [];
+        for (let i = 0; i < 65; i++) {{
+          const dayNum = i + 1;
+          const m = dayNum <= 30 ? "10" : dayNum <= 60 ? "11" : "12";
+          const d = dayNum <= 30 ? dayNum : dayNum <= 60 ? dayNum - 30 : dayNum - 60;
+          bars.push({{
+            date: `2026-${{m}}-${{String(d).padStart(2, "0")}}`,
+            open: 10.0, high: 10.2, low: 9.8, close: 10.0, amount_yuan: 2.0e8,
+          }});
+        }}
+        // Put a distinct bar on 2026-12-24 (close = 20.0, high10 jumps from 10.0 to 20.0!)
+        bars.push({{ date: "2026-12-24", open: 19.5, high: 20.2, low: 19.4, close: 20.0, amount_yuan: 2.0e8 }});
+        const staleCtxStock = {{
+          code: "600584", name: "测试股",
+          price: 20.50, prev_close: 20.00, open: 20.10, high: 20.60, low: 20.00,
+          pct_chg: 2.5, volume_lots: 120000, amount_yuan: 3.2e8, turnover_rate_pct: 6.5,
+          main_net_inflow_yuan: 2.0e7, suspended: false, list_date: "2020-01-01",
+          quote_time_bj: "2026-12-25 14:35:00", is_closed: false,
+          bars,
+          board: {{ board_code: "BK0917", board_name: "半导体", stage: "走强", in_live_pool: true, main_rank: 1 }},
+          lhb: null,
+          risk: {{ passed: true, reasons: [] }},
+          dataStatus: {{ quote: {{ ok: true }}, kline: {{ ok: true }}, riskAnn: {{ ok: true }}, riskUnlock: {{ ok: true }}, riskPreloss: {{ ok: true }}, lhb: {{ ok: true }}, board: {{ ok: true }} }},
+        }};
+        const resStaleDate = eng.diagnoseSingleStock({{
+          stockData: staleCtxStock,
+          mode: "close",
+          marketContext: {{
+            targetTradeDate: "2026-12-24",
+            marketRegime: {{ regime: "attack", regime_code: 2, above_count: 3, total_count: 4, deep_bear_active: false, required_above: 2 }},
+            sentiment: {{ applicable: true, score: 65, metrics: {{}} }},
+          }},
+          localAccount: null,
+          userSettings: {{}},
+        }});
+
+        // 2. Important #1: Same-day pending BUY order reserves cash, slot, and blocks same-board/same-code
+        let acctPending = eng.initLocalAccount(10000, "2026-12-25");
+        acctPending = eng.queuePendingOrder(acctPending, {{
+          tradeDate: "2026-12-25", side: "BUY", code: "600999", name: "已挂单股",
+          boardCode: "BK0917", boardName: "半导体", shares: 300, refPrice: 20.0, sourceSlot: "midday",
+        }});
+        const resSameBoardPending = eng.diagnoseSingleStock({{
+          stockData: staleCtxStock,
+          mode: "close",
+          marketContext: {{
+            targetTradeDate: "2026-12-25",
+            marketRegime: {{ regime: "attack", regime_code: 2, above_count: 3, total_count: 4, deep_bear_active: false, required_above: 2 }},
+            sentiment: {{ applicable: true, score: 65, metrics: {{}} }},
+          }},
+          localAccount: acctPending,
+          userSettings: {{}},
+        }});
+
+        // 3. Important #7: Midday retreat holdingCheck must NOT false-trigger when stock is green & above VWAP,
+        //    and MUST trigger when stock is red or below VWAP
+        let acctHold = eng.initLocalAccount(20000, "2026-12-25");
+        acctHold = eng.applyManualBuy(acctHold, {{ code: "600584", name: "测试股", shares: 200, price: 19.0, stopLoss: 18.0, buyDate: "2026-12-20" }}, inp.account_cfg.fees);
+        const retreatGreen = eng.diagnoseSingleStock({{
+          stockData: {{
+            ...staleCtxStock,
+            price: 20.80, prev_close: 20.00, open: 20.20, high: 20.90, low: 20.10, pct_chg: 4.0,
+            volume_lots: 50000, amount_yuan: 102000000, // VWAP = 20.40 < 20.80, green +4%
+            board: {{ board_code: "BK0917", board_name: "半导体", stage: "退潮", in_live_pool: true, main_rank: 1 }},
+          }},
+          mode: "midday",
+          marketContext: {{
+            targetTradeDate: "2026-12-25",
+            marketRegime: {{ regime: "caution", regime_code: 1, above_count: 2, total_count: 4, deep_bear_active: true, required_above: 3 }},
+            sentiment: {{ applicable: true, score: 62, metrics: {{ zb_rate_pct: 20, vol_ratio_20d: 1.1 }} }},
+          }},
+          localAccount: acctHold,
+          userSettings: {{}},
+        }});
+        const retreatRed = eng.diagnoseSingleStock({{
+          stockData: {{
+            ...staleCtxStock,
+            price: 19.60, prev_close: 20.00, open: 20.00, high: 20.10, low: 19.50, pct_chg: -2.0,
+            volume_lots: 50000, amount_yuan: 99000000,
+            board: {{ board_code: "BK0917", board_name: "半导体", stage: "退潮", in_live_pool: true, main_rank: 1 }},
+          }},
+          mode: "midday",
+          marketContext: {{
+            targetTradeDate: "2026-12-25",
+            marketRegime: {{ regime: "caution", regime_code: 1, above_count: 2, total_count: 4, deep_bear_active: true, required_above: 3 }},
+            sentiment: {{ applicable: true, score: 62, metrics: {{ zb_rate_pct: 20, vol_ratio_20d: 1.1 }} }},
+          }},
+          localAccount: acctHold,
+          userSettings: {{}},
+        }});
+
+        // 4. Important #2 & #6 & Minor #1: diagnose.js null/""/"-" coercion, BSE 920xxx secid, weekend isClosed
+        const parsedNulls = diagMod.parseEmStockQuotePayload({{
+          data: {{
+            f57: "600584", f58: "长电科技", f59: 2,
+            f43: 2100, f44: 2120, f45: 2010, f46: 2020, f60: 2000,
+            f47: 50000, f48: 103000000, f137: null, f168: "", f170: "-", f86: null, f127: "半导体", f189: 20030603, f292: 2,
+          }},
+        }}, "600584", new Date("2026-12-27T02:00:00Z")); // Sunday 10:00 Beijing time, missing f86 -> MUST be is_closed=true!
+        const bseSecid = diagMod.stockToEmSecid("920001");
+
+        console.log(JSON.stringify({{ resStaleDate, resSameBoardPending, retreatGreen, retreatRed, parsedNulls, bseSecid }}));
+        """,
+        {"account_cfg": account_cfg},
+    )
+
+    # Critical #1: 2026-12-24 bar (close=20.0) MUST be included -> high10 == 20.0 (not 10.0!)
+    assert js_out["resStaleDate"]["technicals"]["high10"] == 20.0
+    assert any("云端大盘" in w["label"] or "2026-12-24" in w["detail"] for w in js_out["resStaleDate"]["warningHints"])
+
+    # Important #1: same-board pending BUY MUST block sizing
+    assert js_out["resSameBoardPending"]["sizing"]["eligible"] is False
+    assert "同板块" in js_out["resSameBoardPending"]["sizing"]["reason"]
+
+    # Important #7 + deep_bear_active: green above-VWAP holding must NOT trigger midday retreat sell; red MUST trigger
+    assert not any("退潮" in tr for tr in js_out["retreatGreen"]["holdingCheck"]["sellTriggers"])
+    assert any("退潮" in tr for tr in js_out["retreatRed"]["holdingCheck"]["sellTriggers"])
+    assert any("深熊强化" in g["detail"] for g in js_out["retreatGreen"]["gateChecks"])
+
+    # Important #2 & #6 & Minor #1
+    pn = js_out["parsedNulls"]
+    assert pn["main_net_inflow_yuan"] is None
+    assert pn["pct_chg"] == pytest.approx(5.0, abs=1e-2)  # fallback (21-20)/20*100, NOT 0!
+    assert pn["is_closed"] is True  # missing f86 / Sunday MUST NOT extrapolate!
+    assert js_out["bseSecid"] == "0.920001"
+
+
+
 
 
 

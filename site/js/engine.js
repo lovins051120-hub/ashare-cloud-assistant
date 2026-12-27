@@ -46,6 +46,21 @@ export const DEFAULT_STRATEGY_CFG = Object.freeze({
   trailing_tier2_drawdown_pct: 0.06,
   ma10_exit_enabled: true,
   max_hold_trading_days: 0,
+  midday: Object.freeze({
+    enabled: true,
+    sentiment_buy_min: 58,
+    sentiment_buy_max: 82,
+    sentiment_buy_min_if_no_zb: 65,
+    max_zb_rate: 0.35,
+    min_vol_ratio_20d: 0.90,
+    min_stock_score: 76,
+    min_pct_chg: 1.5,
+    max_pullback_from_high: 0.025,
+    min_close_loc: 0.55,
+    min_vwap_dev: -0.003,
+    max_open_pct_if_red_candle: 0.04,
+    min_open_ratio: 0.995,
+  }),
 });
 
 export const BENCHMARK_CODES = Object.freeze(["000001", "000300", "399001", "399006", "000688"]);
@@ -2262,7 +2277,12 @@ export function diagnoseSingleStock({
   const trRaw = Number(stockData?.turnover_rate_pct || 0);
   const isClosed = Boolean(stockData?.is_closed);
   const quoteTime = String(stockData?.quote_time_bj || "");
-  const targetDate = String(marketContext?.targetTradeDate || quoteTime.slice(0, 10) || "");
+  const rawQuoteDate = /^\d{4}-\d{2}-\d{2}/.test(quoteTime) ? quoteTime.slice(0, 10) : "";
+  const marketTargetDate = String(marketContext?.targetTradeDate || "");
+  const targetDate =
+    rawQuoteDate && (!marketTargetDate || rawQuoteDate >= marketTargetDate)
+      ? rawQuoteDate
+      : marketTargetDate || rawQuoteDate;
   const estTurnoverYuan = estimateFullDayValue(amountYuan, quoteTime, isClosed);
   const estTurnoverRate = roundHalfUp(estimateFullDayValue(trRaw, quoteTime, isClosed), 2);
 
@@ -2520,6 +2540,20 @@ export function diagnoseSingleStock({
 
   // 5. Short-Term Rhythm Warning Hints (daily_stock_analysis style ⚠️ — informational only, NEVER overrides model)
   const warningHints = [];
+  if (rawQuoteDate && marketTargetDate && rawQuoteDate > marketTargetDate) {
+    warningHints.push({
+      label: "云端大盘节点待同步",
+      status: "warn",
+      detail: `个股实时行情已更新至 ${rawQuoteDate}，云端大盘情绪与板块仍为 ${marketTargetDate} 上一节点，待下一交易节点刷新`,
+    });
+  }
+  if (ds.board && ds.board.ok === false) {
+    warningHints.push({
+      label: "板块信息拉取降级",
+      status: "warn",
+      detail: `${ds.board.error || "板块接口超时"}，板块地位暂按中性/未进前排参考`,
+    });
+  }
   if (tech?.bias5Pct !== null && tech?.bias5Pct !== undefined && tech.bias5Pct > 8.0) {
     warningHints.push({
       label: "5日乖离偏高",
@@ -2557,6 +2591,22 @@ export function diagnoseSingleStock({
 
   if (hasAccount) {
     const positions = localAccount.positions || [];
+    const sameDayPendingBuys = (localAccount.pendingOrders || []).filter(
+      o => String(o.tradeDate || "") === targetDate && String(o.side || "").toUpperCase() === "BUY"
+    );
+    const pendingBuyCodes = new Set(sameDayPendingBuys.map(o => String(o.code)));
+    const feesCfg = accountCfg.fees;
+    const slip = Number(feesCfg.slippage_one_way_pct ?? 0.0010);
+    let reservedCash = 0;
+    for (const po of sameDayPendingBuys) {
+      const pShares = Number(po.shares || 0);
+      const pRef = Number(po.refPrice || 0);
+      if (pShares > 0 && pRef > 0) {
+        const g = roundHalfUp(roundHalfUp(pRef * (1 + slip), 2) * pShares, 2);
+        reservedCash += g + calcBuyFee(g, feesCfg).total;
+      }
+    }
+
     const heldPos = positions.find(p => p.code === code) || null;
     if (heldPos) {
       const shares = Number(heldPos.shares || 0);
@@ -2570,6 +2620,16 @@ export function diagnoseSingleStock({
       const sl = Number(heldPos.stopLoss || 0);
       const tp = Number(heldPos.takeProfit || 0);
       const stage = String(heldPos.trailingStage || "initial");
+      const liveQuoteForRetreat = {
+        price,
+        prev_close: prevClose,
+        open: openP,
+        high: highP,
+        low: lowP,
+        pct_chg: pctChg,
+        volume_lots: stockData?.volume_lots,
+        amount_yuan: amountYuan,
+      };
       if (sl > 0 && price <= sl) {
         const cls = classifyStopExit(stage, { isGapOpen: false });
         sellTriggers.push(`${cls.reason}（现价 ${price.toFixed(2)} <= 触发线 ${sl.toFixed(2)}）`);
@@ -2577,11 +2637,18 @@ export function diagnoseSingleStock({
       if (tp > 0 && price >= tp) {
         sellTriggers.push(`达到止盈价（${price.toFixed(2)} >= ${tp.toFixed(2)}）`);
       }
-      if (tech && tech.ma10 > 0 && price < tech.ma10) {
+      if (!isMidday && tech && tech.ma10 > 0 && price < tech.ma10) {
         sellTriggers.push(`现价 ${price.toFixed(2)} 低于 10 日线 ${tech.ma10.toFixed(2)}（若收盘未收回将触发趋势离场）`);
       }
-      if (board.stage === "退潮") {
-        sellTriggers.push(`所属板块 ${board.board_name} 转入退潮`);
+      const trackedBoardInfo = heldPos.boardCode && marketContext?.boardsByCode ? marketContext.boardsByCode[heldPos.boardCode] : null;
+      const boardRetreat = board.stage === "退潮" || trackedBoardInfo?.stage === "退潮";
+      const boardOutTop20 = Boolean(trackedBoardInfo && trackedBoardInfo.in_top20 === false && Number(trackedBoardInfo.excess_pct) < -0.5);
+      if ((boardRetreat || boardOutTop20) && (!isMidday || isMiddayRetreatSellConfirmed(liveQuoteForRetreat))) {
+        if (boardRetreat) {
+          sellTriggers.push(`所属板块 ${trackedBoardInfo?.board_name || board.board_name} 转入退潮${isMidday ? "且个股走弱" : ""}`);
+        } else {
+          sellTriggers.push(`所属板块 ${trackedBoardInfo.board_name} 跌出前20且跑输大盘${Number(trackedBoardInfo.excess_pct).toFixed(1)}%`);
+        }
       }
       holdingCheck = {
         shares,
@@ -2608,13 +2675,20 @@ export function diagnoseSingleStock({
       drawdownMode: "cooldown",
       riskCfg: accountCfg.risk,
     });
-    const slotsLeft = Math.max(regEff.effective_max_positions - positions.length, 0);
-    const sameBoard = Boolean(board.board_code) && positions.some(p => p.boardCode && p.boardCode === board.board_code);
+    const slotsLeft = Math.max(regEff.effective_max_positions - positions.length - sameDayPendingBuys.length, 0);
+    const occupiedBoards = new Set([
+      ...positions.map(p => p.boardCode).filter(Boolean),
+      ...sameDayPendingBuys.map(o => o.boardCode).filter(Boolean),
+    ]);
+    const sameBoard = Boolean(board.board_code) && occupiedBoards.has(board.board_code);
+    const remainingCash = roundHalfUp(Math.max(0, Number(localAccount.cash || 0) - reservedCash), 2);
 
     if (heldPos) {
       sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: "你当前已持有该股，不重复开新仓" };
+    } else if (pendingBuyCodes.has(code)) {
+      sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: "今日已挂单该股，不重复开新仓" };
     } else if (sameBoard) {
-      sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: `同板块（${board.board_name}）已有持仓，防单一主线过度集中` };
+      sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: `同板块（${board.board_name}）已有持仓或今日买单，防单一主线过度集中` };
     } else if (localAccount.buyPaused) {
       sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: "个人账本处于15%回撤熔断冷静期，暂停新开仓" };
     } else if (slotsLeft <= 0) {
@@ -2624,11 +2698,11 @@ export function diagnoseSingleStock({
         shares: 0,
         cash_needed: 0,
         rt_fee_pct: 0,
-        reason: regEff.blocked_reason || `当前已满仓（${positions.length}/${Math.max(1, regEff.effective_max_positions)}只）`,
+        reason: regEff.blocked_reason || `当前已满仓（持仓+挂单${positions.length + sameDayPendingBuys.length}/${Math.max(1, regEff.effective_max_positions)}只）`,
       };
     } else {
       const sz = calcSingleOrderSize(price, {
-        remainingCash: Number(localAccount.cash || 0),
+        remainingCash,
         remainingSlots: slotsLeft,
         totalEquity: liveEquity,
         accountCfg,

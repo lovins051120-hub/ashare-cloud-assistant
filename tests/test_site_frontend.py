@@ -859,7 +859,28 @@ def test_today_tab_redesign_cleanup_and_diagnose_view() -> None:
     assert "科创ETF" not in out["afterHtml"]
     assert "稀土" in out["compactBoardsHtml"] and "消费电子" in out["compactBoardsHtml"]
     assert "盛和资源" in out["afterHtml"] and "龙虎榜主板近5日主力净额" in out["afterHtml"]
-    assert "最高 4 连板 · 7只连板" in out["dashHtml"]
+
+    # Restored Today/sentiment/breadth/news/afterhours regression assertions (Important #5):
+    assert "/ 100" in out["dashHtml"] and "45" in out["dashHtml"] and "82" in out["dashHtml"]
+    for comp in ("涨跌家数比", "涨跌停净差", "炸板率", "昨涨停溢价", "最高连板", "连板晋级率", "两市成交量能", "两融5日变动"):
+        assert comp in out["dashHtml"]
+    assert "））" not in out["dashHtml"]
+    assert "breadth-bar" in out["dashHtml"]
+    assert "涨 725" in out["dashHtml"] and "跌 4508" in out["dashHtml"] and "平 61" in out["dashHtml"]
+    assert "涨停 / 跌停 / 炸" not in out["dashHtml"]
+    assert "炸板" in out["dashHtml"] and "炸板率 38.5%" in out["dashHtml"]
+    assert "最高 4 连板 · 7只连板" in out["dashHtml"] and "7连板" not in out["dashHtml"]
+    assert "两融 1.82万亿 · 5日" in out["dashHtml"]
+    assert "央行降准叠加半导体国产突破" in out["newsAllHtml"]
+    assert "两天前旧快讯" not in out["newsAllHtml"]
+    assert "偏多催化" in out["newsAllHtml"] and "+34" in out["newsAllHtml"]
+    for piece in ("上证指数", "沪深300", "深证成指", "创业板指", "科创50", "趋势大门", "情绪大门", "封板与量能", "深熊强化"):
+        assert piece in out["afterHtml"], f"Missing '{piece}' in afterhours HTML"
+    assert "function getLatestManifestTs(" in app_js
+    assert 'state.manifest.news_status === "error"' in app_js
+    # Critical #2 & Important #4 guards in app.js
+    assert "diagnoseReqSeq" in app_js
+    assert "market_regime?.regime" in app_js
 
     # Diagnose UI assertions:
     assert "开始诊股" in out["diagEmptyHtml"] and "600584" in out["diagEmptyHtml"]

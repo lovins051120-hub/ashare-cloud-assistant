@@ -14,6 +14,22 @@ import {
 const REQUEST_TIMEOUT_MS = 7500;
 const DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get";
 
+const META_BOARD_KEYWORDS = Object.freeze([
+  "昨日涨停", "昨日连板", "昨日触板", "昨日首板", "昨日成交", "ST股", "融资融券", "连板",
+  "百元股", "高价股", "低价股", "破净股", "机构重仓", "QFII重仓", "社保重仓", "基金重仓",
+  "证金持股", "HS300", "中证500", "中证1000", "上证50", "上证180", "上证380", "深成500",
+  "深证100", "沪股通", "深股通", "转债标的", "富时罗素", "标准普尔", "MSCI中国", "AB股",
+  "AH股", "次新股", "退市整理", "风险警示", "含可转债", "预盈预增", "预亏预减", "微盘股",
+  "茅指数", "宁组合", "百亿市值", "千亿市值", "风格", "历史新高", "板块",
+]);
+
+function isMetaBoardName(name) {
+  const s = String(name || "").trim();
+  if (!s) return true;
+  const up = s.toUpperCase();
+  return META_BOARD_KEYWORDS.some(kw => up.includes(kw.toUpperCase()));
+}
+
 export function normalizeStockCodeInput(raw) {
   const s = String(raw || "").trim().toUpperCase().replace(/^(SH|SZ|BJ|\.)+/, "");
   const m = s.match(/(\d{6})/);
@@ -22,8 +38,16 @@ export function normalizeStockCodeInput(raw) {
 
 export function stockToEmSecid(code) {
   const c = String(code || "").trim().slice(-6);
-  const market = c.startsWith("6") || c.startsWith("5") || c.startsWith("9") ? 1 : 0;
+  const market = c.startsWith("6") || c.startsWith("5") ? 1 : 0;
   return `${market}.${c}`;
+}
+
+export function parseEmFinite(raw) {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim();
+  if (!s || s === "-") return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
 }
 
 export function stockToTxCode(code) {
@@ -57,8 +81,13 @@ function shiftDateDays(ymd, deltaDays) {
   return dt.toISOString().slice(0, 10);
 }
 
-async function fetchWithTimeout(url, { asJson = true, encoding = "utf-8", timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+async function fetchWithTimeout(url, { asJson = true, encoding = "utf-8", timeoutMs = REQUEST_TIMEOUT_MS, signal = null } = {}) {
   const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const onParentAbort = () => ctrl?.abort();
+  if (signal && ctrl) {
+    if (signal.aborted) ctrl.abort();
+    else signal.addEventListener("abort", onParentAbort, { once: true });
+  }
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
     const res = await fetch(url, { signal: ctrl?.signal, cache: "no-store" });
@@ -75,12 +104,13 @@ async function fetchWithTimeout(url, { asJson = true, encoding = "utf-8", timeou
     return await res.text();
   } finally {
     if (timer) clearTimeout(timer);
+    if (signal && ctrl) signal.removeEventListener("abort", onParentAbort);
   }
 }
 
 function scaleEmPrice(val, decimals = 2) {
-  const n = Number(val);
-  if (!Number.isFinite(n) || n <= 0) return 0;
+  const n = parseEmFinite(val);
+  if (n === null || n <= 0) return 0;
   return roundHalfUp(n / Math.pow(10, decimals), decimals);
 }
 
@@ -90,46 +120,45 @@ function formatListDateInt(raw) {
   return "";
 }
 
-async function fetchEmStockQuote(code) {
-  const secid = stockToEmSecid(code);
-  const url = `https://push2.eastmoney.com/api/qt/stock/get?secid=${encodeURIComponent(secid)}&fields=f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f86,f127,f128,f137,f168,f170,f189,f292`;
-  const payload = await fetchWithTimeout(url, { asJson: true });
+export function parseEmStockQuotePayload(payload, code, now = new Date()) {
   const d = payload?.data;
   if (!d || typeof d !== "object" || !d.f57) {
     throw new Error("未查询到该股票行情，请核对 6 位代码");
   }
-  const dec = Number.isInteger(Number(d.f59)) && Number(d.f59) >= 0 && Number(d.f59) <= 4 ? Number(d.f59) : 2;
+  const decRaw = parseEmFinite(d.f59);
+  const dec = decRaw !== null && Number.isInteger(decRaw) && decRaw >= 0 && decRaw <= 4 ? decRaw : 2;
   const price = scaleEmPrice(d.f43, dec);
   const high = scaleEmPrice(d.f44, dec);
   const low = scaleEmPrice(d.f45, dec);
   const open = scaleEmPrice(d.f46, dec);
   const prevClose = scaleEmPrice(d.f60, dec);
-  const volLots = Number(d.f47) > 0 ? Number(d.f47) : 0;
-  const amountYuan = Number(d.f48) > 0 ? Number(d.f48) : 0;
-  const trRaw = Number(d.f168);
-  const turnoverRatePct = Number.isFinite(trRaw) && trRaw >= 0 ? roundHalfUp(trRaw / 100, 2) : 0;
-  const pctRaw = Number(d.f170);
+  const volRaw = parseEmFinite(d.f47);
+  const volLots = volRaw !== null && volRaw > 0 ? volRaw : 0;
+  const amtRaw = parseEmFinite(d.f48);
+  const amountYuan = amtRaw !== null && amtRaw > 0 ? amtRaw : 0;
+  const trRaw = parseEmFinite(d.f168);
+  const turnoverRatePct = trRaw !== null && trRaw >= 0 ? roundHalfUp(trRaw / 100, 2) : 0;
+  const pctRaw = parseEmFinite(d.f170);
   const pctChg =
-    Number.isFinite(pctRaw) && Math.abs(pctRaw) < 10000
+    pctRaw !== null && Math.abs(pctRaw) < 10000
       ? roundHalfUp(pctRaw / 100, 2)
       : prevClose > 0 && price > 0
       ? roundHalfUp(((price - prevClose) / prevClose) * 100, 2)
       : 0;
-  const flowRaw = Number(d.f137);
-  const mainNetInflowYuan = Number.isFinite(flowRaw) && String(d.f137) !== "-" ? flowRaw : null;
+  const mainNetInflowYuan = parseEmFinite(d.f137);
 
-  let quoteTimeBj = "";
-  const unixTs = Number(d.f86);
-  if (Number.isFinite(unixTs) && unixTs > 1e9) {
-    quoteTimeBj = getBeijingNowInfo(new Date(unixTs * 1000)).dateTimeStr;
-  } else {
-    quoteTimeBj = getBeijingNowInfo().dateTimeStr;
-  }
+  const bjNow = getBeijingNowInfo(now);
+  const unixTs = parseEmFinite(d.f86);
+  const hasRealTs = unixTs !== null && unixTs > 1e9;
+  const quoteBj = hasRealTs ? getBeijingNowInfo(new Date(unixTs * 1000)) : bjNow;
+  const quoteTimeBj = quoteBj.dateTimeStr;
 
-  const tradeStatus = Number(d.f292);
+  const tradeStatus = parseEmFinite(d.f292);
   const suspended = price <= 0 || volLots <= 0 || tradeStatus === 11;
   const hhmm = quoteTimeBj.slice(11, 16);
-  const isClosed = hhmm >= "15:00" || hhmm < "09:25";
+  // Fail-safe closed on missing timestamp, weekends, or outside live session so we never inflate stale full-day turnover
+  const isClosed =
+    !hasRealTs || quoteBj.weekday === 0 || quoteBj.weekday === 6 || hhmm >= "15:00" || hhmm < "09:25";
 
   return {
     code: String(d.f57).slice(-6),
@@ -144,7 +173,7 @@ async function fetchEmStockQuote(code) {
     amount_yuan: amountYuan,
     turnover_rate_pct: turnoverRatePct,
     main_net_inflow_yuan: mainNetInflowYuan,
-    industry_name: String(d.f127 || "").trim(),
+    industry_name: String(d.f127 || "").trim() === "-" ? "" : String(d.f127 || "").trim(),
     list_date: formatListDateInt(d.f189),
     suspended,
     quote_time_bj: quoteTimeBj,
@@ -153,32 +182,48 @@ async function fetchEmStockQuote(code) {
   };
 }
 
-async function fetchTxStockQuote(code) {
+async function fetchEmStockQuote(code, signal = null) {
+  const secid = stockToEmSecid(code);
+  const url = `https://push2.eastmoney.com/api/qt/stock/get?secid=${encodeURIComponent(secid)}&fields=f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f86,f127,f128,f137,f168,f170,f189,f292`;
+  const payload = await fetchWithTimeout(url, { asJson: true, signal });
+  return parseEmStockQuotePayload(payload, code);
+}
+
+async function fetchTxStockQuote(code, signal = null) {
   const txCode = stockToTxCode(code);
   const raw = await fetchWithTimeout(`https://qt.gtimg.cn/q=${encodeURIComponent(txCode)}`, {
     asJson: false,
     encoding: "gbk",
+    signal,
   });
   const m = String(raw || "").match(/"([^"]+)"/);
   if (!m) throw new Error("腾讯行情返回为空");
   const parts = m[1].split("~");
   if (parts.length < 40 || !parts[1]) throw new Error("未查询到该股票代码");
-  const price = roundHalfUp(Number(parts[3] || 0), 2);
-  const prevClose = roundHalfUp(Number(parts[4] || 0), 2);
-  const open = roundHalfUp(Number(parts[5] || 0), 2);
-  const volLots = Number(parts[6] || 0);
+  const price = roundHalfUp(parseEmFinite(parts[3]) ?? 0, 2);
+  const prevClose = roundHalfUp(parseEmFinite(parts[4]) ?? 0, 2);
+  const open = roundHalfUp(parseEmFinite(parts[5]) ?? 0, 2);
+  const volLots = parseEmFinite(parts[6]) ?? 0;
   const tsRaw = String(parts[30] || "").trim();
-  let quoteTimeBj = getBeijingNowInfo().dateTimeStr;
-  if (/^\d{14}$/.test(tsRaw)) {
-    quoteTimeBj = `${tsRaw.slice(0, 4)}-${tsRaw.slice(4, 6)}-${tsRaw.slice(6, 8)} ${tsRaw.slice(8, 10)}:${tsRaw.slice(10, 12)}:${tsRaw.slice(12, 14)}`;
-  }
-  const pctChg = roundHalfUp(Number(parts[32] || 0), 2);
-  const high = roundHalfUp(Number(parts[33] || price), 2);
-  const low = roundHalfUp(Number(parts[34] || price), 2);
-  const amountYuan = Number(parts[37] || 0) * 10000;
-  const turnoverRatePct = roundHalfUp(Number(parts[38] || 0), 2);
+  const hasRealTs = /^\d{14}$/.test(tsRaw);
+  const bjNow = getBeijingNowInfo();
+  const quoteTimeBj = hasRealTs
+    ? `${tsRaw.slice(0, 4)}-${tsRaw.slice(4, 6)}-${tsRaw.slice(6, 8)} ${tsRaw.slice(8, 10)}:${tsRaw.slice(10, 12)}:${tsRaw.slice(12, 14)}`
+    : bjNow.dateTimeStr;
+  const parsedWeekday = hasRealTs ? new Date(`${quoteTimeBj.slice(0, 10)}T00:00:00Z`).getUTCDay() : bjNow.weekday;
+  const pctParsed = parseEmFinite(parts[32]);
+  const pctChg =
+    pctParsed !== null
+      ? roundHalfUp(pctParsed, 2)
+      : prevClose > 0 && price > 0
+      ? roundHalfUp(((price - prevClose) / prevClose) * 100, 2)
+      : 0;
+  const high = roundHalfUp(parseEmFinite(parts[33]) ?? price, 2);
+  const low = roundHalfUp(parseEmFinite(parts[34]) ?? price, 2);
+  const amountYuan = (parseEmFinite(parts[37]) ?? 0) * 10000;
+  const turnoverRatePct = roundHalfUp(parseEmFinite(parts[38]) ?? 0, 2);
   const hhmm = quoteTimeBj.slice(11, 16);
-  const isClosed = hhmm >= "15:00" || hhmm < "09:25";
+  const isClosed = !hasRealTs || parsedWeekday === 0 || parsedWeekday === 6 || hhmm >= "15:00" || hhmm < "09:25";
 
   return {
     code: String(parts[2] || code).slice(-6),
@@ -202,13 +247,13 @@ async function fetchTxStockQuote(code) {
   };
 }
 
-async function fetchEmDailyKline(code, limit = 90) {
+async function fetchEmDailyKline(code, limit = 90, signal = null) {
   const secid = stockToEmSecid(code);
   const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${encodeURIComponent(secid)}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f61&klt=101&fqt=1&end=20500101&lmt=${limit}`;
-  const payload = await fetchWithTimeout(url, { asJson: true });
+  const payload = await fetchWithTimeout(url, { asJson: true, signal });
   const klines = payload?.data?.klines;
   if (!Array.isArray(klines) || klines.length === 0) throw new Error("东财K线为空");
-  return klines
+  const bars = klines
     .map(line => {
       const f = String(line).split(",");
       if (f.length < 7) return null;
@@ -223,16 +268,17 @@ async function fetchEmDailyKline(code, limit = 90) {
       };
     })
     .filter(b => b && b.close > 0);
+  return { bars, source: "eastmoney" };
 }
 
-async function fetchTxDailyKline(code, limit = 90) {
+async function fetchTxDailyKline(code, limit = 90, signal = null) {
   const txCode = stockToTxCode(code);
   const url = `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${encodeURIComponent(`${txCode},day,,,${limit},qfq`)}`;
-  const payload = await fetchWithTimeout(url, { asJson: true });
+  const payload = await fetchWithTimeout(url, { asJson: true, signal });
   const node = payload?.data?.[txCode];
   const rawList = node?.qfqday || node?.day || [];
   if (!Array.isArray(rawList) || rawList.length === 0) throw new Error("腾讯K线为空");
-  return rawList
+  const bars = rawList
     .map(row => {
       if (!Array.isArray(row) || row.length < 6) return null;
       const open = Number(row[1]);
@@ -240,8 +286,7 @@ async function fetchTxDailyKline(code, limit = 90) {
       const high = Number(row[3]);
       const low = Number(row[4]);
       const volLots = Number(row[5]);
-      // Tencent day kline omits exact turnover; estimate as avgPrice * shares when EM fails
-      const avgPx = (open + close + high + low) / 4;
+      // Match Python market.py fallback: close * volLots * 100
       return {
         date: String(row[0]).slice(0, 10),
         open,
@@ -249,16 +294,17 @@ async function fetchTxDailyKline(code, limit = 90) {
         high,
         low,
         volume_lots: volLots,
-        amount_yuan: roundHalfUp(avgPx * volLots * 100, 2),
+        amount_yuan: roundHalfUp(close * volLots * 100, 2),
       };
     })
     .filter(b => b && b.close > 0);
+  return { bars, source: "tencent" };
 }
 
-async function fetchStockAnnouncements(code, asOfDate) {
+async function fetchStockAnnouncements(code, asOfDate, signal = null) {
   const cutoff = shiftDateDays(asOfDate, -30);
   const url = `https://np-anotice-stock.eastmoney.com/api/security/ann?sr=-1&page_size=50&page_index=1&ann_type=A&client_source=web&stock_list=${encodeURIComponent(code)}&f_node=0&s_node=0`;
-  const payload = await fetchWithTimeout(url, { asJson: true });
+  const payload = await fetchWithTimeout(url, { asJson: true, signal });
   const rawList = payload?.data?.list;
   if (!Array.isArray(rawList)) throw new Error("公告接口格式异常");
   const hits = [];
@@ -274,11 +320,11 @@ async function fetchStockAnnouncements(code, asOfDate) {
   return hits;
 }
 
-async function fetchStockUnlockRisk(code, asOfDate) {
+async function fetchStockUnlockRisk(code, asOfDate, signal = null) {
   const endDate = shiftDateDays(asOfDate, 30);
   const filter = `(SECURITY_CODE="${code}")(FREE_DATE>='${asOfDate}')(FREE_DATE<='${endDate}')`;
   const url = `${DATACENTER_URL}?reportName=RPT_LIFT_STAGE&columns=SECURITY_CODE,FREE_DATE,FREE_RATIO&pageNumber=1&pageSize=20&sortColumns=FREE_DATE&sortTypes=1&filter=${encodeURIComponent(filter)}`;
-  const payload = await fetchWithTimeout(url, { asJson: true });
+  const payload = await fetchWithTimeout(url, { asJson: true, signal });
   if (payload?.code === 9201 || (payload?.success === false && String(payload?.message || "").includes("空"))) {
     return [];
   }
@@ -292,11 +338,11 @@ async function fetchStockUnlockRisk(code, asOfDate) {
     }));
 }
 
-async function fetchStockPrelossRisk(code, asOfDate) {
+async function fetchStockPrelossRisk(code, asOfDate, signal = null) {
   const cutoff = shiftDateDays(asOfDate, -180);
   const filter = `(SECURITY_CODE="${code}")(NOTICE_DATE>='${cutoff}')`;
   const url = `${DATACENTER_URL}?reportName=RPT_PUBLIC_OP_NEWPREDICT&columns=SECURITY_CODE,REPORT_DATE,NOTICE_DATE,PREDICT_TYPE&pageNumber=1&pageSize=20&sortColumns=NOTICE_DATE&sortTypes=-1&filter=${encodeURIComponent(filter)}`;
-  const payload = await fetchWithTimeout(url, { asJson: true });
+  const payload = await fetchWithTimeout(url, { asJson: true, signal });
   if (payload?.code === 9201 || (payload?.success === false && String(payload?.message || "").includes("空"))) {
     return null;
   }
@@ -318,11 +364,11 @@ async function fetchStockPrelossRisk(code, asOfDate) {
   return null;
 }
 
-async function fetchStockLhbRecent(code, asOfDate) {
+async function fetchStockLhbRecent(code, asOfDate, signal = null) {
   const cutoff = shiftDateDays(asOfDate, -10);
   const filter = `(SECURITY_CODE="${code}")(TRADE_DATE>='${cutoff}')(TRADE_DATE<='${asOfDate}')`;
   const url = `${DATACENTER_URL}?reportName=RPT_DAILYBILLBOARD_DETAILSNEW&columns=TRADE_DATE,SECURITY_CODE,BILLBOARD_NET_AMT,EXPLANATION&pageNumber=1&pageSize=20&sortColumns=TRADE_DATE&sortTypes=-1&filter=${encodeURIComponent(filter)}`;
-  const payload = await fetchWithTimeout(url, { asJson: true });
+  const payload = await fetchWithTimeout(url, { asJson: true, signal });
   if (payload?.code === 9201 || (payload?.success === false && String(payload?.message || "").includes("空"))) {
     return null;
   }
@@ -341,7 +387,7 @@ async function fetchStockLhbRecent(code, asOfDate) {
   if (byDate.size === 0) return null;
   const dates = [...byDate.keys()].sort().slice(-5);
   let sumYuan = 0;
-  let latestDate = dates[dates.length - 1];
+  const latestDate = dates[dates.length - 1];
   for (const d of dates) sumYuan += byDate.get(d).net_amt;
   return {
     days_on_list: dates.length,
@@ -351,10 +397,14 @@ async function fetchStockLhbRecent(code, asOfDate) {
   };
 }
 
-async function fetchStockBoardsF10(code) {
+async function fetchStockBoardsF10(code, signal = null) {
   const filter = `(SECURITY_CODE="${code}")`;
   const url = `${DATACENTER_URL}?reportName=RPT_F10_CORETHEME_BOARDTYPE&columns=SECURITY_CODE,BOARD_CODE,BOARD_NAME,BOARD_RANK,IS_PRECISE&pageNumber=1&pageSize=50&filter=${encodeURIComponent(filter)}`;
-  const payload = await fetchWithTimeout(url, { asJson: true });
+  const payload = await fetchWithTimeout(url, { asJson: true, signal });
+  if (payload?.code === 9201 || (payload?.success === false && String(payload?.message || "").includes("空"))) {
+    return [];
+  }
+  if (payload?.success === false) throw new Error(payload?.message || "F10板块接口错误");
   const rows = payload?.result?.data || [];
   return rows
     .filter(r => r?.BOARD_CODE && r?.BOARD_NAME)
@@ -364,32 +414,44 @@ async function fetchStockBoardsF10(code) {
       return {
         board_code: bk,
         board_name: String(r.BOARD_NAME).trim(),
-        rank: Number(r.BOARD_RANK || 99),
+        rank: parseEmFinite(r.BOARD_RANK) ?? 99,
+        is_precise: String(r.IS_PRECISE || "") === "1",
       };
     });
 }
 
-async function fetchMainBoardRankInBoard(boardCode, targetCode) {
+async function fetchMainBoardRankInBoard(boardCode, targetCode, signal = null) {
   if (!boardCode || !String(boardCode).startsWith("BK")) return 99;
-  const url = `https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=100&po=1&np=1&fltt=2&invt=2&fid=f3&fs=${encodeURIComponent(`b:${boardCode}`)}&fields=f12,f14,f2,f3,f6`;
-  const payload = await fetchWithTimeout(url, { asJson: true });
-  const diff = payload?.data?.diff;
-  if (!Array.isArray(diff)) return 99;
+  const url = `https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=200&po=1&np=1&fltt=2&invt=2&fid=f3&fs=${encodeURIComponent(`b:${boardCode}`)}&fields=f12,f14,f2,f3,f6`;
+  const payload = await fetchWithTimeout(url, { asJson: true, signal });
+  const rawDiff = payload?.data?.diff;
+  const diff = Array.isArray(rawDiff) ? rawDiff : rawDiff && typeof rawDiff === "object" ? Object.values(rawDiff) : null;
+  if (!diff) throw new Error("板块成分股接口返回异常");
   const mb = diff
-    .filter(it => isMainBoardStock(String(it?.f12 || "")) && !isStName(String(it?.f14 || "")) && Number(it?.f2 || 0) > 0)
-    .sort((a, b) => Number(b.f3 || 0) - Number(a.f3 || 0) || Number(b.f6 || 0) - Number(a.f6 || 0));
-  const idx = mb.findIndex(it => String(it.f12) === targetCode);
+    .filter(it => {
+      const px = parseEmFinite(it?.f2);
+      return isMainBoardStock(String(it?.f12 || "")) && !isStName(String(it?.f14 || "")) && px !== null && px > 0;
+    })
+    .map(it => ({
+      code: String(it.f12),
+      pct: parseEmFinite(it.f3) ?? -999,
+      amt: parseEmFinite(it.f6) ?? 0,
+    }))
+    .sort((a, b) => b.pct - a.pct || b.amt - a.amt);
+  const idx = mb.findIndex(it => it.code === targetCode);
   return idx >= 0 ? idx + 1 : 99;
 }
 
 /**
  * Fetch all live data for one stock in parallel, strictly matching live model inputs and fail-closed semantics.
  */
-export async function fetchStockDiagnosisData(rawCode, { latestCard = null, targetDate = "" } = {}) {
+export async function fetchStockDiagnosisData(rawCode, { latestCard = null, targetDate = "", signal = null } = {}) {
   const code = normalizeStockCodeInput(rawCode);
   if (!code) throw new Error("请输入 6 位 A 股股票代码（如 600584、000001）");
 
-  const asOfDate = targetDate || latestCard?.target_trade_date || getBeijingNowInfo().dateStr;
+  const bjDateStr = getBeijingNowInfo().dateStr;
+  const hintDate = String(targetDate || latestCard?.target_trade_date || "");
+  const asOfDate = !hintDate || bjDateStr > hintDate ? bjDateStr : hintDate;
   const dataStatus = {
     quote: { ok: false, source: "", error: "" },
     kline: { ok: false, source: "", error: "" },
@@ -400,17 +462,21 @@ export async function fetchStockDiagnosisData(rawCode, { latestCard = null, targ
     board: { ok: false, source: "", error: "" },
   };
 
-  // 1. Parallel fetch core quote, kline, 3-in-1 risk, LHB, and F10 boards
-  const quoteTask = fetchEmStockQuote(code).catch(() => fetchTxStockQuote(code));
-  const klineTask = fetchEmDailyKline(code, 90).catch(() => fetchTxDailyKline(code, 90));
+  // 1. Parallel fetch core quote, kline, 3-in-1 risk, LHB, and F10 boards (1 fast EM retry before Tencent fallback)
+  const quoteTask = fetchEmStockQuote(code, signal)
+    .catch(() => fetchEmStockQuote(code, signal))
+    .catch(() => fetchTxStockQuote(code, signal));
+  const klineTask = fetchEmDailyKline(code, 90, signal)
+    .catch(() => fetchEmDailyKline(code, 90, signal))
+    .catch(() => fetchTxDailyKline(code, 90, signal));
   const [qRes, kRes, annRes, unlockRes, prelossRes, lhbRes, f10Res] = await Promise.allSettled([
     quoteTask,
     klineTask,
-    fetchStockAnnouncements(code, asOfDate),
-    fetchStockUnlockRisk(code, asOfDate),
-    fetchStockPrelossRisk(code, asOfDate),
-    fetchStockLhbRecent(code, asOfDate),
-    fetchStockBoardsF10(code),
+    fetchStockAnnouncements(code, asOfDate, signal),
+    fetchStockUnlockRisk(code, asOfDate, signal),
+    fetchStockPrelossRisk(code, asOfDate, signal),
+    fetchStockLhbRecent(code, asOfDate, signal),
+    fetchStockBoardsF10(code, signal),
   ]);
 
   if (qRes.status !== "fulfilled") {
@@ -421,8 +487,8 @@ export async function fetchStockDiagnosisData(rawCode, { latestCard = null, targ
 
   let bars = [];
   if (kRes.status === "fulfilled") {
-    bars = kRes.value;
-    dataStatus.kline = { ok: true, source: "eastmoney/tencent", error: "" };
+    bars = kRes.value.bars;
+    dataStatus.kline = { ok: true, source: kRes.value.source, error: "" };
   } else {
     dataStatus.kline = { ok: false, source: "", error: kRes.reason?.message || "日K线拉取失败" };
   }
@@ -490,6 +556,7 @@ export async function fetchStockDiagnosisData(rawCode, { latestCard = null, targ
     };
     dataStatus.board = { ok: true, source: "live_pool", error: "" };
   } else {
+    const f10Failed = f10Res.status !== "fulfilled";
     const f10Boards = f10Res.status === "fulfilled" ? f10Res.value : [];
     const drilled = Array.isArray(latestCard?.drilled_boards) ? latestCard.drilled_boards : [];
     const retreats = Array.isArray(latestCard?.retreat_boards) ? latestCard.retreat_boards : [];
@@ -507,7 +574,13 @@ export async function fetchStockDiagnosisData(rawCode, { latestCard = null, targ
       : null;
 
     if (matchedLive) {
-      const rank = await fetchMainBoardRankInBoard(matchedLive.board_code, code).catch(() => 99);
+      let rank = 99;
+      let rankErr = "";
+      try {
+        rank = await fetchMainBoardRankInBoard(matchedLive.board_code, code, signal);
+      } catch (err) {
+        rankErr = err?.message || "板内排名接口异常";
+      }
       board = {
         board_code: String(matchedLive.board_code || ""),
         board_name: String(matchedLive.board_name || ""),
@@ -515,7 +588,7 @@ export async function fetchStockDiagnosisData(rawCode, { latestCard = null, targ
         in_live_pool: true,
         main_rank: rank,
       };
-      dataStatus.board = { ok: true, source: "live_drilled_board", error: "" };
+      dataStatus.board = { ok: !rankErr, source: "live_drilled_board", error: rankErr };
     } else if (matchedRetreat) {
       board = {
         board_code: String(matchedRetreat.board_code || ""),
@@ -526,13 +599,22 @@ export async function fetchStockDiagnosisData(rawCode, { latestCard = null, targ
       };
       dataStatus.board = { ok: true, source: "live_retreat_board", error: "" };
     } else {
-      // Non-leading sector stock: compute real intra-industry Main-Board rank, transparently mark non-leading
+      // Non-leading sector stock: skip meta/index boards, prefer industry or IS_PRECISE thematic board
+      const validF10 = f10Boards.filter(fb => fb.board_code.startsWith("BK") && !isMetaBoardName(fb.board_name));
       const indBoard =
-        f10Boards.find(fb => quote.industry_name && fb.board_name === quote.industry_name && fb.board_code.startsWith("BK")) ||
+        validF10.find(fb => quote.industry_name && fb.board_name === quote.industry_name) ||
+        validF10.find(fb => fb.is_precise) ||
+        validF10[0] ||
         f10Boards.find(fb => fb.board_code.startsWith("BK")) ||
         null;
+      let rankErr = f10Failed ? (f10Res.reason?.message || "F10板块映射失败") : "";
       if (indBoard) {
-        const rank = await fetchMainBoardRankInBoard(indBoard.board_code, code).catch(() => 99);
+        let rank = 99;
+        try {
+          rank = await fetchMainBoardRankInBoard(indBoard.board_code, code, signal);
+        } catch (err) {
+          rankErr = err?.message || "行业成分股排名失败";
+        }
         board = {
           board_code: indBoard.board_code,
           board_name: quote.industry_name || indBoard.board_name,
@@ -541,7 +623,7 @@ export async function fetchStockDiagnosisData(rawCode, { latestCard = null, targ
           main_rank: rank,
         };
       }
-      dataStatus.board = { ok: true, source: "industry_fallback", error: "" };
+      dataStatus.board = { ok: !rankErr, source: "industry_fallback", error: rankErr };
     }
   }
 

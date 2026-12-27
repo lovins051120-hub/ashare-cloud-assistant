@@ -68,6 +68,8 @@ const state = {
   diagnoseRawData: null,
   diagnoseResult: null,
   diagnoseHistory: st.loadDiagnoseHistory(),
+  diagnoseReqSeq: 0,
+  diagnoseAbortCtrl: null,
 };
 
 function waitNextPaint() {
@@ -1046,12 +1048,28 @@ function renderTodayTab() {
   `;
 }
 
+function getBestMarketCard() {
+  const active = getActiveCard();
+  const feedItems = Array.isArray(state.todayFeed?.items) ? state.todayFeed.items : [];
+  const candidates = [active, state.latest, ...feedItems].filter(Boolean);
+  const withRegimeAndBoards = candidates.find(
+    c => c?.market_regime?.regime && (Array.isArray(c.drilled_boards) && c.drilled_boards.length > 0)
+  );
+  if (withRegimeAndBoards) return withRegimeAndBoards;
+  const withRegime = candidates.find(c => c?.market_regime?.regime);
+  return withRegime || active || state.latest || {};
+}
+
 function getDiagnoseMarketContext() {
-  const card = getActiveCard() || state.latest || {};
+  const active = getActiveCard();
+  const best = getBestMarketCard();
+  const marketRegime = active?.market_regime?.regime ? active.market_regime : best?.market_regime?.regime ? best.market_regime : null;
+  const sentiment = active?.sentiment?.applicable ? active.sentiment : best?.sentiment?.applicable ? best.sentiment : null;
   return {
-    targetTradeDate: card.target_trade_date || state.manifest?.latest_trade_date || "",
-    marketRegime: card.market_regime || state.latest?.market_regime || null,
-    sentiment: card.sentiment?.applicable ? card.sentiment : state.latest?.sentiment || null,
+    targetTradeDate: best.target_trade_date || active?.target_trade_date || state.manifest?.latest_trade_date || "",
+    marketRegime,
+    sentiment,
+    boardsByCode: state.trackedQuotes?.boards_by_code || {},
   };
 }
 
@@ -1077,6 +1095,20 @@ async function runStockDiagnosis(rawCode, { mode = null } = {}) {
   if (mode === "midday" || mode === "close") {
     state.diagnoseMode = mode;
   }
+  if (state.diagnoseAbortCtrl) {
+    try {
+      state.diagnoseAbortCtrl.abort();
+    } catch {}
+  }
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  state.diagnoseAbortCtrl = ctrl;
+  state.diagnoseReqSeq += 1;
+  const reqSeq = state.diagnoseReqSeq;
+
+  if (state.diagnoseResult && state.diagnoseResult.code !== cleanCode) {
+    state.diagnoseResult = null;
+    state.diagnoseRawData = null;
+  }
   state.diagnoseCodeInput = cleanCode;
   state.diagnoseLoading = true;
   state.diagnoseError = "";
@@ -1084,11 +1116,13 @@ async function runStockDiagnosis(rawCode, { mode = null } = {}) {
   await waitNextPaint();
 
   try {
-    const latestCard = getActiveCard() || state.latest || {};
+    const latestCard = getBestMarketCard();
     const rawData = await fetchStockDiagnosisData(cleanCode, {
       latestCard,
       targetDate: latestCard.target_trade_date || state.manifest?.latest_trade_date || "",
+      signal: ctrl?.signal || null,
     });
+    if (reqSeq !== state.diagnoseReqSeq) return;
     state.diagnoseRawData = rawData;
     recomputeDiagnoseResultIfLoaded();
     const nextHist = [
@@ -1098,12 +1132,16 @@ async function runStockDiagnosis(rawCode, { mode = null } = {}) {
     state.diagnoseHistory = nextHist;
     st.saveDiagnoseHistory(null, nextHist);
   } catch (err) {
+    if (reqSeq !== state.diagnoseReqSeq) return;
+    if (err?.name === "AbortError") return;
     state.diagnoseError = err?.message || "诊股数据拉取失败，请稍后重试";
     state.diagnoseRawData = null;
     state.diagnoseResult = null;
   } finally {
-    state.diagnoseLoading = false;
-    renderAll();
+    if (reqSeq === state.diagnoseReqSeq) {
+      state.diagnoseLoading = false;
+      renderAll();
+    }
   }
 }
 
@@ -1706,9 +1744,10 @@ function wireEvents() {
 
     const inlineDiagBtn = target.closest?.("[data-diagnose-code]");
     if (inlineDiagBtn && inlineDiagBtn.dataset.diagnoseCode) {
+      const srcMode = getActiveCard()?.slot === "midday" ? "midday" : "close";
       state.tab = "diagnose";
       window.scrollTo({ top: 0, behavior: "smooth" });
-      await runStockDiagnosis(inlineDiagBtn.dataset.diagnoseCode);
+      await runStockDiagnosis(inlineDiagBtn.dataset.diagnoseCode, { mode: srcMode });
       return;
     }
 
