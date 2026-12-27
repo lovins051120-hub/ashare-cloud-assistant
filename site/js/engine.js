@@ -143,6 +143,14 @@ export function validateCapitalInput(raw) {
   return { ok: true, value: roundHalfUp(num, 2), error: "" };
 }
 
+export function buildEtfFeesCfg(feesCfg) {
+  return {
+    ...(feesCfg || {}),
+    sell_stamp_duty_rate: 0.0,
+    transfer_fee_rate: 0.0,
+  };
+}
+
 export function calcBuyFee(gross, feesCfg) {
   if (gross <= 0) {
     return { commission: 0.0, transfer_fee: 0.0, total: 0.0 };
@@ -402,7 +410,7 @@ export function classifyStopExit(trailingStage, { isGapOpen = false } = {}) {
 
 export function calcSingleOrderSize(
   refPrice,
-  { remainingCash, remainingSlots, totalEquity, accountCfg = DEFAULT_ACCOUNT_CFG }
+  { remainingCash, remainingSlots, totalEquity, accountCfg = DEFAULT_ACCOUNT_CFG, priceDecimals = 2 }
 ) {
   const feesCfg = accountCfg.fees;
   const riskCfg = accountCfg.risk || DEFAULT_ACCOUNT_CFG.risk;
@@ -425,7 +433,8 @@ export function calcSingleOrderSize(
     };
   }
 
-  const pBuf = roundHalfUp(refPrice * (1.0 + slip), 2);
+  const dec = Number.isInteger(priceDecimals) && priceDecimals >= 2 && priceDecimals <= 4 ? priceDecimals : 2;
+  const pBuf = roundHalfUp(refPrice * (1.0 + slip), dec);
   const slots = Math.max(Number(remainingSlots), 1);
   const budgetSplit = remainingCash / slots;
 
@@ -536,14 +545,18 @@ export function buildEffectiveAccountCfg(userSettings = {}, accountDefaults = DE
   };
 }
 
-export function calcLimitPrices(prevClose, code, isSt = false, tradeDate = "", stChangeDate = "2026-07-06") {
+export function calcLimitPrices(prevClose, code, isSt = false, tradeDate = "", stChangeDate = "2026-07-06", name = "") {
   const pc = Number(prevClose);
   if (!Number.isFinite(pc) || pc <= 0) {
     return { limitDown: 0.0, limitUp: 0.0 };
   }
-  const c = String(code || "").trim();
+  const c = String(code || "").trim().slice(-6);
   let pct = 0.10;
-  if (c.startsWith("30") || c.startsWith("68")) {
+  let dec = 2;
+  if (isEtfCode(c)) {
+    pct = isEtf20Pct(c, name) ? 0.20 : 0.10;
+    dec = 3;
+  } else if (c.startsWith("30") || c.startsWith("68")) {
     pct = 0.20;
   } else if (c.startsWith("4") || c.startsWith("8") || c.startsWith("92")) {
     pct = 0.30;
@@ -551,8 +564,8 @@ export function calcLimitPrices(prevClose, code, isSt = false, tradeDate = "", s
     pct = tradeDate && tradeDate >= stChangeDate ? 0.10 : 0.05;
   }
   return {
-    limitDown: roundHalfUp(pc * (1.0 - pct), 2),
-    limitUp: roundHalfUp(pc * (1.0 + pct), 2),
+    limitDown: roundHalfUp(pc * (1.0 - pct), dec),
+    limitUp: roundHalfUp(pc * (1.0 + pct), dec),
   };
 }
 
@@ -564,9 +577,15 @@ export function calcTradeLevels({
   strategyCfg = {},
   tradeDate = "",
   stChangeDate = "2026-07-06",
+  name = "",
+  limitUpOverride = 0,
+  limitDownOverride = 0,
 }) {
-  const { limitDown, limitUp } = calcLimitPrices(prevClose, code, false, tradeDate, stChangeDate);
-  const maxBuyPrice = Math.min(roundHalfUp(refPrice * 1.015, 2), roundHalfUp(limitUp * 0.99, 2));
+  const dec = isEtfCode(code) ? 3 : 2;
+  const fallback = calcLimitPrices(prevClose, code, false, tradeDate, stChangeDate, name);
+  const limitUp = Number(limitUpOverride) > 0 ? roundHalfUp(Number(limitUpOverride), dec) : fallback.limitUp;
+  const limitDown = Number(limitDownOverride) > 0 ? roundHalfUp(Number(limitDownOverride), dec) : fallback.limitDown;
+  const maxBuyPrice = Math.min(roundHalfUp(refPrice * 1.015, dec), roundHalfUp(limitUp * 0.99, dec));
   const minStop = Number(strategyCfg.stop_loss_min_pct ?? 0.03);
   const maxStop = Number(strategyCfg.stop_loss_max_pct ?? 0.06);
   const tpMode = String(strategyCfg.take_profit_mode || "").trim().toLowerCase();
@@ -576,9 +595,9 @@ export function calcTradeLevels({
   const lowerBound = refPrice * (1.0 - maxStop);
   const upperBound = refPrice * (1.0 - minStop);
   const ma5Stop = ma5 > 0 ? ma5 * 0.99 : lowerBound;
-  const stopLoss = roundHalfUp(Math.min(Math.max(lowerBound, ma5Stop), upperBound), 2);
-  const takeProfit = tpMode === "trailing" || tpPct <= 0 ? 0.0 : roundHalfUp(refPrice * (1.0 + tpPct), 2);
-  const breakevenTriggerPrice = roundHalfUp(refPrice * (1.0 + bePct), 2);
+  const stopLoss = roundHalfUp(Math.min(Math.max(lowerBound, ma5Stop), upperBound), dec);
+  const takeProfit = tpMode === "trailing" || tpPct <= 0 ? 0.0 : roundHalfUp(refPrice * (1.0 + tpPct), dec);
+  const breakevenTriggerPrice = roundHalfUp(refPrice * (1.0 + bePct), dec);
 
   return { limitDown, limitUp, maxBuyPrice, stopLoss, takeProfit, breakevenTriggerPrice };
 }
@@ -1808,9 +1827,32 @@ function clampVal(v, lo = 0.0, hi = 1.0) {
   return Math.max(lo, Math.min(hi, Number(v)));
 }
 
+const VALID_ETF_CODE_RE = /^(?:15[89]|51[0-35-8]|52\d|53\d|55\d|56\d|58[189])\d{3}$/;
+const CASH_BOND_ETF_NAME_RE = /(?:货币|保证金|快线|添益|日利|国债|政金债|可转债|城投债|信用债|短融|地方债|基准做市债|科创债|公司债|国开债|农发债|债ETF|存单)/;
+const ETF_20PCT_NAME_RE = /(?:科创|创业板|双创|创50|创成长|创大盘|创科技|创医药|创精选)/;
+
 export function isMainBoardStock(code) {
   const c = String(code || "").trim().slice(-6);
   return c.length === 6 && /^\d{6}$/.test(c) && (c.startsWith("60") || c.startsWith("00"));
+}
+
+export function isEtfCode(code) {
+  const c = String(code || "").trim().slice(-6);
+  return VALID_ETF_CODE_RE.test(c);
+}
+
+export function isCashOrBondEtf(code, name = "") {
+  const c = String(code || "").trim().slice(-6);
+  if (!isEtfCode(c)) return false;
+  if (c.startsWith("511") || c === "159001" || c === "159003" || c === "159005") return true;
+  return CASH_BOND_ETF_NAME_RE.test(String(name || "").trim());
+}
+
+export function isEtf20Pct(code, name = "") {
+  const c = String(code || "").trim().slice(-6);
+  if (!isEtfCode(c)) return false;
+  if (c.startsWith("588") || c.startsWith("589")) return true;
+  return ETF_20PCT_NAME_RE.test(String(name || "").trim());
 }
 
 export function isStName(name) {
@@ -2152,6 +2194,244 @@ export function scoreStockMidday6Dim({
   };
 }
 
+export function scoreEtfClose({
+  close,
+  ma5,
+  ma10,
+  ma20,
+  high10_close,
+  vol_ratio_5d,
+  avg5d_turnover_yuan,
+  amount_yuan,
+  main_net_inflow_yuan = null,
+}) {
+  const c = Number(close || 0);
+  const m5 = Number(ma5 || 0);
+  const m10 = Number(ma10 || 0);
+  const m20 = Number(ma20 || 0);
+  const h10 = Number(high10_close || 0);
+  const vr = Number(vol_ratio_5d || 0);
+
+  let trendScore = 0.0;
+  let maTag = "均线偏弱";
+  if (m5 > 0 && m10 > 0 && m20 > 0 && c > m5 && m5 > m10 && m10 > m20) {
+    trendScore = 30.0;
+    maTag = "均线完美多头";
+  } else if (m5 > 0 && m10 > 0 && c > m5 && m5 > m10) {
+    trendScore = 24.0;
+    maTag = "均线多头";
+  } else if (m20 > 0 && c > m20) {
+    trendScore = 14.0;
+    maTag = "站上20日线";
+  }
+
+  const ma5Dev = m5 > 0 ? (c - m5) / m5 : 9.9;
+  const breakoutFull = h10 > 0 && c >= h10 && vr >= 1.25;
+  const pullbackFull = ma5Dev >= -0.01 && ma5Dev <= 0.02 && vr <= 0.90;
+  const breakoutNear = h10 > 0 && c >= h10 * 0.985 && vr >= 1.0;
+  const pullbackNear = ma5Dev >= -0.02 && ma5Dev <= 0.035 && vr <= 1.10;
+
+  let patternScore = 0.0;
+  let patternTag = "形态一般";
+  if (breakoutFull || pullbackFull) {
+    patternScore = 30.0;
+    patternTag = breakoutFull ? "放量突破" : "缩量回踩5日线";
+  } else if (breakoutNear || pullbackNear) {
+    patternScore = 18.0;
+    patternTag = breakoutNear ? "贴近突破" : "回踩接近5日线";
+  } else if (m5 > 0 && c >= m5 && ma5Dev <= 0.05) {
+    patternScore = 10.0;
+    patternTag = "站稳5日线";
+  }
+
+  let flowScore = 10.0;
+  if (main_net_inflow_yuan !== null && main_net_inflow_yuan !== undefined) {
+    const flowRatio = Number(main_net_inflow_yuan) / Math.max(Number(amount_yuan || 0), 1.0);
+    flowScore = 20.0 * clampVal((flowRatio + 0.03) / 0.09, 0.0, 1.0);
+  }
+
+  const avg5 = Number(avg5d_turnover_yuan || 0);
+  const liqBase = avg5 >= 5e8 ? 10.0 : avg5 >= 2e8 ? 8.0 : avg5 >= 1e8 ? 6.0 : avg5 >= 5e7 ? 4.0 : 0.0;
+
+  let volAct = 2.0;
+  let volTag = "缩量偏淡";
+  if (vr >= 1.1 && vr <= 2.5) {
+    volAct = 10.0;
+    volTag = "温和放量";
+  } else if (vr >= 0.85 && vr < 1.1) {
+    volAct = 7.0;
+    volTag = "量能平稳";
+  } else if (vr > 2.5 && vr <= 4.0) {
+    volAct = 6.0;
+    volTag = "显著放量";
+  } else if (vr > 4.0) {
+    volAct = 3.0;
+    volTag = "放量分歧";
+  }
+
+  const liqScore = liqBase + volAct;
+  const total = Number(clampVal(trendScore + patternScore + flowScore + liqScore, 0.0, 100.0).toFixed(1));
+  return {
+    score: total,
+    components: {
+      trend_30: Number(trendScore.toFixed(2)),
+      pattern_30: Number(patternScore.toFixed(2)),
+      fundflow_20: Number(flowScore.toFixed(2)),
+      liquidity_20: Number(liqScore.toFixed(2)),
+    },
+    tags: { ma_tag: maTag, pattern_tag: patternTag, vol_tag: volTag },
+  };
+}
+
+export function scoreEtfMidday({
+  close,
+  ma5,
+  ma10,
+  ma20,
+  high10_close,
+  vol_ratio_5d,
+  avg5d_turnover_yuan,
+  amount_yuan,
+  main_net_inflow_yuan = null,
+  microstructure = null,
+}) {
+  const ms = microstructure || {};
+  const vwapDev = ms.vwap_dev;
+  const pullback = ms.pullback_from_high;
+  const closeLoc = ms.close_loc;
+  const openPct = ms.open_pct;
+  const openRatio = ms.open_ratio;
+
+  let vwapScore = 5.0;
+  let vwapTag = "均价线暂缺";
+  if (vwapDev !== null && vwapDev !== undefined) {
+    const vd = Number(vwapDev);
+    if (vd >= 0.0 && vd <= 0.025) {
+      vwapScore = 10.0;
+      vwapTag = "站稳均价线";
+    } else if ((vd >= -0.003 && vd < 0.0) || (vd > 0.025 && vd <= 0.04)) {
+      vwapScore = 6.0;
+      vwapTag = vd < 0.0 ? "贴近均价线" : "偏离均价偏高";
+    } else if (vd > 0.04) {
+      vwapScore = 3.0;
+      vwapTag = "远离均价防回踩";
+    } else {
+      vwapScore = 0.0;
+      vwapTag = "跌破早盘均价";
+    }
+  }
+
+  let shadowScore = 5.0;
+  let shadowTag = "分时形态暂缺";
+  if (pullback !== null && pullback !== undefined && closeLoc !== null && closeLoc !== undefined) {
+    const pb = Number(pullback);
+    const cl = Number(closeLoc);
+    if (pb <= 0.01 && cl >= 0.8) {
+      shadowScore = 10.0;
+      shadowTag = "光头强承接";
+    } else if (pb <= 0.02 && cl >= 0.65) {
+      shadowScore = 7.0;
+      shadowTag = "早盘承接稳";
+    } else if (pb <= 0.025 && cl >= 0.55) {
+      shadowScore = 4.0;
+      shadowTag = "小幅上影";
+    } else {
+      shadowScore = 0.0;
+      shadowTag = "长上影回落";
+    }
+  }
+
+  let candleScore = 2.5;
+  if (openRatio !== null && openRatio !== undefined && openPct !== null && openPct !== undefined) {
+    const orv = Number(openRatio);
+    const opv = Number(openPct);
+    if (orv > 1.0 && opv <= 0.04) candleScore = 5.0;
+    else if (orv >= 1.0) candleScore = 3.0;
+    else candleScore = 0.0;
+  }
+
+  const microScore = vwapScore + shadowScore + candleScore;
+  const microTag = `${vwapTag}/${shadowTag}`;
+
+  const c = Number(close || 0);
+  const m5 = Number(ma5 || 0);
+  const m10 = Number(ma10 || 0);
+  const m20 = Number(ma20 || 0);
+  const h10 = Number(high10_close || 0);
+  const vr = Number(vol_ratio_5d || 0);
+
+  let trendScore = 0.0;
+  let maTag = "均线偏弱";
+  if (m5 > 0 && m10 > 0 && m20 > 0 && c > m5 && m5 > m10 && m10 > m20) {
+    trendScore = 25.0;
+    maTag = "均线完美多头";
+  } else if (m5 > 0 && m10 > 0 && c > m5 && m5 > m10) {
+    trendScore = 20.0;
+    maTag = "均线多头";
+  } else if (m20 > 0 && c > m20) {
+    trendScore = 12.0;
+    maTag = "站上20日线";
+  }
+
+  const ma5Dev = m5 > 0 ? (c - m5) / m5 : 9.9;
+  const breakoutFull = h10 > 0 && c >= h10 && vr >= 1.25;
+  const pullbackFull = ma5Dev >= -0.01 && ma5Dev <= 0.02 && vr <= 0.90;
+  const breakoutNear = h10 > 0 && c >= h10 * 0.985 && vr >= 1.0;
+  const pullbackNear = ma5Dev >= -0.02 && ma5Dev <= 0.035 && vr <= 1.10;
+
+  let patternScore = 0.0;
+  let patternTag = "形态一般";
+  if (breakoutFull || pullbackFull) {
+    patternScore = 20.0;
+    patternTag = breakoutFull ? "放量突破" : "缩量回踩5日线";
+  } else if (breakoutNear || pullbackNear) {
+    patternScore = 12.0;
+    patternTag = breakoutNear ? "贴近突破" : "回踩接近5日线";
+  } else if (m5 > 0 && c >= m5 && ma5Dev <= 0.05) {
+    patternScore = 6.0;
+    patternTag = "站稳5日线";
+  }
+
+  let flowScore = 7.5;
+  if (main_net_inflow_yuan !== null && main_net_inflow_yuan !== undefined) {
+    const flowRatio = Number(main_net_inflow_yuan) / Math.max(Number(amount_yuan || 0), 1.0);
+    flowScore = 15.0 * clampVal((flowRatio + 0.03) / 0.09, 0.0, 1.0);
+  }
+
+  const avg5 = Number(avg5d_turnover_yuan || 0);
+  const liqBase = avg5 >= 5e8 ? 7.5 : avg5 >= 2e8 ? 6.0 : avg5 >= 1e8 ? 4.5 : avg5 >= 5e7 ? 3.0 : 0.0;
+
+  let volAct = 1.5;
+  let volTag = "缩量偏淡";
+  if (vr >= 1.1 && vr <= 2.5) {
+    volAct = 7.5;
+    volTag = "温和放量";
+  } else if (vr >= 0.85 && vr < 1.1) {
+    volAct = 5.5;
+    volTag = "量能平稳";
+  } else if (vr > 2.5 && vr <= 4.0) {
+    volAct = 4.5;
+    volTag = "显著放量";
+  } else if (vr > 4.0) {
+    volAct = 2.5;
+    volTag = "放量分歧";
+  }
+
+  const liqScore = liqBase + volAct;
+  const total = Number(clampVal(microScore + trendScore + patternScore + flowScore + liqScore, 0.0, 100.0).toFixed(1));
+  return {
+    score: total,
+    components: {
+      micro_25: Number(microScore.toFixed(2)),
+      trend_25: Number(trendScore.toFixed(2)),
+      pattern_20: Number(patternScore.toFixed(2)),
+      fundflow_15: Number(flowScore.toFixed(2)),
+      liquidity_15: Number(liqScore.toFixed(2)),
+    },
+    tags: { ma_tag: maTag, pattern_tag: patternTag, micro_tag: microTag, vol_tag: volTag },
+  };
+}
+
 export function checkMiddayMicrostructureVetoes(cand, microstructure, strategyCfg = {}) {
   const mCfg = strategyCfg?.midday || {};
   const minPct = Number(mCfg.min_pct_chg ?? 1.5);
@@ -2192,7 +2472,7 @@ export function checkMiddayMicrostructureVetoes(cand, microstructure, strategyCf
   return reasons;
 }
 
-function computeStockTechnicalsFromBars(bars, { targetDate, livePrice, estTurnoverYuan }) {
+function computeStockTechnicalsFromBars(bars, { targetDate, livePrice, estTurnoverYuan, priceDecimals = 2 }) {
   const clean = (Array.isArray(bars) ? bars : []).filter(b => b && Number(b.close) > 0);
   let prior = targetDate ? clean.filter(b => String(b.date || "") < targetDate) : clean.slice();
   if (prior.length < 20 && clean.length >= 21) {
@@ -2200,13 +2480,14 @@ function computeStockTechnicalsFromBars(bars, { targetDate, livePrice, estTurnov
   }
   if (prior.length < 20) return null;
 
+  const dec = Number.isInteger(priceDecimals) && priceDecimals >= 2 && priceDecimals <= 4 ? priceDecimals : 2;
   const prev5 = prior.slice(-5);
   const prev5AvgTurnover = prev5.reduce((s, b) => s + Number(b.amount_yuan || 0), 0) / prev5.length;
   const high10Close = Math.max(...prior.slice(-10).map(b => Number(b.close)));
   const closes = [...prior.map(b => Number(b.close)), Number(livePrice)];
-  const ma5 = roundHalfUp(closes.slice(-5).reduce((a, b) => a + b, 0) / 5.0, 2);
-  const ma10 = roundHalfUp(closes.slice(-10).reduce((a, b) => a + b, 0) / 10.0, 2);
-  const ma20 = roundHalfUp(closes.slice(-20).reduce((a, b) => a + b, 0) / 20.0, 2);
+  const ma5 = roundHalfUp(closes.slice(-5).reduce((a, b) => a + b, 0) / 5.0, dec);
+  const ma10 = roundHalfUp(closes.slice(-10).reduce((a, b) => a + b, 0) / 10.0, dec);
+  const ma20 = roundHalfUp(closes.slice(-20).reduce((a, b) => a + b, 0) / 20.0, dec);
   const volRatio5d = prev5AvgTurnover > 0 ? roundHalfUp(estTurnoverYuan / prev5AvgTurnover, 2) : 0.0;
 
   // 14-day ATR% (informational rhythm hint)
@@ -2233,7 +2514,7 @@ function computeStockTechnicalsFromBars(bars, { targetDate, livePrice, estTurnov
     ma5,
     ma10,
     ma20,
-    high10: roundHalfUp(high10Close, 2),
+    high10: roundHalfUp(high10Close, dec),
     prev5AvgTurnoverYuan: roundHalfUp(prev5AvgTurnover, 2),
     volRatio5d,
     barCount: clean.length,
@@ -2244,9 +2525,10 @@ function computeStockTechnicalsFromBars(bars, { targetDate, livePrice, estTurnov
 }
 
 /**
- * Run exact live-model quant diagnosis on any single A-share stock.
- * 100% shares scoring, risk rules, regime gates, stop/trailing levels, and position sizing with live trading.
- * Implements fail-closed data integrity (missing risk/kline data blocks buy verdict).
+ * Run exact live-model quant diagnosis on any single A-share stock or on-exchange ETF.
+ * Stocks 100% share scoring, risk rules, regime gates, stop/trailing levels, and position sizing with live trading;
+ * on-exchange ETFs automatically switch to the dedicated ETF quant rules (3-decimal ticks, zero stamp duty, 50M liquidity).
+ * Implements fail-closed data integrity (missing critical data blocks buy verdict).
  */
 export function diagnoseSingleStock({
   stockData,
@@ -2262,11 +2544,17 @@ export function diagnoseSingleStock({
   const strat = { ...DEFAULT_STRATEGY_CFG, ...(strategyDefaults || {}) };
   const code = String(stockData?.code || "").trim().slice(-6);
   const name = String(stockData?.name || code);
-  const price = roundHalfUp(Number(stockData?.price || 0), 2);
-  const prevClose = roundHalfUp(Number(stockData?.prev_close || price), 2);
-  const openP = roundHalfUp(Number(stockData?.open || price), 2);
-  const highP = roundHalfUp(Number(stockData?.high || price), 2);
-  const lowP = roundHalfUp(Number(stockData?.low || price), 2);
+  const isEtf = isEtfCode(code);
+  const assetType = isEtf ? "etf" : "stock";
+  const cashOrBondEtf = isEtf && isCashOrBondEtf(code, name);
+  const priceDecimals = isEtf ? 3 : 2;
+  const fmtPx = v => Number(v || 0).toFixed(priceDecimals);
+
+  const price = roundHalfUp(Number(stockData?.price || 0), priceDecimals);
+  const prevClose = roundHalfUp(Number(stockData?.prev_close || price), priceDecimals);
+  const openP = roundHalfUp(Number(stockData?.open || price), priceDecimals);
+  const highP = roundHalfUp(Number(stockData?.high || price), priceDecimals);
+  const lowP = roundHalfUp(Number(stockData?.low || price), priceDecimals);
   const pctChg =
     stockData?.pct_chg !== null && stockData?.pct_chg !== undefined
       ? roundHalfUp(Number(stockData.pct_chg), 2)
@@ -2293,19 +2581,22 @@ export function diagnoseSingleStock({
   };
   checkSource("quote", "实时行情");
   checkSource("kline", "日K线");
-  checkSource("riskAnn", "近30天公告排雷");
-  checkSource("riskUnlock", "解禁排雷");
-  checkSource("riskPreloss", "业绩预亏排雷");
+  if (!isEtf) {
+    checkSource("riskAnn", "近30天公告排雷");
+    checkSource("riskUnlock", "解禁排雷");
+    checkSource("riskPreloss", "业绩预亏排雷");
+  }
 
   const tech = computeStockTechnicalsFromBars(stockData?.bars || [], {
     targetDate,
     livePrice: price,
     estTurnoverYuan,
+    priceDecimals,
   });
 
   // 1. Hard Red-Line Checks (一票否决)
   const mainBoardOk = isMainBoardStock(code);
-  const stFlag = isStName(name);
+  const stFlag = !isEtf && isStName(name);
   const suspended = Boolean(stockData?.suspended) || price <= 0;
   let listedOk = false;
   let listedDetail = "";
@@ -2324,57 +2615,92 @@ export function diagnoseSingleStock({
   }
 
   const avg5dYuan = tech?.prev5AvgTurnoverYuan ?? 0;
-  const liqOk = tech !== null && avg5dYuan >= 1e8;
-  const trOk = estTurnoverRate >= 1.5;
+  const liqThresholdYuan = isEtf ? 5e7 : 1e8;
+  const liqOk = tech !== null && avg5dYuan >= liqThresholdYuan;
+  const trOk = isEtf ? true : estTurnoverRate >= 1.5;
 
   const riskMissing =
-    (ds.riskAnn && ds.riskAnn.ok === false) ||
-    (ds.riskUnlock && ds.riskUnlock.ok === false) ||
-    (ds.riskPreloss && ds.riskPreloss.ok === false);
+    !isEtf &&
+    ((ds.riskAnn && ds.riskAnn.ok === false) ||
+      (ds.riskUnlock && ds.riskUnlock.ok === false) ||
+      (ds.riskPreloss && ds.riskPreloss.ok === false));
   const riskObj = stockData?.risk || { passed: false, reasons: ["排雷数据缺失"] };
-  const riskPassed = !riskMissing && Boolean(riskObj.passed);
+  const riskPassed = isEtf ? true : !riskMissing && Boolean(riskObj.passed);
 
-  const hardChecks = [
-    {
-      label: "沪深主板校验",
-      status: mainBoardOk ? "pass" : "fail",
-      detail: mainBoardOk ? "60/00 沪深主板合规" : `非沪深主板（${code.slice(0, 2)}开头），本模型红线禁止买入`,
-    },
-    {
-      label: "ST 与停牌校验",
-      status: !stFlag && !suspended ? "pass" : "fail",
-      detail: stFlag ? "ST / 退市警示标的，直接剔除" : suspended ? "停牌或无有效成交价" : "正常交易，非ST",
-    },
-    {
-      label: "上市满 60 交易日",
-      status: ds.kline?.ok === false ? "missing" : listedOk ? "pass" : "fail",
-      detail: ds.kline?.ok === false ? "日K线拉取失败，无法核验上市天数" : listedDetail,
-    },
-    {
-      label: "流动性（近5日均额≥1亿）",
-      status: ds.kline?.ok === false || tech === null ? "missing" : liqOk ? "pass" : "fail",
-      detail:
-        ds.kline?.ok === false || tech === null
-          ? "日K线不足20日，无法计算近5日均额"
-          : `近5日均额 ${(avg5dYuan / 1e8).toFixed(2)} 亿元`,
-    },
-    {
-      label: "换手率（折算≥1.5%）",
-      status: trOk ? "pass" : "fail",
-      detail: `折算全天换手 ${estTurnoverRate.toFixed(2)}%`,
-    },
-    {
-      label: "三合一排雷（公告/解禁/预亏）",
-      status: riskMissing ? "missing" : riskPassed ? "pass" : "fail",
-      detail: riskMissing
-        ? `排雷接口部分失败（${missingDataLabels.filter(x => x.includes("排雷")).join("、")}），按 fail-closed 拦截`
-        : riskPassed
-        ? "近30天无减持/立案/退市公告，未来30天无大额解禁，最新业绩无预亏"
-        : (riskObj.reasons || ["触发排雷规则"]).join("；"),
-    },
-  ];
+  const hardChecks = isEtf
+    ? [
+        {
+          label: "ETF 品种校验",
+          status: cashOrBondEtf ? "fail" : "pass",
+          detail: cashOrBondEtf
+            ? "货币/债券类 ETF 属现金或固收管理工具，不适用短线波段趋势模型"
+            : `${code.startsWith("15") ? "深市" : "沪市"}场内 ETF（普通 A 股账户可买 · 免印花税 · 3位小数报价）`,
+        },
+        {
+          label: "停牌校验",
+          status: !suspended ? "pass" : "fail",
+          detail: suspended ? "停牌或无有效成交价" : "正常交易",
+        },
+        {
+          label: "上市满 60 交易日",
+          status: ds.kline?.ok === false ? "missing" : listedOk ? "pass" : "fail",
+          detail: ds.kline?.ok === false ? "日K线拉取失败，无法核验上市天数" : listedDetail,
+        },
+        {
+          label: "流动性（近5日均额≥5000万）",
+          status: ds.kline?.ok === false || tech === null ? "missing" : liqOk ? "pass" : "fail",
+          detail:
+            ds.kline?.ok === false || tech === null
+              ? "日K线不足20日，无法计算近5日均额"
+              : `近5日日均成交 ${(avg5dYuan / 1e8).toFixed(2)} 亿元（免受个股低换手误杀）`,
+        },
+        {
+          label: "免公司公告雷",
+          status: "pass",
+          detail: "场内指数基金无 ST、大股东减持、限售解禁与业绩预亏风险",
+        },
+      ]
+    : [
+        {
+          label: "沪深主板校验",
+          status: mainBoardOk ? "pass" : "fail",
+          detail: mainBoardOk ? "60/00 沪深主板合规" : `非沪深主板（${code.slice(0, 2)}开头），本模型红线禁止买入`,
+        },
+        {
+          label: "ST 与停牌校验",
+          status: !stFlag && !suspended ? "pass" : "fail",
+          detail: stFlag ? "ST / 退市警示标的，直接剔除" : suspended ? "停牌或无有效成交价" : "正常交易，非ST",
+        },
+        {
+          label: "上市满 60 交易日",
+          status: ds.kline?.ok === false ? "missing" : listedOk ? "pass" : "fail",
+          detail: ds.kline?.ok === false ? "日K线拉取失败，无法核验上市天数" : listedDetail,
+        },
+        {
+          label: "流动性（近5日均额≥1亿）",
+          status: ds.kline?.ok === false || tech === null ? "missing" : liqOk ? "pass" : "fail",
+          detail:
+            ds.kline?.ok === false || tech === null
+              ? "日K线不足20日，无法计算近5日均额"
+              : `近5日均额 ${(avg5dYuan / 1e8).toFixed(2)} 亿元`,
+        },
+        {
+          label: "换手率（折算≥1.5%）",
+          status: trOk ? "pass" : "fail",
+          detail: `折算全天换手 ${estTurnoverRate.toFixed(2)}%`,
+        },
+        {
+          label: "三合一排雷（公告/解禁/预亏）",
+          status: riskMissing ? "missing" : riskPassed ? "pass" : "fail",
+          detail: riskMissing
+            ? `排雷接口部分失败（${missingDataLabels.filter(x => x.includes("排雷")).join("、")}），按 fail-closed 拦截`
+            : riskPassed
+            ? "近30天无减持/立案/退市公告，未来30天无大额解禁，最新业绩无预亏"
+            : (riskObj.reasons || ["触发排雷规则"]).join("；"),
+        },
+      ];
 
-  // 2. Microstructure & Scoring (exact parity with Python 5-dim / midday 6-dim)
+  // 2. Microstructure & Scoring (exact parity with Python stock 5/6-dim and ETF close/midday)
   const micro = computeIntradayMicrostructure({
     price,
     prev_close: prevClose,
@@ -2386,13 +2712,13 @@ export function diagnoseSingleStock({
   });
   const board = stockData?.board || {
     board_code: "",
-    board_name: stockData?.industry_name || "未知板块",
-    stage: "非当前主线前排",
-    in_live_pool: false,
+    board_name: isEtf ? (cashOrBondEtf ? "现金/固收ETF" : code.startsWith("15") ? "深市场内ETF" : "沪市场内ETF") : stockData?.industry_name || "未知板块",
+    stage: isEtf ? "ETF专属口径" : "非当前主线前排",
+    in_live_pool: isEtf,
     main_rank: 99,
   };
   const lhbNetYi =
-    stockData?.lhb && stockData.lhb.net_buy_yi !== null && stockData.lhb.net_buy_yi !== undefined
+    !isEtf && stockData?.lhb && stockData.lhb.net_buy_yi !== null && stockData.lhb.net_buy_yi !== undefined
       ? Number(stockData.lhb.net_buy_yi)
       : null;
   const mainFlowYuan =
@@ -2400,25 +2726,55 @@ export function diagnoseSingleStock({
       ? Number(stockData.main_net_inflow_yuan)
       : null;
 
-  let scoreRes = { score: 0, components: {}, tags: { ma_tag: "样本不足", pattern_tag: "样本不足", micro_tag: "" } };
+  let scoreRes = { score: 0, components: {}, tags: { ma_tag: "样本不足", pattern_tag: "样本不足", micro_tag: "", vol_tag: "" } };
   if (tech !== null && price > 0) {
-    const commonInp = {
-      close: price,
-      ma5: tech.ma5,
-      ma10: tech.ma10,
-      ma20: tech.ma20,
-      high10_close: tech.high10,
-      vol_ratio_5d: tech.volRatio5d,
-      est_turnover_rate_pct: estTurnoverRate,
-      amount_yuan: amountYuan > 0 ? amountYuan : estTurnoverYuan,
-      main_net_inflow_yuan: mainFlowYuan,
-      board_main_rank: Number(board.main_rank || 99),
-      lhb_net_buy_yi: lhbNetYi,
-    };
-    scoreRes = isMidday ? scoreStockMidday6Dim({ ...commonInp, microstructure: micro }) : scoreStock5Dim(commonInp);
+    if (isEtf) {
+      const etfInp = {
+        close: price,
+        ma5: tech.ma5,
+        ma10: tech.ma10,
+        ma20: tech.ma20,
+        high10_close: tech.high10,
+        vol_ratio_5d: tech.volRatio5d,
+        avg5d_turnover_yuan: avg5dYuan,
+        amount_yuan: amountYuan > 0 ? amountYuan : estTurnoverYuan,
+        main_net_inflow_yuan: mainFlowYuan,
+      };
+      scoreRes = isMidday ? scoreEtfMidday({ ...etfInp, microstructure: micro }) : scoreEtfClose(etfInp);
+    } else {
+      const commonInp = {
+        close: price,
+        ma5: tech.ma5,
+        ma10: tech.ma10,
+        ma20: tech.ma20,
+        high10_close: tech.high10,
+        vol_ratio_5d: tech.volRatio5d,
+        est_turnover_rate_pct: estTurnoverRate,
+        amount_yuan: amountYuan > 0 ? amountYuan : estTurnoverYuan,
+        main_net_inflow_yuan: mainFlowYuan,
+        board_main_rank: Number(board.main_rank || 99),
+        lhb_net_buy_yi: lhbNetYi,
+      };
+      scoreRes = isMidday ? scoreStockMidday6Dim({ ...commonInp, microstructure: micro }) : scoreStock5Dim(commonInp);
+    }
   }
   const scoreThreshold = isMidday ? 76 : 72;
-  const scoreBreakdown = isMidday
+  const scoreBreakdown = isEtf
+    ? isMidday
+      ? [
+          { label: "早盘分时防骗炮", value: scoreRes.components.micro_25 ?? 0, max: 25, note: scoreRes.tags.micro_tag || "--" },
+          { label: "趋势与均线结构", value: scoreRes.components.trend_25 ?? 0, max: 25, note: scoreRes.tags.ma_tag || "--" },
+          { label: "量价突破与回踩", value: scoreRes.components.pattern_20 ?? 0, max: 20, note: scoreRes.tags.pattern_tag || "--" },
+          { label: "主力资金净流入", value: scoreRes.components.fundflow_15 ?? 0, max: 15, note: mainFlowYuan !== null ? `${mainFlowYuan >= 0 ? "+" : ""}${(mainFlowYuan / 1e8).toFixed(2)}亿` : "中性计分" },
+          { label: "成交活跃与流动性", value: scoreRes.components.liquidity_15 ?? 0, max: 15, note: `均额${(avg5dYuan / 1e8).toFixed(1)}亿 · ${scoreRes.tags.vol_tag || "--"}` },
+        ]
+      : [
+          { label: "趋势与均线结构", value: scoreRes.components.trend_30 ?? 0, max: 30, note: scoreRes.tags.ma_tag || "--" },
+          { label: "量价突破与回踩", value: scoreRes.components.pattern_30 ?? 0, max: 30, note: scoreRes.tags.pattern_tag || "--" },
+          { label: "主力资金净流入", value: scoreRes.components.fundflow_20 ?? 0, max: 20, note: mainFlowYuan !== null ? `${mainFlowYuan >= 0 ? "+" : ""}${(mainFlowYuan / 1e8).toFixed(2)}亿` : "中性计分" },
+          { label: "成交活跃与流动性", value: scoreRes.components.liquidity_20 ?? 0, max: 20, note: `均额${(avg5dYuan / 1e8).toFixed(1)}亿 · ${scoreRes.tags.vol_tag || "--"}` },
+        ]
+    : isMidday
     ? [
         { label: "早盘分时防骗炮", value: scoreRes.components.micro_25 ?? 0, max: 25, note: scoreRes.tags.micro_tag || "--" },
         { label: "趋势与量能形态", value: scoreRes.components.trend_vol_20 ?? 0, max: 20, note: `${scoreRes.tags.ma_tag}/${scoreRes.tags.pattern_tag}` },
@@ -2443,12 +2799,31 @@ export function diagnoseSingleStock({
     ma5: tech?.ma5 || 0,
     strategyCfg: strat,
     tradeDate: targetDate,
+    name,
+    limitUpOverride: Number(stockData?.limit_up || 0),
+    limitDownOverride: Number(stockData?.limit_down || 0),
   });
+  const inferredLimitPct =
+    prevClose > 0 && rawLevels.limitUp > prevClose
+      ? Math.round(((rawLevels.limitUp - prevClose) / prevClose) * 100) >= 25
+        ? 30
+        : Math.round(((rawLevels.limitUp - prevClose) / prevClose) * 100) >= 15
+        ? 20
+        : 10
+      : isEtf
+      ? isEtf20Pct(code, name)
+        ? 20
+        : 10
+      : code.startsWith("30") || code.startsWith("68")
+      ? 20
+      : code.startsWith("4") || code.startsWith("8") || code.startsWith("92")
+      ? 30
+      : 10;
   const headroom =
     prevClose > 0 && rawLevels.limitUp > 0 ? roundHalfUp((rawLevels.limitUp - price) / prevClose, 4) : 0;
   const abandonRule = isMidday
-    ? `13:00午后开盘突破追高上限(${rawLevels.maxBuyPrice.toFixed(2)}) / 封死涨停(${rawLevels.limitUp.toFixed(2)})则放弃`
-    : `14:50前突破追高上限(${rawLevels.maxBuyPrice.toFixed(2)}) / 封死涨停(${rawLevels.limitUp.toFixed(2)}) / 尾盘收盘跌破5日线(${(tech?.ma5 || 0).toFixed(2)})则放弃`;
+    ? `13:00午后开盘突破追高上限(${fmtPx(rawLevels.maxBuyPrice)}) / 封死涨停(${fmtPx(rawLevels.limitUp)})则放弃`
+    : `14:50前突破追高上限(${fmtPx(rawLevels.maxBuyPrice)}) / 封死涨停(${fmtPx(rawLevels.limitUp)}) / 尾盘收盘跌破5日线(${fmtPx(tech?.ma5 || 0)})则放弃`;
   const levels = {
     ref_price: price,
     limit_down: rawLevels.limitDown,
@@ -2461,7 +2836,7 @@ export function diagnoseSingleStock({
     abandon_rule: abandonRule,
   };
 
-  // 4. Live Model Gate Checks (大盘 + 板块 + 打分 + 涨停空间/午盘微结构)
+  // 4. Live Model Gate Checks (大盘 + 板块[个股] + 打分 + 涨停空间/午盘微结构)
   const regime = marketContext?.marketRegime || null;
   const hasRegime = Boolean(regime && regime.regime);
   const regimeOk = hasRegime && regime.regime === "attack";
@@ -2499,7 +2874,7 @@ export function diagnoseSingleStock({
     }
   }
 
-  const boardAttackOk = Boolean(board.in_live_pool) && ATTACK_STAGES.has(String(board.stage || ""));
+  const boardAttackOk = isEtf ? true : Boolean(board.in_live_pool) && ATTACK_STAGES.has(String(board.stage || ""));
   const scoreOk = tech !== null && scoreRes.score >= scoreThreshold;
   const headroomOk = levels.headroom_to_limit >= 0.02 - 1e-9;
   const middayVetoes = isMidday ? checkMiddayMicrostructureVetoes({ pct_chg: pctChg }, micro, strat) : [];
@@ -2512,15 +2887,19 @@ export function diagnoseSingleStock({
       status: sentOk ? "pass" : "fail",
       detail: sentOk ? `大盘情绪 ${Math.round(sentScore)} 分，满足开仓环境` : sentIssues.join("；"),
     },
+    ...(isEtf
+      ? []
+      : [
+          {
+            label: "所属板块主线阶段",
+            status: boardAttackOk ? "pass" : "fail",
+            detail: boardAttackOk
+              ? `${board.board_name}（${board.stage}）· 主板第${board.main_rank}名`
+              : `${board.board_name}（${board.stage || "非当前主线前排"}），不在今日前排主线进攻池，按实盘策略不开仓`,
+          },
+        ]),
     {
-      label: "所属板块主线阶段",
-      status: boardAttackOk ? "pass" : "fail",
-      detail: boardAttackOk
-        ? `${board.board_name}（${board.stage}）· 主板第${board.main_rank}名`
-        : `${board.board_name}（${board.stage || "非当前主线前排"}），不在今日前排主线进攻池，按实盘策略不开仓`,
-    },
-    {
-      label: `量化打分（≥${scoreThreshold}分）`,
+      label: isEtf ? `ETF 量化打分（≥${scoreThreshold}分）` : `量化打分（≥${scoreThreshold}分）`,
       status: scoreOk ? "pass" : "fail",
       detail: `当前 ${scoreRes.score.toFixed(1)} 分（${scoreRes.tags.ma_tag} / ${scoreRes.tags.pattern_tag}${scoreRes.tags.micro_tag ? ` / ${scoreRes.tags.micro_tag}` : ""}）`,
     },
@@ -2528,7 +2907,7 @@ export function diagnoseSingleStock({
       label: isMidday ? "涨停空间与早盘防骗炮" : "距涨停安全空间（≥2%）",
       status: microOk ? "pass" : "fail",
       detail: microOk
-        ? `距涨停空间 ${(levels.headroom_to_limit * 100).toFixed(1)}%${isMidday ? "，早盘微结构无骗炮信号" : ""}`
+        ? `距涨停空间 ${(levels.headroom_to_limit * 100).toFixed(1)}%${isEtf ? `（±${inferredLimitPct}%涨跌停）` : ""}${isMidday ? "，早盘微结构无骗炮信号" : ""}`
         : [
             !headroomOk ? `距涨停空间仅 ${(levels.headroom_to_limit * 100).toFixed(1)}% 不足 2%` : "",
             ...middayVetoes,
@@ -2544,10 +2923,10 @@ export function diagnoseSingleStock({
     warningHints.push({
       label: "云端大盘节点待同步",
       status: "warn",
-      detail: `个股实时行情已更新至 ${rawQuoteDate}，云端大盘情绪与板块仍为 ${marketTargetDate} 上一节点，待下一交易节点刷新`,
+      detail: `实时行情已更新至 ${rawQuoteDate}，云端大盘情绪与板块仍为 ${marketTargetDate} 上一节点，待下一交易节点刷新`,
     });
   }
-  if (ds.board && ds.board.ok === false) {
+  if (!isEtf && ds.board && ds.board.ok === false) {
     warningHints.push({
       label: "板块信息拉取降级",
       status: "warn",
@@ -2558,7 +2937,7 @@ export function diagnoseSingleStock({
     warningHints.push({
       label: "5日乖离偏高",
       status: "warn",
-      detail: `BIAS5 +${tech.bias5Pct.toFixed(1)}% 偏离5日线较远，盘中严守追高上限 ${levels.max_buy_price.toFixed(2)}`,
+      detail: `BIAS5 +${tech.bias5Pct.toFixed(1)}% 偏离5日线较远，盘中严守追高上限 ${fmtPx(levels.max_buy_price)}`,
     });
   }
   if (tech?.bias10Pct !== null && tech?.bias10Pct !== undefined && tech.bias10Pct > 15.0) {
@@ -2578,7 +2957,7 @@ export function diagnoseSingleStock({
   }
   if (tech?.atr14Pct !== null && tech?.atr14Pct !== undefined && tech.atr14Pct >= 4.5) {
     warningHints.push({
-      label: "股性波动较宽",
+      label: isEtf ? "ETF 波动较宽" : "股性波动较宽",
       status: "warn",
       detail: `近14日日均波幅(ATR) ${tech.atr14Pct.toFixed(1)}%，盘中振幅较大请设好条件单`,
     });
@@ -2586,6 +2965,9 @@ export function diagnoseSingleStock({
 
   // 6. Personal Account Sizing & Existing Holding Exit Checkup
   const hasAccount = Boolean(localAccount && localAccount.initialCapital > 0);
+  const sizingAccountCfg = isEtf
+    ? { ...accountCfg, fees: buildEtfFeesCfg(accountCfg.fees) }
+    : accountCfg;
   let sizing = { hasAccount: false, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: "在顶部填写你的本金后自动计算可买几百股" };
   let holdingCheck = null;
 
@@ -2602,8 +2984,11 @@ export function diagnoseSingleStock({
       const pShares = Number(po.shares || 0);
       const pRef = Number(po.refPrice || 0);
       if (pShares > 0 && pRef > 0) {
-        const g = roundHalfUp(roundHalfUp(pRef * (1 + slip), 2) * pShares, 2);
-        reservedCash += g + calcBuyFee(g, feesCfg).total;
+        const poIsEtf = isEtfCode(po.code);
+        const poDec = poIsEtf ? 3 : 2;
+        const poFees = poIsEtf ? buildEtfFeesCfg(feesCfg) : feesCfg;
+        const g = roundHalfUp(roundHalfUp(pRef * (1 + slip), poDec) * pShares, 2);
+        reservedCash += g + calcBuyFee(g, poFees).total;
       }
     }
 
@@ -2632,22 +3017,24 @@ export function diagnoseSingleStock({
       };
       if (sl > 0 && price <= sl) {
         const cls = classifyStopExit(stage, { isGapOpen: false });
-        sellTriggers.push(`${cls.reason}（现价 ${price.toFixed(2)} <= 触发线 ${sl.toFixed(2)}）`);
+        sellTriggers.push(`${cls.reason}（现价 ${fmtPx(price)} <= 触发线 ${fmtPx(sl)}）`);
       }
       if (tp > 0 && price >= tp) {
-        sellTriggers.push(`达到止盈价（${price.toFixed(2)} >= ${tp.toFixed(2)}）`);
+        sellTriggers.push(`达到止盈价（${fmtPx(price)} >= ${fmtPx(tp)}）`);
       }
       if (!isMidday && tech && tech.ma10 > 0 && price < tech.ma10) {
-        sellTriggers.push(`现价 ${price.toFixed(2)} 低于 10 日线 ${tech.ma10.toFixed(2)}（若收盘未收回将触发趋势离场）`);
+        sellTriggers.push(`现价 ${fmtPx(price)} 低于 10 日线 ${fmtPx(tech.ma10)}（若收盘未收回将触发趋势离场）`);
       }
-      const trackedBoardInfo = heldPos.boardCode && marketContext?.boardsByCode ? marketContext.boardsByCode[heldPos.boardCode] : null;
-      const boardRetreat = board.stage === "退潮" || trackedBoardInfo?.stage === "退潮";
-      const boardOutTop20 = Boolean(trackedBoardInfo && trackedBoardInfo.in_top20 === false && Number(trackedBoardInfo.excess_pct) < -0.5);
-      if ((boardRetreat || boardOutTop20) && (!isMidday || isMiddayRetreatSellConfirmed(liveQuoteForRetreat))) {
-        if (boardRetreat) {
-          sellTriggers.push(`所属板块 ${trackedBoardInfo?.board_name || board.board_name} 转入退潮${isMidday ? "且个股走弱" : ""}`);
-        } else {
-          sellTriggers.push(`所属板块 ${trackedBoardInfo.board_name} 跌出前20且跑输大盘${Number(trackedBoardInfo.excess_pct).toFixed(1)}%`);
+      if (!isEtf) {
+        const trackedBoardInfo = heldPos.boardCode && marketContext?.boardsByCode ? marketContext.boardsByCode[heldPos.boardCode] : null;
+        const boardRetreat = board.stage === "退潮" || trackedBoardInfo?.stage === "退潮";
+        const boardOutTop20 = Boolean(trackedBoardInfo && trackedBoardInfo.in_top20 === false && Number(trackedBoardInfo.excess_pct) < -0.5);
+        if ((boardRetreat || boardOutTop20) && (!isMidday || isMiddayRetreatSellConfirmed(liveQuoteForRetreat))) {
+          if (boardRetreat) {
+            sellTriggers.push(`所属板块 ${trackedBoardInfo?.board_name || board.board_name} 转入退潮${isMidday ? "且个股走弱" : ""}`);
+          } else {
+            sellTriggers.push(`所属板块 ${trackedBoardInfo.board_name} 跌出前20且跑输大盘${Number(trackedBoardInfo.excess_pct).toFixed(1)}%`);
+          }
         }
       }
       holdingCheck = {
@@ -2680,13 +3067,13 @@ export function diagnoseSingleStock({
       ...positions.map(p => p.boardCode).filter(Boolean),
       ...sameDayPendingBuys.map(o => o.boardCode).filter(Boolean),
     ]);
-    const sameBoard = Boolean(board.board_code) && occupiedBoards.has(board.board_code);
+    const sameBoard = !isEtf && Boolean(board.board_code) && occupiedBoards.has(board.board_code);
     const remainingCash = roundHalfUp(Math.max(0, Number(localAccount.cash || 0) - reservedCash), 2);
 
     if (heldPos) {
-      sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: "你当前已持有该股，不重复开新仓" };
+      sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: `你当前已持有该${isEtf ? " ETF" : "股"}，不重复开新仓` };
     } else if (pendingBuyCodes.has(code)) {
-      sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: "今日已挂单该股，不重复开新仓" };
+      sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: `今日已挂单该${isEtf ? " ETF" : "股"}，不重复开新仓` };
     } else if (sameBoard) {
       sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: `同板块（${board.board_name}）已有持仓或今日买单，防单一主线过度集中` };
     } else if (localAccount.buyPaused) {
@@ -2705,7 +3092,8 @@ export function diagnoseSingleStock({
         remainingCash,
         remainingSlots: slotsLeft,
         totalEquity: liveEquity,
-        accountCfg,
+        accountCfg: sizingAccountCfg,
+        priceDecimals,
       });
       sizing = { hasAccount: true, ...sz };
     }
@@ -2722,7 +3110,12 @@ export function diagnoseSingleStock({
   let verdictSummary = "";
   let canBuy = false;
 
-  if (hardFailed.length > 0) {
+  if (cashOrBondEtf) {
+    verdictCode = "ETF_NON_EQUITY";
+    verdictLabel = "现金/固收 ETF · 不套波段模型";
+    verdictTone = "warn";
+    verdictSummary = "该标的属货币/债券类 ETF，日常波动极小，主要作闲钱管理或稳健配置，不套用短线波段打分与买点判断。";
+  } else if (hardFailed.length > 0) {
     verdictCode = "BLOCKED_REDLINE";
     verdictLabel = "硬红线否决 · 禁止买入";
     verdictTone = "down";
@@ -2737,22 +3130,28 @@ export function diagnoseSingleStock({
     verdictLabel = "暂不满足开仓 · 先观望";
     verdictTone = "warn";
     const unmet = gateChecks.slice(2).filter(c => c.status !== "pass").map(c => c.label);
-    verdictSummary = `个股通过硬红线与排雷，但尚未满足：${unmet.join("、")}。`;
+    verdictSummary = isEtf
+      ? `该 ETF 通过流动性与上市红线，但尚未满足：${unmet.join("、")}。`
+      : `个股通过硬红线与排雷，但尚未满足：${unmet.join("、")}。`;
   } else if (!marketGatesPass) {
     verdictCode = "MARKET_BLOCKED";
-    verdictLabel = "个股达标 · 但大盘未开门";
+    verdictLabel = isEtf ? "ETF 达标 · 但大盘未开门" : "个股达标 · 但大盘未开门";
     verdictTone = "warn";
-    verdictSummary = `个股得分 ${scoreRes.score.toFixed(1)} 且属主线进攻板块，但当前大盘环境不支持开仓，管住手先放观察池。`;
+    verdictSummary = isEtf
+      ? `ETF 专属打分 ${scoreRes.score.toFixed(1)} 达标，但当前大盘环境不支持开仓，管住手先放观察池。`
+      : `个股得分 ${scoreRes.score.toFixed(1)} 且属主线进攻板块，但当前大盘环境不支持开仓，管住手先放观察池。`;
   } else if (hasAccount && !sizing.eligible) {
     verdictCode = "ACCOUNT_LIMITED";
     verdictLabel = "标的达标 · 当前账本受限";
     verdictTone = "warn";
-    verdictSummary = `标的与大盘均符合实盘模型条件，但受个人账本限制：${sizing.reason}。`;
+    verdictSummary = `标的与大盘均符合${isEtf ? " ETF 诊股" : "实盘模型"}条件，但受个人账本限制：${sizing.reason}。`;
   } else {
     verdictCode = "BUY_QUALIFIED";
-    verdictLabel = "符合实盘开仓条件";
+    verdictLabel = isEtf ? "符合 ETF 诊股开仓条件" : "符合实盘开仓条件";
     verdictTone = "up";
-    verdictSummary = `主板硬红线与排雷全通过，${isMidday ? "午盘6维" : "尾盘5维"}得分 ${scoreRes.score.toFixed(1)} 达标，大盘与板块同处进攻期。`;
+    verdictSummary = isEtf
+      ? `ETF 专属口径体检通过，${isMidday ? "午盘防骗炮" : "尾盘标准"}得分 ${scoreRes.score.toFixed(1)} 达标，大盘处进攻期（免印花税，仅限诊股自选参考）。`
+      : `主板硬红线与排雷全通过，${isMidday ? "午盘防骗炮" : "尾盘标准"}得分 ${scoreRes.score.toFixed(1)} 达标，大盘与板块同处进攻期。`;
     canBuy = true;
   }
 
@@ -2760,6 +3159,9 @@ export function diagnoseSingleStock({
     code,
     name,
     mode,
+    assetType,
+    priceDecimals,
+    limitPct: inferredLimitPct,
     price,
     prevClose,
     pctChg,
@@ -2788,6 +3190,7 @@ export function diagnoseSingleStock({
       volRatio5d: tech?.volRatio5d ?? null,
       estTurnoverRate,
       estTurnoverYi: roundHalfUp(estTurnoverYuan / 1e8, 2),
+      prev5AvgTurnoverYi: tech ? roundHalfUp(avg5dYuan / 1e8, 2) : null,
       mainNetInflowYi: mainFlowYuan !== null ? roundHalfUp(mainFlowYuan / 1e8, 2) : null,
       lhbNetBuyYi: lhbNetYi !== null ? roundHalfUp(lhbNetYi, 2) : null,
       atr14Pct: tech?.atr14Pct ?? null,

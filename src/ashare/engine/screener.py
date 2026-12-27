@@ -16,6 +16,14 @@ from ashare.sources.market import (
 )
 
 
+def build_etf_fees_cfg(fees_cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ETF-exempt fee config (zero stamp duty and zero transfer fee on SSE/SZSE)."""
+    out = dict(fees_cfg)
+    out["sell_stamp_duty_rate"] = 0.0
+    out["transfer_fee_rate"] = 0.0
+    return out
+
+
 def calc_buy_fee(gross: float, fees_cfg: Mapping[str, Any]) -> dict[str, float]:
     """Exact A-share buy-side commission (min 5 RMB) + transfer fee."""
     if gross <= 0:
@@ -802,6 +810,260 @@ def score_stock_midday_6dim(
             "ma_tag": ma_tag,
             "pattern_tag": pattern_tag,
             "micro_tag": micro_tag,
+        },
+    }
+
+
+def score_etf_close(
+    *,
+    close: float,
+    ma5: float,
+    ma10: float,
+    ma20: float,
+    high10_close: float,
+    vol_ratio_5d: float,
+    avg5d_turnover_yuan: float,
+    amount_yuan: float,
+    main_net_inflow_yuan: float | None,
+) -> dict[str, Any]:
+    """Dedicated 4-dimensional ETF close score (0-100): trend 30 + pattern 30 + flow 20 + liquidity 20."""
+    # 1. Trend & MA alignment (30 pts)
+    if ma5 > 0 and ma10 > 0 and ma20 > 0 and close > ma5 > ma10 > ma20:
+        trend_score = 30.0
+        ma_tag = "均线完美多头"
+    elif ma5 > 0 and ma10 > 0 and close > ma5 > ma10:
+        trend_score = 24.0
+        ma_tag = "均线多头"
+    elif ma20 > 0 and close > ma20:
+        trend_score = 14.0
+        ma_tag = "站上20日线"
+    else:
+        trend_score = 0.0
+        ma_tag = "均线偏弱"
+
+    # 2. Breakout / pullback pattern (30 pts)
+    ma5_dev = ((close - ma5) / ma5) if ma5 > 0 else 9.9
+    vr = float(vol_ratio_5d)
+    breakout_full = high10_close > 0 and close >= high10_close and vr >= 1.25
+    pullback_full = -0.01 <= ma5_dev <= 0.02 and vr <= 0.90
+    breakout_near = high10_close > 0 and close >= high10_close * 0.985 and vr >= 1.0
+    pullback_near = -0.02 <= ma5_dev <= 0.035 and vr <= 1.10
+
+    if breakout_full or pullback_full:
+        pattern_score = 30.0
+        pattern_tag = "放量突破" if breakout_full else "缩量回踩5日线"
+    elif breakout_near or pullback_near:
+        pattern_score = 18.0
+        pattern_tag = "贴近突破" if breakout_near else "回踩接近5日线"
+    elif ma5 > 0 and close >= ma5 and ma5_dev <= 0.05:
+        pattern_score = 10.0
+        pattern_tag = "站稳5日线"
+    else:
+        pattern_score = 0.0
+        pattern_tag = "形态一般"
+
+    # 3. Main net inflow (20 pts)
+    if main_net_inflow_yuan is None:
+        flow_score = 10.0
+    else:
+        flow_ratio = float(main_net_inflow_yuan) / max(float(amount_yuan), 1.0)
+        flow_score = 20.0 * clamp((flow_ratio + 0.03) / 0.09, 0.0, 1.0)
+
+    # 4. ETF liquidity & volume activity (20 pts)
+    avg5 = float(avg5d_turnover_yuan)
+    if avg5 >= 5e8:
+        liq_base = 10.0
+    elif avg5 >= 2e8:
+        liq_base = 8.0
+    elif avg5 >= 1e8:
+        liq_base = 6.0
+    elif avg5 >= 5e7:
+        liq_base = 4.0
+    else:
+        liq_base = 0.0
+
+    if 1.1 <= vr <= 2.5:
+        vol_act = 10.0
+        vol_tag = "温和放量"
+    elif 0.85 <= vr < 1.1:
+        vol_act = 7.0
+        vol_tag = "量能平稳"
+    elif 2.5 < vr <= 4.0:
+        vol_act = 6.0
+        vol_tag = "显著放量"
+    elif vr > 4.0:
+        vol_act = 3.0
+        vol_tag = "放量分歧"
+    else:
+        vol_act = 2.0
+        vol_tag = "缩量偏淡"
+
+    liq_score = liq_base + vol_act
+    total = round(clamp(trend_score + pattern_score + flow_score + liq_score, 0.0, 100.0), 1)
+    return {
+        "score": total,
+        "components": {
+            "trend_30": round(trend_score, 2),
+            "pattern_30": round(pattern_score, 2),
+            "fundflow_20": round(flow_score, 2),
+            "liquidity_20": round(liq_score, 2),
+        },
+        "tags": {
+            "ma_tag": ma_tag,
+            "pattern_tag": pattern_tag,
+            "vol_tag": vol_tag,
+        },
+    }
+
+
+def score_etf_midday(
+    *,
+    close: float,
+    ma5: float,
+    ma10: float,
+    ma20: float,
+    high10_close: float,
+    vol_ratio_5d: float,
+    avg5d_turnover_yuan: float,
+    amount_yuan: float,
+    main_net_inflow_yuan: float | None,
+    microstructure: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Dedicated 5-dimensional ETF midday anti-trap score (0-100): 25 micro + 25 trend + 20 pattern + 15 flow + 15 liq."""
+    ms = microstructure or {}
+    vwap_dev = ms.get("vwap_dev")
+    pullback = ms.get("pullback_from_high")
+    close_loc = ms.get("close_loc")
+    open_pct = ms.get("open_pct")
+    open_ratio = ms.get("open_ratio")
+
+    if vwap_dev is None:
+        vwap_score = 5.0
+        vwap_tag = "均价线暂缺"
+    elif 0.0 <= float(vwap_dev) <= 0.025:
+        vwap_score = 10.0
+        vwap_tag = "站稳均价线"
+    elif (-0.003 <= float(vwap_dev) < 0.0) or (0.025 < float(vwap_dev) <= 0.04):
+        vwap_score = 6.0
+        vwap_tag = "贴近均价线" if float(vwap_dev) < 0.0 else "偏离均价偏高"
+    elif float(vwap_dev) > 0.04:
+        vwap_score = 3.0
+        vwap_tag = "远离均价防回踩"
+    else:
+        vwap_score = 0.0
+        vwap_tag = "跌破早盘均价"
+
+    if pullback is None or close_loc is None:
+        shadow_score = 5.0
+        shadow_tag = "分时形态暂缺"
+    elif float(pullback) <= 0.010 and float(close_loc) >= 0.80:
+        shadow_score = 10.0
+        shadow_tag = "光头强承接"
+    elif float(pullback) <= 0.020 and float(close_loc) >= 0.65:
+        shadow_score = 7.0
+        shadow_tag = "早盘承接稳"
+    elif float(pullback) <= 0.025 and float(close_loc) >= 0.55:
+        shadow_score = 4.0
+        shadow_tag = "小幅上影"
+    else:
+        shadow_score = 0.0
+        shadow_tag = "长上影回落"
+
+    if open_ratio is None or open_pct is None:
+        candle_score = 2.5
+    elif float(open_ratio) > 1.0 and float(open_pct) <= 0.04:
+        candle_score = 5.0
+    elif float(open_ratio) >= 1.0:
+        candle_score = 3.0
+    else:
+        candle_score = 0.0
+
+    micro_score = vwap_score + shadow_score + candle_score
+    micro_tag = f"{vwap_tag}/{shadow_tag}"
+
+    if ma5 > 0 and ma10 > 0 and ma20 > 0 and close > ma5 > ma10 > ma20:
+        trend_score = 25.0
+        ma_tag = "均线完美多头"
+    elif ma5 > 0 and ma10 > 0 and close > ma5 > ma10:
+        trend_score = 20.0
+        ma_tag = "均线多头"
+    elif ma20 > 0 and close > ma20:
+        trend_score = 12.0
+        ma_tag = "站上20日线"
+    else:
+        trend_score = 0.0
+        ma_tag = "均线偏弱"
+
+    ma5_dev = ((close - ma5) / ma5) if ma5 > 0 else 9.9
+    vr = float(vol_ratio_5d)
+    breakout_full = high10_close > 0 and close >= high10_close and vr >= 1.25
+    pullback_full = -0.01 <= ma5_dev <= 0.02 and vr <= 0.90
+    breakout_near = high10_close > 0 and close >= high10_close * 0.985 and vr >= 1.0
+    pullback_near = -0.02 <= ma5_dev <= 0.035 and vr <= 1.10
+
+    if breakout_full or pullback_full:
+        pattern_score = 20.0
+        pattern_tag = "放量突破" if breakout_full else "缩量回踩5日线"
+    elif breakout_near or pullback_near:
+        pattern_score = 12.0
+        pattern_tag = "贴近突破" if breakout_near else "回踩接近5日线"
+    elif ma5 > 0 and close >= ma5 and ma5_dev <= 0.05:
+        pattern_score = 6.0
+        pattern_tag = "站稳5日线"
+    else:
+        pattern_score = 0.0
+        pattern_tag = "形态一般"
+
+    if main_net_inflow_yuan is None:
+        flow_score = 7.5
+    else:
+        flow_ratio = float(main_net_inflow_yuan) / max(float(amount_yuan), 1.0)
+        flow_score = 15.0 * clamp((flow_ratio + 0.03) / 0.09, 0.0, 1.0)
+
+    avg5 = float(avg5d_turnover_yuan)
+    if avg5 >= 5e8:
+        liq_base = 7.5
+    elif avg5 >= 2e8:
+        liq_base = 6.0
+    elif avg5 >= 1e8:
+        liq_base = 4.5
+    elif avg5 >= 5e7:
+        liq_base = 3.0
+    else:
+        liq_base = 0.0
+
+    if 1.1 <= vr <= 2.5:
+        vol_act = 7.5
+        vol_tag = "温和放量"
+    elif 0.85 <= vr < 1.1:
+        vol_act = 5.5
+        vol_tag = "量能平稳"
+    elif 2.5 < vr <= 4.0:
+        vol_act = 4.5
+        vol_tag = "显著放量"
+    elif vr > 4.0:
+        vol_act = 2.5
+        vol_tag = "放量分歧"
+    else:
+        vol_act = 1.5
+        vol_tag = "缩量偏淡"
+
+    liq_score = liq_base + vol_act
+    total = round(clamp(micro_score + trend_score + pattern_score + flow_score + liq_score, 0.0, 100.0), 1)
+    return {
+        "score": total,
+        "components": {
+            "micro_25": round(micro_score, 2),
+            "trend_25": round(trend_score, 2),
+            "pattern_20": round(pattern_score, 2),
+            "fundflow_15": round(flow_score, 2),
+            "liquidity_15": round(liq_score, 2),
+        },
+        "tags": {
+            "ma_tag": ma_tag,
+            "pattern_tag": pattern_tag,
+            "micro_tag": micro_tag,
+            "vol_tag": vol_tag,
         },
     }
 

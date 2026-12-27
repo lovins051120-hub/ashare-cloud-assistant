@@ -1789,6 +1789,228 @@ def test_stock_name_search_and_resolution_js() -> None:
     assert r["missing"] is None
 
 
+def test_etf_quant_model_parity_and_diagnose() -> None:
+    """Strict Python <-> JS parity for ETF classification, 3-decimal limits, exempt fees, ETF scoring, and diagnoseSingleStock."""
+    from ashare.engine.screener import (
+        build_etf_fees_cfg,
+        calc_buy_fee,
+        calc_sell_fee,
+        compute_intraday_microstructure,
+        score_etf_close,
+        score_etf_midday,
+    )
+    from ashare.sources.market import (
+        calc_limit_prices,
+        is_cash_or_bond_etf,
+        is_etf_20pct,
+        is_etf_code,
+    )
+
+    account_cfg = load_account_config()
+    etf_fees = build_etf_fees_cfg(account_cfg["fees"])
+    assert etf_fees["sell_stamp_duty_rate"] == 0.0
+    assert etf_fees["transfer_fee_rate"] == 0.0
+
+    code_checks = ["510300", "511880", "512480", "520500", "551000", "563300", "588000", "158000", "159915", "519001", "600584"]
+    py_is_etf = [is_etf_code(c) for c in code_checks]
+    cash_checks = [
+        ("511880", "银华日利ETF"),
+        ("511010", "国债ETF国泰"),
+        ("551000", "科创债ETF博时"),
+        ("159001", "货币ETF"),
+        ("510300", "沪深300ETF华泰柏瑞"),
+        ("588000", "科创50ETF华夏"),
+        ("159915", "创业板ETF易方达"),
+    ]
+    py_is_cash = [is_cash_or_bond_etf(c, n) for c, n in cash_checks]
+    py_is_20 = [is_etf_20pct(c, n) for c, n in cash_checks]
+
+    limit_cases = [
+        (4.006, "510300", "沪深300ETF华泰柏瑞"),
+        (1.336, "588000", "科创50ETF华夏"),
+        (2.255, "159915", "创业板ETF易方达"),
+        (20.00, "600584", "长电科技"),
+    ]
+    py_limits = [list(calc_limit_prices(pc, c, name=n)) for pc, c, n in limit_cases]
+    py_buy_fee = calc_buy_fee(5000.0, etf_fees)
+    py_sell_fee = calc_sell_fee(5000.0, etf_fees)
+
+    etf_score_strong = {
+        "close": 1.235, "ma5": 1.210, "ma10": 1.180, "ma20": 1.120,
+        "high10_close": 1.225, "vol_ratio_5d": 1.45,
+        "avg5d_turnover_yuan": 3.2e8, "amount_yuan": 4.6e8,
+        "main_net_inflow_yuan": 3.5e7,
+    }
+    etf_score_weak = {
+        "close": 3.978, "ma5": 4.020, "ma10": 4.050, "ma20": 4.080,
+        "high10_close": 4.150, "vol_ratio_5d": 0.65,
+        "avg5d_turnover_yuan": 3.8e9, "amount_yuan": 2.5e9,
+        "main_net_inflow_yuan": -5.3e8,
+    }
+    etf_quote_midday = {
+        "price": 1.235, "prev_close": 1.195, "open": 1.205, "high": 1.240, "low": 1.200,
+        "volume_lots": 3700000, "amount_yuan": 4.52e8, "pct_chg": 3.35,
+    }
+    py_ms = compute_intraday_microstructure(etf_quote_midday)
+    py_close_strong = score_etf_close(**etf_score_strong)
+    py_close_weak = score_etf_close(**etf_score_weak)
+    py_midday_strong = score_etf_midday(**etf_score_strong, microstructure=py_ms)
+
+    js_out = _run_node(
+        f"""
+        import fs from "node:fs";
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        const inp = JSON.parse(fs.readFileSync(0, "utf-8"));
+
+        const isEtf = inp.code_checks.map(c => eng.isEtfCode(c));
+        const isCash = inp.cash_checks.map(([c, n]) => eng.isCashOrBondEtf(c, n));
+        const is20 = inp.cash_checks.map(([c, n]) => eng.isEtf20Pct(c, n));
+        const limits = inp.limit_cases.map(([pc, c, n]) => {{
+          const r = eng.calcLimitPrices(pc, c, false, "", "2026-07-06", n);
+          return [r.limitDown, r.limitUp];
+        }});
+        const etfFees = eng.buildEtfFeesCfg(inp.account_cfg.fees);
+        const buyFee = eng.calcBuyFee(5000.0, etfFees);
+        const sellFee = eng.calcSellFee(5000.0, etfFees);
+        const ms = eng.computeIntradayMicrostructure(inp.etf_quote_midday);
+        const closeStrong = eng.scoreEtfClose(inp.etf_score_strong);
+        const closeWeak = eng.scoreEtfClose(inp.etf_score_weak);
+        const middayStrong = eng.scoreEtfMidday({{ ...inp.etf_score_strong, microstructure: ms }});
+
+        // Full diagnoseSingleStock ETF scenarios
+        const etfBars = Array.from({{ length: 70 }}, (_, i) => ({{
+          date: `2026-09-${{String((i % 28) + 1).padStart(2, "0")}}`,
+          open: 1.050 + i * 0.0025,
+          high: 1.060 + i * 0.0025,
+          low: 1.040 + i * 0.0025,
+          close: 1.052 + i * 0.0025,
+          amount_yuan: 3.2e8,
+        }}));
+        const baseMarket = {{
+          targetTradeDate: "2026-12-25",
+          marketRegime: {{ regime: "attack", regime_code: 2, above_count: 3, total_count: 4, deep_bear_active: false, required_above: 2 }},
+          sentiment: {{ applicable: true, score: 66, metrics: {{ zb_rate_pct: 18.0, vol_ratio_20d: 1.15 }} }},
+        }};
+        const userAcct = eng.initLocalAccount(5000, "2026-12-25");
+        const goodEtf = {{
+          code: "512480", name: "半导体ETF国联安",
+          price: 1.235, prev_close: 1.195, open: 1.205, high: 1.240, low: 1.200,
+          pct_chg: 3.35, volume_lots: 3700000, amount_yuan: 4.52e8, turnover_rate_pct: 0.90,
+          main_net_inflow_yuan: 3.5e7, suspended: false, list_date: "2019-06-12",
+          quote_time_bj: "2026-12-25 14:35:00", is_closed: false,
+          price_decimals: 3, limit_up: 1.315, limit_down: 1.076,
+          bars: etfBars,
+          board: {{ board_code: "", board_name: "沪市股票/主题ETF", stage: "ETF专属口径", in_live_pool: true, main_rank: 99 }},
+          lhb: null,
+          risk: {{ passed: true, reasons: [] }},
+          dataStatus: {{
+            quote: {{ ok: true }}, kline: {{ ok: true }},
+            riskAnn: {{ ok: true, source: "etf_na" }}, riskUnlock: {{ ok: true, source: "etf_na" }},
+            riskPreloss: {{ ok: true, source: "etf_na" }}, lhb: {{ ok: true, source: "etf_na" }}, board: {{ ok: true, source: "etf_na" }},
+          }},
+        }};
+
+        const diagEtfBuy = eng.diagnoseSingleStock({{
+          stockData: goodEtf, mode: "close", marketContext: baseMarket, localAccount: userAcct,
+          userSettings: {{ commissionMin: 0 }},
+        }});
+        const diagEtfBuyMin5 = eng.diagnoseSingleStock({{
+          stockData: goodEtf, mode: "close", marketContext: baseMarket, localAccount: userAcct,
+          userSettings: {{ commissionMin: 5 }},
+        }});
+        const diagEtfMidday = eng.diagnoseSingleStock({{
+          stockData: goodEtf, mode: "midday", marketContext: baseMarket, localAccount: userAcct,
+          userSettings: {{ commissionMin: 0 }},
+        }});
+        const diagStar20 = eng.diagnoseSingleStock({{
+          stockData: {{ ...goodEtf, code: "588000", name: "科创50ETF华夏", price: 1.309, prev_close: 1.336, limit_up: 1.603, limit_down: 1.069 }},
+          mode: "close", marketContext: baseMarket, localAccount: userAcct, userSettings: {{}},
+        }});
+        const diagChiNext20Fallback = eng.diagnoseSingleStock({{
+          stockData: {{ ...goodEtf, code: "159915", name: "创业板ETF易方达", price: 2.206, prev_close: 2.255, limit_up: 0, limit_down: 0 }},
+          mode: "close", marketContext: baseMarket, localAccount: userAcct, userSettings: {{}},
+        }});
+        const diagMiniIlliquid = eng.diagnoseSingleStock({{
+          stockData: {{ ...goodEtf, bars: etfBars.map(b => ({{ ...b, amount_yuan: 2.0e7 }})) }},
+          mode: "close", marketContext: baseMarket, localAccount: userAcct, userSettings: {{}},
+        }});
+        const diagMoneyEtf = eng.diagnoseSingleStock({{
+          stockData: {{ ...goodEtf, code: "511880", name: "银华日利ETF", price: 101.090, prev_close: 101.076 }},
+          mode: "close", marketContext: baseMarket, localAccount: userAcct, userSettings: {{}},
+        }});
+        const diagBondEtf = eng.diagnoseSingleStock({{
+          stockData: {{ ...goodEtf, code: "551000", name: "科创债ETF博时", price: 102.080, prev_close: 102.239 }},
+          mode: "close", marketContext: baseMarket, localAccount: userAcct, userSettings: {{}},
+        }});
+
+        console.log(JSON.stringify({{
+          isEtf, isCash, is20, limits, etfFees, buyFee, sellFee,
+          closeStrong, closeWeak, middayStrong,
+          diagEtfBuy, diagEtfBuyMin5, diagEtfMidday, diagStar20, diagChiNext20Fallback, diagMiniIlliquid, diagMoneyEtf, diagBondEtf,
+        }}));
+        """,
+        {
+            "code_checks": code_checks,
+            "cash_checks": cash_checks,
+            "limit_cases": limit_cases,
+            "account_cfg": account_cfg,
+            "etf_score_strong": etf_score_strong,
+            "etf_score_weak": etf_score_weak,
+            "etf_quote_midday": etf_quote_midday,
+        },
+    )
+
+    assert js_out["isEtf"] == py_is_etf
+    assert js_out["isCash"] == py_is_cash
+    assert js_out["is20"] == py_is_20
+    assert js_out["limits"] == py_limits
+    assert js_out["limits"][0] == [3.605, 4.407]
+    assert js_out["limits"][1] == [1.069, 1.603]
+    assert js_out["limits"][2] == [1.804, 2.706]
+    assert js_out["limits"][3] == [18.0, 22.0]
+    assert js_out["buyFee"] == py_buy_fee
+    assert js_out["sellFee"] == py_sell_fee
+    assert js_out["sellFee"]["stamp_duty"] == 0.0
+    assert js_out["sellFee"]["transfer_fee"] == 0.0
+    assert js_out["closeStrong"] == py_close_strong
+    assert js_out["closeWeak"] == py_close_weak
+    assert js_out["middayStrong"] == py_midday_strong
+    assert py_close_strong["score"] >= 72.0
+    assert py_close_weak["score"] < 40.0
+    assert py_midday_strong["score"] >= 76.0
+
+    # Full ETF diagnose scenarios
+    buy = js_out["diagEtfBuy"]
+    assert buy["assetType"] == "etf"
+    assert buy["priceDecimals"] == 3
+    assert buy["verdictCode"] == "BUY_QUALIFIED"
+    assert buy["canBuy"] is True
+    assert buy["levels"]["ref_price"] == 1.235
+    assert buy["levels"]["limit_up"] == 1.315
+    assert buy["sizing"]["eligible"] is True
+    assert buy["sizing"]["shares"] >= 100
+    assert buy["sizing"]["rt_fee_pct"] < 0.0012  # free-5 & zero stamp duty -> ~0.10% roundtrip
+    # Default min-5 commission on ~4940 RMB ETF = 10 RMB roundtrip (~0.20%), strictly lower than stock w/ 0.05% stamp duty (~0.25%)
+    assert js_out["diagEtfBuyMin5"]["sizing"]["eligible"] is True
+    assert 0.0019 < js_out["diagEtfBuyMin5"]["sizing"]["rt_fee_pct"] < 0.0022
+
+    assert js_out["diagEtfMidday"]["assetType"] == "etf"
+    assert js_out["diagEtfMidday"]["scoreThreshold"] == 76
+    assert js_out["diagEtfMidday"]["scoreBreakdown"][0]["label"] == "早盘分时防骗炮"
+
+    assert js_out["diagStar20"]["levels"]["limit_up"] == 1.603
+    assert js_out["diagStar20"]["limitPct"] == 20
+    assert js_out["diagChiNext20Fallback"]["levels"]["limit_up"] == 2.706
+    assert js_out["diagChiNext20Fallback"]["limitPct"] == 20
+
+    assert js_out["diagMiniIlliquid"]["verdictCode"] == "BLOCKED_REDLINE"
+    assert js_out["diagMiniIlliquid"]["canBuy"] is False
+    assert js_out["diagMoneyEtf"]["verdictCode"] == "ETF_NON_EQUITY"
+    assert js_out["diagMoneyEtf"]["canBuy"] is False
+    assert js_out["diagBondEtf"]["verdictCode"] == "ETF_NON_EQUITY"
+    assert js_out["diagBondEtf"]["canBuy"] is False
+
+
 
 
 

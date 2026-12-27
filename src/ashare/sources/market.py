@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -57,6 +58,39 @@ def stock_to_em_secid(code: str) -> str:
     return f"0.{c}"
 
 
+_VALID_ETF_CODE_RE = re.compile(r"^(?:15[89]|51[0-35-8]|52\d|53\d|55\d|56\d|58[189])\d{3}$")
+_CASH_BOND_ETF_NAME_RE = re.compile(
+    r"(?:货币|保证金|快线|添益|日利|国债|政金债|可转债|城投债|信用债|短融|地方债|基准做市债|科创债|公司债|国开债|农发债|债ETF|存单)"
+)
+_ETF_20PCT_NAME_RE = re.compile(r"(?:科创|创业板|双创|创50|创成长|创大盘|创科技|创医药|创精选)")
+
+
+def is_etf_code(code: Any) -> bool:
+    """Return True for Shanghai/Shenzhen listed on-exchange ETF 6-digit codes."""
+    c = str(code or "").strip()[-6:]
+    return bool(_VALID_ETF_CODE_RE.match(c))
+
+
+def is_cash_or_bond_etf(code: Any, name: str = "") -> bool:
+    """Return True for money-market / bond ETFs that should not use short-term equity trend scoring."""
+    c = str(code or "").strip()[-6:]
+    if not is_etf_code(c):
+        return False
+    if c.startswith("511") or c in ("159001", "159003", "159005"):
+        return True
+    return bool(_CASH_BOND_ETF_NAME_RE.search(str(name or "").strip()))
+
+
+def is_etf_20pct(code: Any, name: str = "") -> bool:
+    """Return True for STAR / ChiNext on-exchange ETFs with +/-20% daily price limits."""
+    c = str(code or "").strip()[-6:]
+    if not is_etf_code(c):
+        return False
+    if c.startswith(("588", "589")):
+        return True
+    return bool(_ETF_20PCT_NAME_RE.search(str(name or "").strip()))
+
+
 def calc_limit_prices(
     prev_close: float,
     code: str,
@@ -64,26 +98,34 @@ def calc_limit_prices(
     is_st: bool = False,
     trade_date: str | None = None,
     st_change_date: str = "2026-07-06",
+    name: str = "",
 ) -> tuple[float, float]:
-    """Return (limit_down, limit_up) using Decimal ROUND_HALF_UP."""
+    """Return (limit_down, limit_up) using Decimal ROUND_HALF_UP (3 decimals for ETFs, 2 for stocks)."""
     if prev_close <= 0:
         return 0.0, 0.0
-    c = str(code).strip()
-    if c.startswith(("30", "68")):
+    c = str(code).strip()[-6:]
+    if is_etf_code(c):
+        pct = Decimal("0.20") if is_etf_20pct(c, name) else Decimal("0.10")
+        quant = Decimal("0.001")
+    elif c.startswith(("30", "68")):
         pct = Decimal("0.20")
+        quant = Decimal("0.01")
     elif c.startswith(("4", "8", "92")):
         pct = Decimal("0.30")
+        quant = Decimal("0.01")
     elif is_st:
         if trade_date and trade_date >= st_change_date:
             pct = Decimal("0.10")
         else:
             pct = Decimal("0.05")
+        quant = Decimal("0.01")
     else:
         pct = Decimal("0.10")
+        quant = Decimal("0.01")
 
     base = Decimal(str(prev_close))
-    up = float((base * (Decimal("1") + pct)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-    down = float((base * (Decimal("1") - pct)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    up = float((base * (Decimal("1") + pct)).quantize(quant, rounding=ROUND_HALF_UP))
+    down = float((base * (Decimal("1") - pct)).quantize(quant, rounding=ROUND_HALF_UP))
     return down, up
 
 
