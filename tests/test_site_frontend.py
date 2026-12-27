@@ -171,7 +171,7 @@ def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
     assert "enableMiddayTrading" in app_js
     assert "午盘买入建议" in app_js
     assert "micro_tag" in app_js or "microstructure" in app_js
-    assert "ashare-pwa-shell-v16" in sw_js
+    assert "ashare-pwa-shell-v17" in sw_js
     assert "./js/diagnose.js" in sw_js and "./js/diagnose_view.js" in sw_js
     assert "url.origin !== self.location.origin" in sw_js
 
@@ -219,7 +219,7 @@ def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
 
     # Verify sw.js v9 + independent BACKTEST_CACHE v2 + route priority before generic /data/ + old ?v= cleanup
     sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
-    assert "ashare-pwa-shell-v16" in sw_js
+    assert "ashare-pwa-shell-v17" in sw_js
     assert "ashare-backtest-pack-v2" in sw_js
     assert sw_js.index("/data/backtest/") < sw_js.index('url.pathname.includes("/data/")')
     assert "./js/backtest.js" in sw_js and "./js/backtest_view.js" in sw_js
@@ -277,7 +277,7 @@ def test_task6_expandable_params_pill_drawdown_mode_badges_and_live_views() -> N
     assert ".bt-advanced[open]" in css
 
     # 2. SW cache v9 / v2 synced with app.js cache eviction
-    assert 'SHELL_CACHE = "ashare-pwa-shell-v16"' in sw_js
+    assert 'SHELL_CACHE = "ashare-pwa-shell-v17"' in sw_js
     assert 'BACKTEST_CACHE = "ashare-backtest-pack-v2"' in sw_js
     assert '"ashare-backtest-pack-v2"' in app_js
     assert '"ashare-backtest-pack-v1"' not in app_js
@@ -1143,6 +1143,83 @@ def test_etf_diagnose_view_3dec_and_suggest_badge() -> None:
     assert "近5日均额 / 涨跌停" in eh and "3.2亿 / ±10%" in eh
     assert "近5日龙虎榜" not in eh
     assert ".diag-suggest-board.is-etf" in css
+
+
+def test_today_boards_seamless_bottom_toggle_and_sw_v17() -> None:
+    """RED->GREEN test: Today boards card expands seamlessly with a bottom toggle button (no mid-list <details>)."""
+    tv_url = (SITE_DIR / "js" / "today_view.js").resolve().as_uri()
+    app_js = (SITE_DIR / "js" / "app.js").read_text(encoding="utf-8")
+    css = (SITE_DIR / "css" / "app.css").read_text(encoding="utf-8")
+    sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
+
+    script = f"""
+    import {{ renderCompactBoardsCardHtml, renderAfterhoursSummaryHtml }} from {json.dumps(tv_url)};
+    const boards8 = Array.from({{ length: 8 }}, (_, i) => ({{
+      board_code: `BK000${{i + 1}}`,
+      board_name: `测试板块${{i + 1}}`,
+      stage: i === 2 ? "过热" : "震荡/观察",
+      pct_chg: 5.0 - i * 0.5,
+      excess_pct: 4.5 - i * 0.4,
+      limit_up_count: i === 0 ? 2 : 0,
+      ths_hot_hit: i < 2,
+    }}));
+    const card8 = {{
+      slot: "afterhours",
+      status: "ok",
+      target_trade_date: "2026-12-25",
+      data_time: "2026-12-25 16:15:00",
+      summary: {{ title: "复盘", headline: "测试" }},
+      indices: {{}},
+      sentiment: {{ applicable: true, score: 50, label: "震荡", metrics: {{}} }},
+      drilled_boards: boards8,
+      retreat_boards: [{{ board_name: "退潮板块A" }}],
+      lhb_highlights: [],
+    }};
+    const card4 = {{ ...card8, drilled_boards: boards8.slice(0, 4) }};
+
+    const collapsed = renderCompactBoardsCardHtml(card8, {{ showAllBoards: false }});
+    const expanded = renderCompactBoardsCardHtml(card8, {{ showAllBoards: true }});
+    const exact4 = renderCompactBoardsCardHtml(card4, {{ showAllBoards: false }});
+    const afterExpanded = renderAfterhoursSummaryHtml({{
+      card: card8,
+      evalRes: {{ hasAccount: false, affordableTop5: [], defensiveSingleSlot: false }},
+      publicTrack: {{ unit_nav: 1.0, nav_history: [] }},
+      manifest: {{ benchmarks_meta: {{}} }},
+      showAllBoards: true,
+    }});
+    console.log(JSON.stringify({{ collapsed, expanded, exact4, afterExpanded }}));
+    """
+    proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
+    out = json.loads(proc.stdout)
+
+    # Collapsed: boards 1..4 visible, 5..8 hidden, no <details>, bottom button says 展开全部 8 个下钻板块
+    col = out["collapsed"]
+    assert "boards-more-details" not in col and "<details" not in col
+    assert "测试板块1" in col and "测试板块4" in col
+    assert "测试板块5" not in col and "测试板块8" not in col
+    assert 'id="btn-today-toggle-boards"' in col
+    assert "展开全部 8 个下钻板块" in col
+    assert col.index("测试板块4") < col.index('id="btn-today-toggle-boards"')
+
+    # Expanded: all 8 boards rendered seamlessly BEFORE the toggle button, button text changes to 收起板块
+    exp = out["expanded"]
+    assert "boards-more-details" not in exp and "<details" not in exp
+    for i in range(1, 9):
+        assert f"测试板块{i}" in exp
+    assert exp.index("测试板块4") < exp.index("测试板块5") < exp.index("测试板块8") < exp.index('id="btn-today-toggle-boards"')
+    assert ">收起板块<" in exp
+    assert exp.index('id="btn-today-toggle-boards"') < exp.index("退潮避坑")
+
+    # <= 4 boards: no toggle button at all
+    assert 'id="btn-today-toggle-boards"' not in out["exact4"]
+
+    # Afterhours wrapper passes showAllBoards through
+    assert "测试板块8" in out["afterExpanded"] and ">收起板块<" in out["afterExpanded"]
+
+    # Wiring & CSS cleanup & SW v17
+    assert "todayShowAllBoards" in app_js and "btn-today-toggle-boards" in app_js
+    assert ".boards-more-details" not in css and ".boards-more-summary" not in css
+    assert 'SHELL_CACHE = "ashare-pwa-shell-v17"' in sw_js
 
 
 

@@ -58,6 +58,7 @@ const state = {
   backtestForm: null,
   backtestResult: null,
   backtestShowAllTrades: false,
+  todayShowAllBoards: false,
   backtestTradeViewMode: "rounds",
   backtestAdvancedOpen: false,
   backtestInFlight: null,
@@ -808,6 +809,7 @@ function renderTodayTab() {
       newsFeed: state.newsFeed,
       newsFilter: state.newsFilter,
       expandedNewsIds: state.expandedNewsIds,
+      showAllBoards: state.todayShowAllBoards,
       guideHtml,
     });
   }
@@ -1020,7 +1022,11 @@ function renderTodayTab() {
   // Compact boards card directly inside Today tab for intraday screening slots
   const boardsTodayHtml =
     card.slot === "midday" || card.slot === "close_decision"
-      ? renderCompactBoardsCardHtml(card, { title: "当前热门板块强度与阶段", includeLhb: false })
+      ? renderCompactBoardsCardHtml(card, {
+          title: "当前热门板块强度与阶段",
+          includeLhb: false,
+          showAllBoards: state.todayShowAllBoards,
+        })
       : "";
 
   const nonScreeningHint =
@@ -1962,6 +1968,12 @@ function wireEvents() {
       return;
     }
 
+    if (target.id === "btn-today-toggle-boards") {
+      state.todayShowAllBoards = !state.todayShowAllBoards;
+      renderAll();
+      return;
+    }
+
     const newsFilterBtn = target.closest?.("[data-news-filter]");
     if (newsFilterBtn) {
       const nextF = newsFilterBtn.dataset.newsFilter;
@@ -2064,6 +2076,7 @@ function wireEvents() {
     const pill = target.closest(".pill");
     if (pill && pill.dataset.slot) {
       state.selectedSlot = pill.dataset.slot;
+      state.todayShowAllBoards = false;
       state.hasUnreadUpdate = false;
       const latestTs = getLatestManifestTs(state.manifest);
       if (latestTs) {

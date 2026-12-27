@@ -1344,21 +1344,6 @@ html, body {
   text-overflow: ellipsis;
 }
 
-.boards-more-details {
-  margin-top: 6px;
-}
-
-.boards-more-summary {
-  list-style: none;
-  cursor: pointer;
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--accent);
-  text-align: center;
-  padding: 5px 0 2px;
-}
-.boards-more-summary::-webkit-details-marker { display: none; }
-
 .inline-diag-btn {
   display: inline-flex;
   align-items: center;

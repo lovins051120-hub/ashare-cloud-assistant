@@ -596,22 +596,21 @@ function renderBoardItemRowHtml(b) {
   </div>`;
 }
 
-export function renderCompactBoardsCardHtml(card, { title = "今日主线与资金复盘", includeLhb = true } = {}) {
+export function renderCompactBoardsCardHtml(
+  card,
+  { title = "今日主线与资金复盘", includeLhb = true, showAllBoards = false } = {}
+) {
   const allBoards = Array.isArray(card?.drilled_boards) ? card.drilled_boards : [];
-  const topBoards = allBoards.slice(0, 4);
-  const extraBoards = allBoards.slice(4);
+  const displayBoards = showAllBoards ? allBoards : allBoards.slice(0, 4);
   const retreats = Array.isArray(card?.retreat_boards) ? card.retreat_boards : [];
   const lhb = includeLhb && Array.isArray(card?.lhb_highlights) ? card.lhb_highlights : [];
 
   if (allBoards.length === 0 && retreats.length === 0 && lhb.length === 0) return "";
 
-  const boardsRows = topBoards.map(renderBoardItemRowHtml).join("");
-  const extraHtml =
-    extraBoards.length > 0
-      ? `<details class="boards-more-details">
-          <summary class="boards-more-summary">展开其余 ${extraBoards.length} 个下钻板块 ▾</summary>
-          <div class="boards-more-body">${extraBoards.map(renderBoardItemRowHtml).join("")}</div>
-        </details>`
+  const boardsRows = displayBoards.map(renderBoardItemRowHtml).join("");
+  const toggleBoardsBtn =
+    allBoards.length > 4
+      ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-today-toggle-boards" style="width:100%;margin-top:8px;">${showAllBoards ? "收起板块" : `展开全部 ${allBoards.length} 个下钻板块`}</button>`
       : "";
 
   const retreatStrip =
@@ -650,7 +649,7 @@ export function renderCompactBoardsCardHtml(card, { title = "今日主线与资�
       <span class="muted" style="font-size:11.5px;">东财主干 · 热榜加分</span>
     </div>
     ${boardsRows || `<div class="muted">今日暂无下钻强势板块数据</div>`}
-    ${extraHtml}
+    ${toggleBoardsBtn}
     ${retreatStrip}
     ${lhbSection}
   </div>`;
@@ -761,6 +760,7 @@ export function renderAfterhoursSummaryHtml({
   newsFeed = null,
   newsFilter = "all",
   expandedNewsIds = {},
+  showAllBoards = false,
   guideHtml = "",
   now = new Date(),
 }) {
@@ -802,7 +802,11 @@ export function renderAfterhoursSummaryHtml({
   </div>`;
 
   const dashCardHtml = renderSentimentDashboardHtml(card, { wrapInCard: true });
-  const boardsLhbHtml = renderCompactBoardsCardHtml(card, { title: "今日主线与资金复盘", includeLhb: true });
+  const boardsLhbHtml = renderCompactBoardsCardHtml(card, {
+    title: "今日主线与资金复盘",
+    includeLhb: true,
+    showAllBoards,
+  });
   const planHtml = renderAfterhoursNextDayPlanHtml({ card, evalRes, account });
   const newsHtml = renderNewsCardHtml({ card, newsFeed, filter: newsFilter, expandedIds: expandedNewsIds, now });
 
