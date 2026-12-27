@@ -1707,6 +1707,89 @@ def test_review_fixes_diagnose_stale_date_pending_orders_midday_deepbear_and_par
     assert js_out["bseSecid"] == "0.920001"
 
 
+def test_stock_name_search_and_resolution_js() -> None:
+    """RED->GREEN unit tests for stock name / pinyin / code autocomplete and query resolution."""
+    diagnose_js_url = (REPO_ROOT / "site" / "js" / "diagnose.js").resolve().as_uri()
+    real_idx_path = REPO_ROOT / "site" / "data" / "stocks_index.json"
+    real_idx = json.loads(real_idx_path.read_text(encoding="utf-8"))
+
+    js_out = _run_node(
+        f"""
+        import fs from "node:fs";
+        import * as diagMod from {json.dumps(diagnose_js_url)};
+        const inp = JSON.parse(fs.readFileSync(0, "utf-8"));
+
+        const boardTags = {{
+          shMain: diagMod.getStockBoardTag("600584"),
+          szMain: diagMod.getStockBoardTag("000001"),
+          chinext: diagMod.getStockBoardTag("300750"),
+          star: diagMod.getStockBoardTag("688981"),
+          bse: diagMod.getStockBoardTag("920992"),
+        }};
+
+        const miniIdx = [
+          ["300001", "特锐德", "trd"],
+          ["600584", "长电科技", "cdkj"],
+          ["300750", "宁德时代", "ndsd"],
+          ["600519", "贵州茅台", "gzmt"],
+          ["000002", "万科A", "wka"],
+          ["300999", "科技测试", "kjcs"],
+          ["600999", "科技测试", "kjcs"],
+        ];
+
+        const byName = diagMod.searchStockIndex("长电", miniIdx, {{ limit: 5 }});
+        const byPinyin = diagMod.searchStockIndex("GZMT", miniIdx, {{ limit: 5 }});
+        const byCodePrefix = diagMod.searchStockIndex("6005", miniIdx, {{ limit: 5 }});
+        const byFullWidth = diagMod.searchStockIndex(" 万 科Ａ ", miniIdx, {{ limit: 5 }});
+        const tieBreak = diagMod.searchStockIndex("科技测试", miniIdx, {{ limit: 5 }});
+        const fromExtraOnly = diagMod.searchStockIndex("盛和", [], {{
+          extraItems: [{{ code: "600392", name: "盛和资源" }}],
+          limit: 5,
+        }});
+
+        const realItems = inp.real_items;
+        const resolved = {{
+          codeDirect: await diagMod.resolveStockQuery("SH600584", {{ indexItems: realItems, allowRemote: false }}),
+          nameExact: await diagMod.resolveStockQuery("长电科技", {{ indexItems: realItems, allowRemote: false }}),
+          nameSub: await diagMod.resolveStockQuery("茅台", {{ indexItems: realItems, allowRemote: false }}),
+          pinyinExact: await diagMod.resolveStockQuery("cdkj", {{ indexItems: realItems, allowRemote: false }}),
+          pzhPinyin: await diagMod.resolveStockQuery("pzh", {{ indexItems: realItems, allowRemote: false }}),
+          chinextName: await diagMod.resolveStockQuery("宁德时代", {{ indexItems: realItems, allowRemote: false }}),
+          missing: await diagMod.resolveStockQuery("不存在的股票xyz", {{ indexItems: realItems, allowRemote: false }}),
+        }};
+
+        console.log(JSON.stringify({{
+          boardTags, byName, byPinyin, byCodePrefix, byFullWidth, tieBreak, fromExtraOnly, resolved,
+        }}));
+        """,
+        {"real_items": real_idx["items"]},
+    )
+
+    assert js_out["boardTags"]["shMain"] == {"label": "沪主板", "allowed": True}
+    assert js_out["boardTags"]["szMain"] == {"label": "深主板", "allowed": True}
+    assert js_out["boardTags"]["chinext"] == {"label": "创业板", "allowed": False}
+    assert js_out["boardTags"]["star"] == {"label": "科创板", "allowed": False}
+    assert js_out["boardTags"]["bse"] == {"label": "北交所", "allowed": False}
+
+    assert js_out["byName"][0]["code"] == "600584"
+    assert js_out["byPinyin"][0]["code"] == "600519"
+    assert [x["code"] for x in js_out["byCodePrefix"]] == ["600519", "600584"]
+    assert js_out["byFullWidth"][0]["code"] == "000002"
+    # Main Board 600999 MUST rank ahead of ChiNext 300999 on exact name tie
+    assert js_out["tieBreak"][0]["code"] == "600999"
+    assert js_out["fromExtraOnly"][0]["code"] == "600392"
+
+    r = js_out["resolved"]
+    assert r["codeDirect"]["code"] == "600584"
+    assert r["nameExact"]["code"] == "600584"
+    assert r["nameSub"]["code"] == "600519"
+    assert r["pinyinExact"]["code"] == "600584"
+    assert r["pzhPinyin"]["code"] == "600436"
+    assert r["chinextName"]["code"] == "300750"
+    assert r["missing"] is None
+
+
+
 
 
 

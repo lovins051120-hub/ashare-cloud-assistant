@@ -36,6 +36,132 @@ export function normalizeStockCodeInput(raw) {
   return m ? m[1] : "";
 }
 
+export function normalizeSearchQuery(raw) {
+  const s = String(raw || "");
+  const nfkc = typeof s.normalize === "function" ? s.normalize("NFKC") : s;
+  return nfkc.replace(/\s+/g, "").trim();
+}
+
+export function getStockBoardTag(code) {
+  const c = String(code || "").trim().slice(-6);
+  if (c.startsWith("60")) return { label: "沪主板", allowed: true };
+  if (c.startsWith("00")) return { label: "深主板", allowed: true };
+  if (c.startsWith("30")) return { label: "创业板", allowed: false };
+  if (c.startsWith("68")) return { label: "科创板", allowed: false };
+  if (c.startsWith("4") || c.startsWith("8") || c.startsWith("92")) return { label: "北交所", allowed: false };
+  return { label: "其他", allowed: false };
+}
+
+export function searchStockIndex(rawQuery, indexItems = [], { extraItems = [], limit = 8 } = {}) {
+  const q = normalizeSearchQuery(rawQuery);
+  if (!q) return [];
+  const qUpper = q.toUpperCase();
+  const qLower = q.toLowerCase();
+  const strippedCode = qUpper.replace(/^(SH|SZ|BJ|\.)+(?=\d)/, "");
+  const isDigitLike = /^\d+$/.test(strippedCode);
+
+  const merged = [];
+  const seen = new Set();
+  const pushEntry = (codeRaw, nameRaw, pyRaw) => {
+    const code = String(codeRaw || "").trim();
+    if (!/^\d{6}$/.test(code) || seen.has(code)) return;
+    seen.add(code);
+    const name = normalizeSearchQuery(nameRaw || code);
+    const py = String(pyRaw || "").trim().toLowerCase();
+    merged.push({ code, name, nameUpper: name.toUpperCase(), py });
+  };
+
+  for (const row of indexItems || []) {
+    if (Array.isArray(row)) pushEntry(row[0], row[1], row[2]);
+    else if (row && typeof row === "object") pushEntry(row.code, row.name, row.py);
+  }
+  for (const row of extraItems || []) {
+    if (Array.isArray(row)) pushEntry(row[0], row[1], row[2]);
+    else if (row && typeof row === "object") pushEntry(row.code, row.name, row.py);
+  }
+
+  const hits = [];
+  for (const item of merged) {
+    let score = 0;
+    if (isDigitLike && item.code === strippedCode) score = 100;
+    else if (item.nameUpper === qUpper) score = 98;
+    else if (isDigitLike && item.code.startsWith(strippedCode)) score = 90;
+    else if (item.nameUpper.startsWith(qUpper)) score = 85;
+    else if (item.py && item.py === qLower) score = 84;
+    else if (item.py && item.py.startsWith(qLower)) score = 78;
+    else if (item.nameUpper.includes(qUpper)) score = 72;
+    else if (qLower.length >= 2 && item.py && item.py.includes(qLower)) score = 60;
+    else if (isDigitLike && strippedCode.length >= 3 && item.code.includes(strippedCode)) score = 55;
+    if (score <= 0) continue;
+
+    const tag = getStockBoardTag(item.code);
+    hits.push({
+      code: item.code,
+      name: item.name,
+      py: item.py,
+      boardLabel: tag.label,
+      allowed: tag.allowed,
+      _score: score,
+    });
+  }
+
+  hits.sort(
+    (a, b) =>
+      b._score - a._score ||
+      Number(b.allowed) - Number(a.allowed) ||
+      a.name.length - b.name.length ||
+      a.code.localeCompare(b.code)
+  );
+  return hits.slice(0, Math.max(1, limit)).map(({ _score, ...rest }) => rest);
+}
+
+export async function searchStockByNameRemote(rawQuery, signal = null) {
+  const q = normalizeSearchQuery(rawQuery).replace(/["'()\\]/g, "");
+  if (!q) return [];
+  const filter = `(SECURITY_NAME_ABBR="${q}")`;
+  const url = `${DATACENTER_URL}?reportName=RPT_DMSK_TS_STOCKNEW&columns=SECURITY_CODE,SECURITY_NAME_ABBR&pageNumber=1&pageSize=8&filter=${encodeURIComponent(filter)}`;
+  const payload = await fetchWithTimeout(url, { asJson: true, timeoutMs: 5000, signal });
+  const rows = payload?.result?.data;
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  return rows
+    .map(r => {
+      const code = String(r?.SECURITY_CODE || "").trim();
+      const name = normalizeSearchQuery(r?.SECURITY_NAME_ABBR || "");
+      if (!/^\d{6}$/.test(code) || !name) return null;
+      const tag = getStockBoardTag(code);
+      return { code, name, py: "", boardLabel: tag.label, allowed: tag.allowed };
+    })
+    .filter(Boolean);
+}
+
+export async function resolveStockQuery(
+  rawQuery,
+  { indexItems = [], extraItems = [], signal = null, allowRemote = true } = {}
+) {
+  const q = normalizeSearchQuery(rawQuery);
+  if (!q) return null;
+  const directCode = normalizeStockCodeInput(q);
+  if (directCode) {
+    const exact = searchStockIndex(directCode, indexItems, { extraItems, limit: 1 })[0];
+    return { code: directCode, name: exact?.name || "" };
+  }
+  const localHits = searchStockIndex(q, indexItems, { extraItems, limit: 5 });
+  if (localHits.length > 0) {
+    return { code: localHits[0].code, name: localHits[0].name };
+  }
+  if (allowRemote) {
+    try {
+      const remoteHits = await searchStockByNameRemote(q, signal);
+      if (remoteHits.length > 0) {
+        return { code: remoteHits[0].code, name: remoteHits[0].name };
+      }
+    } catch {
+      // Ignore remote name-lookup errors; caller shows friendly not-found prompt
+    }
+  }
+  return null;
+}
+
 export function stockToEmSecid(code) {
   const c = String(code || "").trim().slice(-6);
   const market = c.startsWith("6") || c.startsWith("5") ? 1 : 0;

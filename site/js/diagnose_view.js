@@ -1,6 +1,7 @@
 /**
- * Pure HTML renderer for the "诊股" tab (quant diagnosis aligned 100% with live trading model).
- * Combines live model rules + daily_stock_analysis ✓/⚠️/❌ checklist + quant-risk fail-closed integrity.
+ * Pure HTML renderer for the redesigned "诊股" tab (100% aligned with live trading model).
+ * Features: name/pinyin/code autocomplete dropdown, segmented mode control, SVG score ring,
+ * two-row semantic dimension bars, default-collapsed passed checklist, and 2x2 trade-level matrix.
  */
 
 function esc(raw) {
@@ -45,6 +46,11 @@ function fmtSignedYuan(v) {
   return `${sign}${Math.abs(n).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}元`;
 }
 
+function fmtPrice(v) {
+  const n = toFiniteNum(v);
+  return n !== null && n > 0 ? n.toFixed(2) : "--";
+}
+
 function checkIconHtml(status) {
   if (status === "pass") return `<span class="diag-icon pass" aria-label="通过">✓</span>`;
   if (status === "warn") return `<span class="diag-icon warn" aria-label="提示">!</span>`;
@@ -52,35 +58,92 @@ function checkIconHtml(status) {
   return `<span class="diag-icon fail" aria-label="未通过">✕</span>`;
 }
 
-function stageBadgeHtml(stage) {
-  if (stage === "刚启动" || stage === "走强") return `<span class="badge badge-red">${esc(stage)}</span>`;
-  if (stage === "过热") return `<span class="badge badge-warn">${esc(stage)}</span>`;
-  if (stage === "退潮") return `<span class="badge badge-green">${esc(stage)}</span>`;
-  return `<span class="badge">${esc(stage || "非主线前排")}</span>`;
+function stageToneClass(stage) {
+  if (stage === "刚启动" || stage === "走强") return "up";
+  if (stage === "退潮") return "down";
+  if (stage === "过热") return "warn-text";
+  return "";
 }
 
-function verdictBadgeClass(tone) {
-  if (tone === "up") return "badge-red";
-  if (tone === "down") return "badge-green";
-  return "badge-warn";
+function scoreToneClass(score, threshold) {
+  if (score >= threshold) return "tone-up";
+  if (score >= threshold * 0.65) return "tone-warn";
+  return "tone-cool";
 }
 
-function renderCheckGroupHtml(title, items) {
-  if (!Array.isArray(items) || items.length === 0) return "";
-  return `<div class="diag-check-group">
-    <div class="diag-group-title">${esc(title)}</div>
-    <div class="diag-check-list">
-      ${items
-        .map(
-          it => `<div class="diag-check-row">
-            ${checkIconHtml(it.status)}
-            <div class="diag-check-body">
-              <div class="diag-check-label">${esc(it.label)}</div>
-              <div class="muted diag-check-detail">${esc(it.detail)}</div>
-            </div>
-          </div>`
-        )
-        .join("")}
+function dimRatioTone(value, max) {
+  const ratio = max > 0 ? value / max : 0;
+  if (ratio >= 0.72) return "tone-up";
+  if (ratio >= 0.42) return "tone-warn";
+  return "tone-cool";
+}
+
+function renderScoreRingSvg(scoreVal, threshold) {
+  const safeScore = Math.max(0, Math.min(100, Number.isFinite(scoreVal) ? scoreVal : 0));
+  const safeThresh = Math.max(1, Math.min(99, Number.isFinite(threshold) ? threshold : 72));
+  const cx = 46;
+  const cy = 46;
+  const r = 36;
+  const circ = 2 * Math.PI * r;
+  const dashOffset = circ * (1 - safeScore / 100);
+  const tone = scoreToneClass(safeScore, safeThresh);
+
+  // Threshold tick mark along circumference (0% starts at 12 o'clock / -90 deg)
+  const rad = ((-90 + (safeThresh / 100) * 360) * Math.PI) / 180;
+  const x1 = (cx + (r - 5) * Math.cos(rad)).toFixed(2);
+  const y1 = (cy + (r - 5) * Math.sin(rad)).toFixed(2);
+  const x2 = (cx + (r + 5) * Math.cos(rad)).toFixed(2);
+  const y2 = (cy + (r + 5) * Math.sin(rad)).toFixed(2);
+
+  const delta = safeScore - safeThresh;
+  const deltaText = delta >= 0 ? `超门槛 +${delta.toFixed(1)}` : `差 ${Math.abs(delta).toFixed(1)} 分`;
+  const deltaCls = delta >= 0 ? "up" : "muted";
+
+  return `<div class="diag-ring-wrap" role="img" aria-label="量化得分 ${safeScore.toFixed(1)} 分，满分 100，门槛 ${safeThresh} 分">
+    <svg class="diag-ring-svg ${tone}" viewBox="0 0 92 92" width="88" height="88" aria-hidden="true">
+      <circle class="diag-ring-track" cx="${cx}" cy="${cy}" r="${r}" />
+      <circle class="diag-ring-arc" cx="${cx}" cy="${cy}" r="${r}"
+        stroke-dasharray="${circ.toFixed(2)}"
+        stroke-dashoffset="${dashOffset.toFixed(2)}"
+        transform="rotate(-90 ${cx} ${cy})" />
+      <line class="diag-ring-tick" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" />
+      <text class="diag-ring-val num" x="${cx}" y="${cy + 2}" text-anchor="middle">${safeScore.toFixed(1)}</text>
+      <text class="diag-ring-max num" x="${cx}" y="${cy + 17}" text-anchor="middle">/ 100</text>
+    </svg>
+    <div class="diag-ring-delta num ${deltaCls}">${esc(deltaText)}</div>
+  </div>`;
+}
+
+export function renderDiagnoseSuggestHtml(matches = [], activeIdx = -1, query = "") {
+  if (!Array.isArray(matches) || matches.length === 0) {
+    if (!String(query || "").trim()) return "";
+    return `<div class="diag-suggest-empty">未匹配到股票，按回车将尝试实时查询「${esc(query)}」</div>`;
+  }
+  return matches
+    .map((item, idx) => {
+      const active = idx === activeIdx ? " is-active" : "";
+      const boardText = item.allowed ? item.boardLabel : `${item.boardLabel} · 禁买`;
+      const boardCls = item.allowed ? "is-main" : "is-blocked";
+      return `<button type="button" role="option" aria-selected="${idx === activeIdx}" class="diag-suggest-item${active}" data-suggest-code="${esc(item.code)}" data-suggest-name="${esc(item.name)}">
+        <span class="diag-suggest-main">
+          <strong class="diag-suggest-name">${esc(item.name)}</strong>
+          <span class="diag-suggest-code num">${esc(item.code)}</span>
+        </span>
+        <span class="diag-suggest-board ${boardCls}">${esc(boardText)}</span>
+      </button>`;
+    })
+    .join("");
+}
+
+function renderCheckRowHtml(item, groupTag = "") {
+  return `<div class="diag-check-row status-${esc(item.status || "fail")}">
+    ${checkIconHtml(item.status)}
+    <div class="diag-check-body">
+      <div class="diag-check-top">
+        <span class="diag-check-label">${esc(item.label)}</span>
+        ${groupTag ? `<span class="diag-check-source">${esc(groupTag)}</span>` : ""}
+      </div>
+      <div class="diag-check-detail">${esc(item.detail)}</div>
     </div>
   </div>`;
 }
@@ -93,226 +156,377 @@ export function renderDiagnoseTabHtml({
   result = null,
   quickChips = [],
   history = [],
+  indexCount = 0,
 } = {}) {
   const isMidday = mode === "midday";
 
-  // 1. Search & Mode Card
+  // 1. Search & Segmented Mode Card
   const chipsList = [];
   const seen = new Set();
   for (const ch of quickChips || []) {
     if (!ch?.code || seen.has(ch.code)) continue;
     seen.add(ch.code);
+    const active = result && String(result.code) === String(ch.code);
     chipsList.push(
-      `<button type="button" class="bt-chip ${String(codeInput) === String(ch.code) ? "active" : ""}" data-diag-code="${esc(ch.code)}">${esc(ch.name || ch.code)} <span class="muted num">${esc(ch.code)}</span>${ch.tag ? ` · ${esc(ch.tag)}` : ""}</button>`
+      `<button type="button" class="diag-quick-item${active ? " is-active" : ""}" data-diag-code="${esc(ch.code)}">
+        <span class="diag-quick-name">${esc(ch.name || ch.code)}</span>
+        <span class="diag-quick-meta num">${esc(ch.tag || ch.code)}</span>
+      </button>`
     );
   }
   for (const h of history || []) {
     if (!h?.code || seen.has(h.code)) continue;
     seen.add(h.code);
+    const active = result && String(result.code) === String(h.code);
     chipsList.push(
-      `<button type="button" class="bt-chip ${String(codeInput) === String(h.code) ? "active" : ""}" data-diag-code="${esc(h.code)}">${esc(h.name || h.code)} <span class="muted num">${esc(h.code)}</span></button>`
+      `<button type="button" class="diag-quick-item${active ? " is-active" : ""}" data-diag-code="${esc(h.code)}">
+        <span class="diag-quick-name">${esc(h.name || h.code)}</span>
+        <span class="diag-quick-meta num">${esc(h.code)}</span>
+      </button>`
     );
   }
 
-  const searchCard = `<div class="card">
-    <div class="card-header">
-      <span class="card-title">量化模型诊股</span>
-      <span class="badge badge-blue">与实盘同一套规则</span>
+  const indexHint = indexCount > 0 ? `已载入 ${indexCount} 只 A 股` : "支持名称 · 拼音 · 代码";
+  const searchCard = `<section class="card diag-search-card">
+    <div class="diag-card-head">
+      <h2 class="diag-heading">量化诊股</h2>
+      <span class="diag-sub-meta">${esc(indexHint)}</span>
     </div>
     <form id="diagnose-form" class="diag-search-form" novalidate>
-      <input id="diagnose-code-input" name="code" type="text" inputmode="numeric" maxlength="10" placeholder="输入6位股票代码，如 600584" value="${esc(codeInput)}" />
-      <button type="submit" id="btn-diag-run" class="btn btn-primary ${loading ? "is-loading" : ""}" ${loading ? "disabled" : ""}>
-        ${loading ? '<span class="btn-spinner" aria-hidden="true"></span><span>诊股中</span>' : "<span>开始诊股</span>"}
+      <div class="diag-search-wrap">
+        <span class="diag-search-ico" aria-hidden="true">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="9" cy="9" r="6" />
+            <line x1="13.5" y1="13.5" x2="17.5" y2="17.5" />
+          </svg>
+        </span>
+        <input
+          id="diagnose-code-input"
+          name="code"
+          type="text"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          maxlength="24"
+          placeholder="搜股票名称、拼音或代码，如 长电 / cdkj / 600584"
+          value="${esc(codeInput)}"
+          aria-autocomplete="list"
+          aria-controls="diag-suggest-box"
+        />
+        <button type="button" id="btn-diag-clear" class="diag-clear-btn" aria-label="清空输入" ${String(codeInput || "").trim() ? "" : "hidden"}>×</button>
+        <div id="diag-suggest-box" class="diag-suggest-box" role="listbox" aria-label="股票搜索联想" hidden></div>
+      </div>
+      <button type="submit" id="btn-diag-run" class="btn btn-primary diag-submit-btn ${loading ? "is-loading" : ""}" ${loading ? "disabled" : ""}>
+        ${loading ? '<span class="btn-spinner" aria-hidden="true"></span><span>体检中</span>' : "<span>诊股</span>"}
       </button>
     </form>
-    <div class="diag-mode-row" role="tablist" aria-label="诊股模型口径">
-      <button type="button" role="tab" aria-selected="${!isMidday}" class="bt-chip ${!isMidday ? "active" : ""}" data-diag-mode="close">尾盘5维标准 · 门槛72分</button>
-      <button type="button" role="tab" aria-selected="${isMidday}" class="bt-chip ${isMidday ? "active" : ""}" data-diag-mode="midday">午盘6维防骗炮 · 门槛76分</button>
+    <div class="diag-segmented" role="tablist" aria-label="诊股模型口径">
+      <button type="button" role="tab" aria-selected="${!isMidday}" class="diag-seg-btn${!isMidday ? " is-active" : ""}" data-diag-mode="close">尾盘 5 维 · 门槛 72</button>
+      <button type="button" role="tab" aria-selected="${isMidday}" class="diag-seg-btn${isMidday ? " is-active" : ""}" data-diag-mode="midday">午盘 6 维 · 门槛 76</button>
     </div>
     ${
       chipsList.length > 0
-        ? `<div class="diag-chips-wrap">
-            <div class="muted" style="font-size:11.5px;margin-bottom:5px;">快捷诊股</div>
-            <div class="bt-chips">${chipsList.slice(0, 8).join("")}</div>
+        ? `<div class="diag-quick-row">
+            <span class="diag-quick-label">快捷</span>
+            <div class="diag-quick-strip">${chipsList.slice(0, 10).join("")}</div>
           </div>`
         : ""
     }
-  </div>`;
+  </section>`;
 
   if (loading && !result) {
     return `${searchCard}
-      <div class="card">
-        <div class="card-title">正在直连行情、日K线、公告/解禁/预亏与龙虎榜…</div>
-        <div class="signal-foot">手机端本地按实盘同源量化公式实时体检，不经中转服务器。</div>
-      </div>`;
+      <section class="card diag-loading-card">
+        <div class="diag-loading-title">正在直连行情、日 K 线、公告排雷与龙虎榜…</div>
+        <div class="diag-loading-sub">按实盘同一套量化公式在浏览器本地实时体检，不经过中转服务器。</div>
+      </section>`;
   }
 
   if (error) {
     return `${searchCard}
-      <div class="card">
-        <div class="card-title up">诊股拉取失败</div>
-        <div class="signal-foot">${esc(error)}</div>
-      </div>`;
+      <section class="card diag-error-card">
+        <div class="diag-error-title">诊股未完成</div>
+        <div class="diag-error-msg">${esc(error)}</div>
+      </section>`;
   }
 
   if (!result) {
     return `${searchCard}
-      <div class="card">
-        <div class="card-header"><span class="card-title">怎么用量化诊股？</span></div>
-        <div class="guide-step"><strong>1. 严格复用实盘标准</strong>：同一套沪深主板红线、三合一排雷（近30天公告/解禁/预亏）、四指数 20/60 日线深熊门控与 5 维 / 午盘 6 维打分。</div>
-        <div class="guide-step"><strong>2. 结合你的本金算仓</strong>：自动按顶部填好的本金、可用现金、仓位上限与最低 5 元/免 5 佣金算出可买股数和条件单点位；已持有该股还会顺手做卖出体检。</div>
-        <div class="guide-step"><strong>3. 关键数据缺失宁可拦截</strong>：任何排雷或 K 线接口失败时都会直接标红提示，绝不凑合给“可买”。</div>
-      </div>`;
+      <section class="card diag-empty-card">
+        <h3 class="diag-empty-title">输入股票名称、拼音首字母或代码即可体检</h3>
+        <div class="diag-empty-list">
+          <div class="diag-empty-item"><strong>与实盘同一套规则</strong>：沪深主板红线、近30天公告/解禁/预亏三合一排雷、四指数 20/60 日线深熊门控与 5 维/6 维打分。</div>
+          <div class="diag-empty-item"><strong>联动你的本金与持仓</strong>：自动按顶部本金和免5/最低5元费率算可买股数与条件单点位；已持有的股票顺手做卖出体检。</div>
+          <div class="diag-empty-item"><strong>缺失数据宁可拦截</strong>：关键排雷或 K 线接口失败时直接红条拦截，绝不凑合给出可买信号。</div>
+        </div>
+        <div class="diag-disclaimer">诊股模型与实盘策略同源，仅供量化学习与复盘研究，不构成任何证券投资建议。</div>
+      </section>`;
   }
 
-  // 2. Verdict Hero Card
+  // 2. Unified Verdict + Score Ring Hero Card
   const r = result;
   const px = toFiniteNum(r.price);
   const pct = toFiniteNum(r.pctChg);
   const scoreVal = toFiniteNum(r.score) ?? 0;
   const thresh = Number(r.scoreThreshold || 72);
+  const verdictTone = r.verdictTone === "up" ? "up" : r.verdictTone === "down" ? "down" : "warn";
+  const boardName = r.board?.board_name || "未识别板块";
+  const stageName = r.board?.stage || "非当前主线前排";
+  const stageCls = stageToneClass(stageName);
+  const quoteShort = String(r.quoteTime || "").slice(5, 16);
   const missingBanner =
     Array.isArray(r.missingDataLabels) && r.missingDataLabels.length > 0
-      ? `<div class="alert-banner" style="margin:8px 0 0;">数据缺失拦截（fail-closed）：${esc(r.missingDataLabels.join("、"))}拉取失败，禁止按完整买点下单。</div>`
+      ? `<div class="diag-missing-banner">数据缺失拦截：${esc(r.missingDataLabels.join("、"))}拉取失败，禁止按完整买点下单。</div>`
       : "";
 
-  const heroCard = `<div class="card diag-hero-card ${loading ? "is-loading" : ""}">
-    <div class="card-header">
-      <div>
-        <span class="badge ${verdictBadgeClass(r.verdictTone)}">${esc(r.verdictLabel)}</span>
-        ${stageBadgeHtml(r.board?.stage)}
+  const heroCard = `<section class="card diag-hero-card tone-${verdictTone}${loading ? " is-loading" : ""}">
+    <div class="diag-hero-top">
+      <div class="diag-hero-left">
+        <div class="diag-hero-title-row">
+          <h2 class="diag-stock-name">${esc(r.name)}</h2>
+          <span class="diag-stock-code num">${esc(r.code)}</span>
+        </div>
+        <div class="diag-hero-meta">
+          <span>${esc(boardName)}</span>
+          <span class="diag-dot">·</span>
+          <span class="${stageCls}">${esc(stageName)}</span>
+          ${quoteShort ? `<span class="diag-dot">·</span><span class="num">${esc(quoteShort)}</span>` : ""}
+        </div>
+        <div class="diag-hero-price-row num">
+          <strong class="diag-price-big ${pctClass(pct)}">${px !== null ? px.toFixed(2) : "--"}</strong>
+          <span class="diag-price-pct ${pctClass(pct)}">${fmtPct(pct)}</span>
+        </div>
       </div>
-      <span class="muted num" style="font-size:11.5px;">${esc(String(r.quoteTime || "").slice(5, 16))}</span>
+      ${renderScoreRingSvg(scoreVal, thresh)}
     </div>
-    <div class="diag-stock-head">
-      <div class="diag-stock-title">
-        <strong>${esc(r.name)}</strong>
-        <span class="muted num">${esc(r.code)}</span>
-        ${r.board?.board_name ? `<span class="badge">${esc(r.board.board_name)}</span>` : ""}
-      </div>
-      <div class="diag-stock-price num">
-        <strong class="${pctClass(pct)}">${px !== null ? px.toFixed(2) : "--"}</strong>
-        <span class="${pctClass(pct)}" style="font-size:12.5px;font-weight:700;">${fmtPct(pct)}</span>
-      </div>
+    <div class="diag-verdict-box tone-${verdictTone}">
+      <div class="diag-verdict-label">${esc(r.verdictLabel)}</div>
+      <div class="diag-verdict-summary">${esc(r.verdictSummary)}</div>
     </div>
-    <div class="diag-verdict-summary">${esc(r.verdictSummary)}</div>
     ${missingBanner}
-  </div>`;
+  </section>`;
 
   // 3. Holding Exit Checkup Card (if user currently holds this stock)
   let holdingCard = "";
   if (r.holdingCheck) {
     const hc = r.holdingCheck;
     const hasSell = Array.isArray(hc.sellTriggers) && hc.sellTriggers.length > 0;
-    holdingCard = `<div class="card">
-      <div class="card-header">
-        <span class="card-title ${hasSell ? "up" : ""}">你当前持有该股 · 卖出体检</span>
-        <span class="badge ${hasSell ? "badge-red" : "badge-blue"}">${hasSell ? "触发提醒" : "正常持有"}</span>
+    const stageLabel =
+      hc.trailingStage === "trailing_2"
+        ? "高位锁利"
+        : hc.trailingStage === "trailing_1"
+        ? "移动止盈"
+        : hc.trailingStage === "breakeven"
+        ? "已保本"
+        : "初始止损";
+    holdingCard = `<section class="card diag-holding-card${hasSell ? " has-sell" : ""}">
+      <div class="diag-card-head">
+        <h3 class="diag-section-title ${hasSell ? "up" : ""}">持仓卖出体检</h3>
+        <span class="diag-status-text ${hasSell ? "up" : "muted"}">${hasSell ? "触发卖出提醒" : stageLabel}</span>
       </div>
-      <div class="signal-grid num">
-        <div>持仓股数：<strong>${hc.shares}股</strong></div>
-        <div>持仓成本：<strong>${Number(hc.avgCost).toFixed(3)}</strong></div>
-        <div>浮盈亏：<strong class="${pctClass(hc.unrealizedPnl)}">${fmtPct(hc.returnPct)}</strong></div>
-        <div>盈亏额：<strong class="${pctClass(hc.unrealizedPnl)}">${fmtSignedYuan(hc.unrealizedPnl)}</strong></div>
-        <div>当前止损/保本线：<span class="down">${hc.stopLoss > 0 ? hc.stopLoss.toFixed(2) : "--"}</span></div>
-        <div>保护阶段：${esc(hc.trailingStage === "trailing_2" ? "高位锁利" : hc.trailingStage === "trailing_1" ? "移动止盈" : hc.trailingStage === "breakeven" ? "已保本" : "初始止损")}</div>
+      <div class="diag-price-grid num">
+        <div class="diag-price-cell">
+          <span class="diag-cell-k">持仓 / 成本</span>
+          <strong class="diag-cell-v">${hc.shares}股 · ${Number(hc.avgCost).toFixed(2)}</strong>
+        </div>
+        <div class="diag-price-cell">
+          <span class="diag-cell-k">当前浮盈亏</span>
+          <strong class="diag-cell-v ${pctClass(hc.unrealizedPnl)}">${fmtPct(hc.returnPct)}</strong>
+          <span class="diag-cell-sub ${pctClass(hc.unrealizedPnl)}">${fmtSignedYuan(hc.unrealizedPnl)}</span>
+        </div>
+        <div class="diag-price-cell">
+          <span class="diag-cell-k">保护止损线</span>
+          <strong class="diag-cell-v down">${hc.stopLoss > 0 ? hc.stopLoss.toFixed(2) : "--"}</strong>
+        </div>
+        <div class="diag-price-cell">
+          <span class="diag-cell-k">移动保护阶段</span>
+          <strong class="diag-cell-v">${esc(stageLabel)}</strong>
+        </div>
       </div>
       ${
         hasSell
-          ? `<div class="alert-banner" style="margin:8px 0 0;">${esc(hc.sellTriggers.join("；"))}</div>`
-          : `<div class="signal-foot">${esc(hc.actionAdvice)}</div>`
+          ? `<div class="diag-missing-banner" style="margin-top:10px;">${esc(hc.sellTriggers.join("；"))}</div>`
+          : `<div class="diag-foot-note">${esc(hc.actionAdvice)}</div>`
       }
-    </div>`;
+    </section>`;
   }
 
-  // 4. Score Breakdown Card
-  const scorePct = Math.max(0, Math.min(100, scoreVal));
-  const scoreCard = `<div class="card">
-    <div class="card-header">
-      <span class="card-title">${isMidday ? "午盘 6 维量化打分" : "尾盘 5 维量化打分"}</span>
-      <span class="num"><strong class="${scoreVal >= thresh ? "up" : ""}" style="font-size:17px;">${scoreVal.toFixed(1)}</strong> <span class="muted">/ 100 · 门槛 ${thresh}</span></span>
+  // 4. Redesigned Two-Row Dimension Score Breakdown Card
+  const totalPct = Math.max(0, Math.min(100, scoreVal));
+  const totalTone = scoreToneClass(scoreVal, thresh);
+  const dimsHtml = (r.scoreBreakdown || [])
+    .map(item => {
+      const v = toFiniteNum(item.value) ?? 0;
+      const mx = Math.max(1, Number(item.max || 10));
+      const w = Math.max(0, Math.min(100, (v / mx) * 100));
+      const tone = dimRatioTone(v, mx);
+      const cleanNote = String(item.note || "").replace(/\s*\/\s*/g, " · ");
+      return `<div class="diag-dim-item">
+        <div class="diag-dim-head">
+          <div class="diag-dim-title-wrap">
+            <span class="diag-dim-name">${esc(item.label)}</span>
+            ${cleanNote ? `<span class="diag-dim-note">${esc(cleanNote)}</span>` : ""}
+          </div>
+          <span class="diag-dim-score num"><strong class="${tone}">${v.toFixed(1)}</strong><span class="muted">/${mx}</span></span>
+        </div>
+        <div class="diag-dim-track" role="progressbar" aria-valuenow="${v.toFixed(1)}" aria-valuemin="0" aria-valuemax="${mx}">
+          <div class="diag-dim-fill ${tone}" style="width:${w.toFixed(1)}%;"></div>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  const scoreCard = `<section class="card diag-score-card">
+    <div class="diag-card-head">
+      <h3 class="diag-section-title">${isMidday ? "午盘 6 维得分明细" : "尾盘 5 维得分明细"}</h3>
+      <span class="diag-sub-meta num">总分 <strong>${scoreVal.toFixed(1)}</strong> · 门槛 ${thresh}</span>
     </div>
-    <div class="sent-bar-wrap" style="margin-top:4px;">
-      <div class="sent-bar-track">
-        <div class="sent-zone" style="left:${thresh}%;width:${100 - thresh}%;"></div>
-        <div class="sent-fill ${scoreVal >= thresh ? "tone-warm" : "tone-cool"}" style="width:${scorePct}%;"></div>
-        <div class="sent-needle" style="left:${scorePct}%;"></div>
+    <div class="diag-total-wrap">
+      <div class="diag-total-track">
+        <div class="diag-total-fill ${totalTone}" style="width:${totalPct.toFixed(1)}%;"></div>
+        <span class="diag-thresh-line" style="left:${thresh}%;" title="开仓门槛 ${thresh} 分"></span>
+      </div>
+      <div class="diag-total-scale num">
+        <span>0</span>
+        <span class="diag-thresh-label" style="left:${thresh}%;">门槛 ${thresh}</span>
+        <span>100</span>
       </div>
     </div>
-    <div class="sent-comp-list" style="margin-top:10px;">
-      ${(r.scoreBreakdown || [])
-        .map(item => {
-          const v = toFiniteNum(item.value) ?? 0;
-          const mx = Math.max(1, Number(item.max || 10));
-          const w = Math.max(0, Math.min(100, Math.round((v / mx) * 100)));
-          return `<div class="sent-comp-row">
-            <span class="sent-comp-name">${esc(item.label)}</span>
-            <span class="sent-comp-bar"><span class="sent-comp-fill" style="width:${w}%"></span></span>
-            <span class="sent-comp-val num">${v.toFixed(1)}/${mx}</span>
+    <div class="diag-dim-list">${dimsHtml}</div>
+  </section>`;
+
+  // 5. Tiered Checklist Card (Issues Expanded at Top, Passed Collapsed by Default)
+  const taggedAll = [
+    ...(r.hardChecks || []).map(it => ({ ...it, _group: "硬红线" })),
+    ...(r.gateChecks || []).map(it => ({ ...it, _group: "开仓大门" })),
+    ...(r.warningHints || []).map(it => ({ ...it, _group: "节奏提示" })),
+  ];
+  const statusOrder = { fail: 0, missing: 1, warn: 2 };
+  const issues = taggedAll
+    .filter(it => it.status !== "pass")
+    .sort((a, b) => (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9));
+  const passed = taggedAll.filter(it => it.status === "pass");
+  const failCount = issues.filter(it => it.status === "fail" || it.status === "missing").length;
+  const warnCount = issues.filter(it => it.status === "warn").length;
+
+  const summaryParts = [];
+  if (failCount > 0) summaryParts.push(`${failCount} 项未通过`);
+  if (warnCount > 0) summaryParts.push(`${warnCount} 项提示`);
+  if (passed.length > 0) summaryParts.push(`${passed.length} 项通过`);
+
+  const passedHardCnt = passed.filter(it => it._group === "硬红线").length;
+  const passedGateCnt = passed.filter(it => it._group === "开仓大门").length;
+  const passedDescParts = [];
+  if (passedHardCnt > 0) passedDescParts.push(`硬红线 ${passedHardCnt}`);
+  if (passedGateCnt > 0) passedDescParts.push(`大门 ${passedGateCnt}`);
+  const passedDesc = passedDescParts.length > 0 ? `（${passedDescParts.join(" · ")}）` : "";
+
+  const issuesHtml =
+    issues.length > 0
+      ? `<div class="diag-check-list">${issues.map(it => renderCheckRowHtml(it, it._group)).join("")}</div>`
+      : passed.length > 0
+      ? `<div class="diag-all-pass-banner">✓ 硬红线、三合一排雷与开仓大门已全部通过</div>`
+      : "";
+
+  const passedDetailsHtml =
+    passed.length > 0
+      ? `<details class="diag-passed-details">
+          <summary class="diag-passed-summary">
+            <span class="diag-passed-title">✓ ${passed.length} 项已通过${esc(passedDesc)}</span>
+            <span class="diag-passed-open">展开 ▾</span>
+            <span class="diag-passed-close">收起 ▴</span>
+          </summary>
+          <div class="diag-check-list diag-passed-list">
+            ${passed.map(it => renderCheckRowHtml(it, it._group)).join("")}
           </div>
-          ${item.note ? `<div class="muted diag-score-note">${esc(item.note)}</div>` : ""}`;
-        })
-        .join("")}
-    </div>
-  </div>`;
+        </details>`
+      : "";
 
-  // 5. Structured ✓ / ⚠️ / ❌ Checklist Card
-  const checklistCard = `<div class="card">
-    <div class="card-header">
-      <span class="card-title">实盘同源体检清单</span>
-      <span class="muted" style="font-size:11.5px;">✓通过 · ✕拦截 · !提示</span>
+  const checklistCard = `<section class="card diag-check-card">
+    <div class="diag-card-head">
+      <h3 class="diag-section-title">实盘同源体检</h3>
+      <span class="diag-sub-meta num">${esc(summaryParts.join(" · ") || "暂无项目")}</span>
     </div>
-    ${renderCheckGroupHtml("硬红线与三合一排雷", r.hardChecks)}
-    ${renderCheckGroupHtml("大盘、板块与买点大门", r.gateChecks)}
-    ${
-      Array.isArray(r.warningHints) && r.warningHints.length > 0
-        ? renderCheckGroupHtml("短线节奏预警灯（仅作风险提示，不改模型规则）", r.warningHints)
-        : ""
-    }
-  </div>`;
+    ${issuesHtml}
+    ${passedDetailsHtml}
+  </section>`;
 
-  // 6. Trade Levels & Personal Sizing Card
+  // 6. 2x2 Price Matrix & Personal Sizing Card
   const lv = r.levels || {};
   const sz = r.sizing || {};
-  const bePrice = toFiniteNum(lv.breakeven_trigger_price);
   const sizingHtml = !sz.hasAccount
-    ? `<div class="signal-foot">在顶部填写你的本金后，自动按整手、滑点与最低5元/免5佣金算出建议买几百股。</div>`
+    ? `<div class="diag-sizing-strip is-neutral">在顶部填写本金后，自动按整手、滑点与免5/最低5元佣金算出建议买几百股。</div>`
     : sz.eligible && r.canBuy
-    ? `<div class="diag-sizing-box num">
-        <div>建议股数：<strong>${sz.shares}股</strong> · 预计占用 <strong>${fmtYuan(sz.cash_needed)}</strong></div>
-        <div class="muted" style="font-size:11.5px;">往返预估费率 ${((Number(sz.rt_fee_pct) || 0) * 100).toFixed(2)}%${sz.consolidated ? " · 弹性单只集中" : ""}</div>
+    ? `<div class="diag-sizing-strip is-ready num">
+        <div class="diag-sizing-main">建议买入 <strong>${sz.shares}股</strong> · 预计占用 <strong>${fmtYuan(sz.cash_needed)}</strong></div>
+        <div class="diag-sizing-sub">往返预估费率 ${((Number(sz.rt_fee_pct) || 0) * 100).toFixed(2)}%${sz.consolidated ? " · 弹性单只集中" : ""}</div>
       </div>`
-    : `<div class="signal-foot ${r.canBuy ? "" : "muted"}">仓位测算：${esc(sz.reason || (r.canBuy ? "可按本金开仓" : "当前未触发买入，不建议下单"))}</div>`;
+    : `<div class="diag-sizing-strip is-neutral">仓位测算：${esc(sz.reason || (r.canBuy ? "可按本金开仓" : "当前未触发买入，不建议下单"))}</div>`;
 
-  const levelsCard = `<div class="card">
-    <div class="card-header">
-      <span class="card-title">条件单点位与仓位测算</span>
-      <span class="badge ${r.canBuy ? "badge-red" : ""}">${r.canBuy ? "可设条件单" : "仅参考点位"}</span>
+  const levelsCard = `<section class="card diag-levels-card">
+    <div class="diag-card-head">
+      <h3 class="diag-section-title">条件单参考点位</h3>
+      <span class="diag-status-text ${r.canBuy ? "up" : "muted"}">${r.canBuy ? "可设条件单" : "仅参考点位"}</span>
     </div>
-    <div class="signal-grid num">
-      <div>参考价：<strong>${toFiniteNum(lv.ref_price) !== null ? Number(lv.ref_price).toFixed(2) : "--"}</strong></div>
-      <div>追高上限：<strong>${toFiniteNum(lv.max_buy_price) !== null ? Number(lv.max_buy_price).toFixed(2) : "--"}</strong></div>
-      <div>初始止损：<span class="down"><strong>${toFiniteNum(lv.stop_loss) !== null ? Number(lv.stop_loss).toFixed(2) : "--"}</strong></span></div>
-      <div>涨6%保本：<span class="up"><strong>${bePrice !== null && bePrice > 0 ? bePrice.toFixed(2) : "--"}</strong></span></div>
+    <div class="diag-price-grid num">
+      <div class="diag-price-cell">
+        <span class="diag-cell-k">参考现价</span>
+        <strong class="diag-cell-v">${fmtPrice(lv.ref_price)}</strong>
+      </div>
+      <div class="diag-price-cell">
+        <span class="diag-cell-k">追高上限</span>
+        <strong class="diag-cell-v">${fmtPrice(lv.max_buy_price)}</strong>
+      </div>
+      <div class="diag-price-cell">
+        <span class="diag-cell-k">初始止损</span>
+        <strong class="diag-cell-v down">${fmtPrice(lv.stop_loss)}</strong>
+      </div>
+      <div class="diag-price-cell">
+        <span class="diag-cell-k">涨 6% 保本</span>
+        <strong class="diag-cell-v up">${fmtPrice(lv.breakeven_trigger_price)}</strong>
+      </div>
     </div>
-    <div class="signal-foot">移动止盈规则：涨6%上移保本，涨10%高点回撤7%止盈（至少锁2%），涨20%回撤6%止盈，收盘破10日线离场。</div>
-    <div class="signal-foot">放弃条件：${esc(lv.abandon_rule || "--")}</div>
+    <div class="diag-rules-box">
+      <div><strong>移动止盈</strong>：涨 6% 保本，涨 10% 回撤 7% 止盈，涨 20% 回撤 6% 止盈，收盘破 10 日线离场。</div>
+      <div><strong>放弃条件</strong>：${esc(lv.abandon_rule || "--")}</div>
+    </div>
     ${sizingHtml}
-  </div>`;
+  </section>`;
 
-  // 7. Key Technicals Card
+  // 7. Key Technicals & Capital Data Card
   const t = r.technicals || {};
-  const techCard = `<div class="card">
-    <div class="card-header"><span class="card-title">关键均线与资金数据</span></div>
-    <div class="eco-grid num">
-      <div class="eco-cell"><span class="eco-k">5日线 / 10日线</span><strong>${t.ma5 !== null ? t.ma5.toFixed(2) : "--"} / ${t.ma10 !== null ? t.ma10.toFixed(2) : "--"}</strong></div>
-      <div class="eco-cell"><span class="eco-k">20日线 / 10日新高</span><strong>${t.ma20 !== null ? t.ma20.toFixed(2) : "--"} / ${t.high10 !== null ? t.high10.toFixed(2) : "--"}</strong></div>
-      <div class="eco-cell"><span class="eco-k">5日量比 / 折算换手</span><strong>${t.volRatio5d !== null ? `${t.volRatio5d.toFixed(2)}倍` : "--"} / ${t.estTurnoverRate !== null ? `${t.estTurnoverRate.toFixed(1)}%` : "--"}</strong></div>
-      <div class="eco-cell"><span class="eco-k">折算成交 / 主力净流</span><strong>${t.estTurnoverYi !== null ? `${t.estTurnoverYi.toFixed(2)}亿` : "--"} / <span class="${pctClass(t.mainNetInflowYi)}">${t.mainNetInflowYi !== null ? `${t.mainNetInflowYi >= 0 ? "+" : ""}${t.mainNetInflowYi.toFixed(2)}亿` : "--"}</span></strong></div>
-      <div class="eco-cell"><span class="eco-k">5日乖离 / 14日ATR</span><strong>${t.bias5Pct !== null ? `${t.bias5Pct >= 0 ? "+" : ""}${t.bias5Pct.toFixed(1)}%` : "--"} / ${t.atr14Pct !== null ? `${t.atr14Pct.toFixed(1)}%` : "--"}</strong></div>
-      <div class="eco-cell"><span class="eco-k">近5日龙虎榜净买</span><strong class="${pctClass(t.lhbNetBuyYi)}">${t.lhbNetBuyYi !== null ? `${t.lhbNetBuyYi >= 0 ? "+" : ""}${t.lhbNetBuyYi.toFixed(2)}亿` : "近5日未上榜"}</strong></div>
+  const techCard = `<section class="card diag-tech-card">
+    <div class="diag-card-head">
+      <h3 class="diag-section-title">均线与资金数据</h3>
     </div>
-  </div>`;
+    <div class="diag-tech-grid num">
+      <div class="diag-tech-cell">
+        <span class="diag-cell-k">5日 / 10日线</span>
+        <strong class="diag-tech-v">${t.ma5 !== null ? t.ma5.toFixed(2) : "--"} / ${t.ma10 !== null ? t.ma10.toFixed(2) : "--"}</strong>
+      </div>
+      <div class="diag-tech-cell">
+        <span class="diag-cell-k">20日线 / 10日高</span>
+        <strong class="diag-tech-v">${t.ma20 !== null ? t.ma20.toFixed(2) : "--"} / ${t.high10 !== null ? t.high10.toFixed(2) : "--"}</strong>
+      </div>
+      <div class="diag-tech-cell">
+        <span class="diag-cell-k">5日量比 / 换手</span>
+        <strong class="diag-tech-v">${t.volRatio5d !== null ? `${t.volRatio5d.toFixed(2)}倍` : "--"} / ${t.estTurnoverRate !== null ? `${t.estTurnoverRate.toFixed(1)}%` : "--"}</strong>
+      </div>
+      <div class="diag-tech-cell">
+        <span class="diag-cell-k">折算成交 / 主力</span>
+        <strong class="diag-tech-v">${t.estTurnoverYi !== null ? `${t.estTurnoverYi.toFixed(1)}亿` : "--"} / <span class="${pctClass(t.mainNetInflowYi)}">${t.mainNetInflowYi !== null ? `${t.mainNetInflowYi >= 0 ? "+" : ""}${t.mainNetInflowYi.toFixed(2)}亿` : "--"}</span></strong>
+      </div>
+      <div class="diag-tech-cell">
+        <span class="diag-cell-k">5日乖离 / ATR14</span>
+        <strong class="diag-tech-v">${t.bias5Pct !== null ? `${t.bias5Pct >= 0 ? "+" : ""}${t.bias5Pct.toFixed(1)}%` : "--"} / ${t.atr14Pct !== null ? `${t.atr14Pct.toFixed(1)}%` : "--"}</strong>
+      </div>
+      <div class="diag-tech-cell">
+        <span class="diag-cell-k">近5日龙虎榜</span>
+        <strong class="diag-tech-v ${pctClass(t.lhbNetBuyYi)}">${t.lhbNetBuyYi !== null ? `${t.lhbNetBuyYi >= 0 ? "+" : ""}${t.lhbNetBuyYi.toFixed(2)}亿` : "未上榜"}</strong>
+      </div>
+    </div>
+    <div class="diag-disclaimer">诊股模型与实盘策略同源，仅供量化学习与复盘研究，不构成任何证券投资建议。</div>
+  </section>`;
 
   return `${searchCard}${heroCard}${holdingCard}${scoreCard}${checklistCard}${levelsCard}${techCard}`;
 }

@@ -34,6 +34,7 @@ def test_pwa_assets_bootstrap_data_and_no_external_cdns() -> None:
         "data/news_feed.json",
         "data/public_track.json",
         "data/tracked_quotes.json",
+        "data/stocks_index.json",
         "data/backtest/index.json",
     ]
     for rel in required_files:
@@ -62,9 +63,11 @@ def test_pwa_assets_bootstrap_data_and_no_external_cdns() -> None:
         if fp.suffix in (".html", ".css", ".js", ".json", ".webmanifest"):
             rel_posix = fp.relative_to(SITE_DIR).as_posix()
             is_backtest_data = rel_posix.startswith("data/backtest/")
+            is_market_index = rel_posix == "data/stocks_index.json"
             content = fp.read_text(encoding="utf-8")
             if not is_backtest_data:
-                assert "6400" not in content, f"Hardcoded 6400 found in {fp}"
+                if not is_market_index:
+                    assert "6400" not in content, f"Hardcoded 6400 found in {fp}"
                 for phrase in BANNED_AI_PHRASES:
                     assert phrase not in content, f"Banned AI cliché '{phrase}' in {fp}"
             elif fp.name == "index.json":
@@ -168,7 +171,7 @@ def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
     assert "enableMiddayTrading" in app_js
     assert "午盘买入建议" in app_js
     assert "micro_tag" in app_js or "microstructure" in app_js
-    assert "ashare-pwa-shell-v12" in sw_js
+    assert "ashare-pwa-shell-v13" in sw_js
     assert "./js/diagnose.js" in sw_js and "./js/diagnose_view.js" in sw_js
     assert "url.origin !== self.location.origin" in sw_js
 
@@ -216,7 +219,7 @@ def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
 
     # Verify sw.js v9 + independent BACKTEST_CACHE v2 + route priority before generic /data/ + old ?v= cleanup
     sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
-    assert "ashare-pwa-shell-v12" in sw_js
+    assert "ashare-pwa-shell-v13" in sw_js
     assert "ashare-backtest-pack-v2" in sw_js
     assert sw_js.index("/data/backtest/") < sw_js.index('url.pathname.includes("/data/")')
     assert "./js/backtest.js" in sw_js and "./js/backtest_view.js" in sw_js
@@ -274,7 +277,7 @@ def test_task6_expandable_params_pill_drawdown_mode_badges_and_live_views() -> N
     assert ".bt-advanced[open]" in css
 
     # 2. SW cache v9 / v2 synced with app.js cache eviction
-    assert 'SHELL_CACHE = "ashare-pwa-shell-v12"' in sw_js
+    assert 'SHELL_CACHE = "ashare-pwa-shell-v13"' in sw_js
     assert 'BACKTEST_CACHE = "ashare-backtest-pack-v2"' in sw_js
     assert '"ashare-backtest-pack-v2"' in app_js
     assert '"ashare-backtest-pack-v1"' not in app_js
@@ -884,7 +887,7 @@ def test_today_tab_redesign_cleanup_and_diagnose_view() -> None:
     assert 'referrerPolicy: "no-referrer"' in d_path.read_text(encoding="utf-8")
 
     # Diagnose UI assertions:
-    assert "开始诊股" in out["diagEmptyHtml"] and "600584" in out["diagEmptyHtml"]
+    assert 'id="diagnose-code-input"' in out["diagEmptyHtml"] and "600584" in out["diagEmptyHtml"]
     assert "符合实盘开仓条件" in out["diagResultHtml"]
     assert "86.5" in out["diagResultHtml"]
     assert "200股" in out["diagResultHtml"]
@@ -892,6 +895,123 @@ def test_today_tab_redesign_cleanup_and_diagnose_view() -> None:
     for key in ("dashHtml", "compactBoardsHtml", "newsAllHtml", "afterHtml", "diagEmptyHtml", "diagResultHtml"):
         assert "NaN" not in out[key] and "undefined" not in out[key]
         assert "@" not in out[key]
+
+
+def test_diagnose_ui_redesign_and_name_search_autocomplete() -> None:
+    """RED->GREEN tests for redesigned Diagnose UI (SVG ring, 2-row bars, collapsed passed accordion, name autocomplete)."""
+    dv_url = (SITE_DIR / "js" / "diagnose_view.js").resolve().as_uri()
+    css = (SITE_DIR / "css" / "app.css").read_text(encoding="utf-8")
+    app_js = (SITE_DIR / "js" / "app.js").read_text(encoding="utf-8")
+
+    script = f"""
+    import {{ renderDiagnoseTabHtml, renderDiagnoseSuggestHtml }} from {json.dumps(dv_url)};
+
+    const suggestHtml = renderDiagnoseSuggestHtml([
+      {{ code: "600584", name: "长电科技", py: "cdkj", boardLabel: "沪主板", allowed: true }},
+      {{ code: "300750", name: "宁德时代", py: "ndsd", boardLabel: "创业板", allowed: false }},
+    ], 0, "长电");
+
+    const baseRes = {{
+      code: "600584", name: "长电科技", mode: "close",
+      price: 48.45, pctChg: -4.32, quoteTime: "2026-12-25 16:14:00",
+      verdictCode: "WATCH_ONLY", verdictLabel: "暂不满足开仓 · 先观望",
+      verdictTone: "warn", verdictSummary: "个股通过硬红线与排雷，但尚未满足：所属板块主线阶段、量化打分（≥72分）。",
+      canBuy: false, score: 30.5, scoreThreshold: 72,
+      scoreBreakdown: [
+        {{ label: "趋势与量能形态", value: 0.0, max: 30, note: "均线偏弱/形态一般" }},
+        {{ label: "折算换手健康度", value: 10.5, max: 20, note: "2.4%" }},
+        {{ label: "主力净流入占比", value: 10.0, max: 20, note: "中性计分" }},
+      ],
+      board: {{ board_name: "汽车电子", stage: "非当前主线前排", main_rank: 99, in_live_pool: false }},
+      hardChecks: [
+        {{ label: "沪深主板校验", status: "pass", detail: "60/00 沪深主板合规" }},
+        {{ label: "三合一排雷", status: "pass", detail: "无减持解禁预亏" }},
+      ],
+      gateChecks: [
+        {{ label: "大盘趋势大门", status: "pass", detail: "3/4站上20日线" }},
+        {{ label: "所属板块主线阶段", status: "fail", detail: "不在今日前排主线进攻池" }},
+        {{ label: "量化打分（≥72分）", status: "fail", detail: "当前 30.5 分" }},
+      ],
+      warningHints: [{{ label: "当日上影偏长", status: "warn", detail: "上影线 3.2%" }}],
+      levels: {{ ref_price: 48.45, max_buy_price: 49.18, stop_loss: 46.03, breakeven_trigger_price: 51.36, take_profit: 0, abandon_rule: "突破追高上限则放弃" }},
+      sizing: {{ hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: "当前未触发买入" }},
+      technicals: {{ ma5: 49.2, ma10: 50.1, ma20: 47.8, high10: 52.0, volRatio5d: 0.88, estTurnoverRate: 2.4, estTurnoverYi: 15.2, mainNetInflowYi: null, lhbNetBuyYi: null, atr14Pct: 3.1, bias5Pct: -1.5, bias10Pct: -3.3 }},
+      holdingCheck: null,
+      missingDataLabels: [],
+    }};
+
+    const mixedHtml = renderDiagnoseTabHtml({{
+      codeInput: "长电科技", mode: "close", loading: false, error: "",
+      result: baseRes, quickChips: [{{ code: "600584", name: "长电科技", tag: "观察" }}], history: [], indexCount: 5581,
+    }});
+    const allPassHtml = renderDiagnoseTabHtml({{
+      codeInput: "600584", mode: "close", loading: false, error: "",
+      result: {{
+        ...baseRes,
+        verdictCode: "BUY_QUALIFIED", verdictLabel: "符合实盘开仓条件", verdictTone: "up",
+        canBuy: true, score: 86.5,
+        gateChecks: [{{ label: "大盘趋势大门", status: "pass", detail: "3/4站上20日线" }}],
+        warningHints: [],
+      }},
+      quickChips: [], history: [], indexCount: 5581,
+    }});
+    const allFailHtml = renderDiagnoseTabHtml({{
+      codeInput: "300750", mode: "close", loading: false, error: "",
+      result: {{
+        ...baseRes,
+        code: "300750", name: "宁德时代", verdictCode: "HARD_REJECT", verdictLabel: "硬红线否决 · 禁止买入", verdictTone: "down",
+        hardChecks: [{{ label: "沪深主板校验", status: "fail", detail: "非沪深主板" }}],
+        gateChecks: [], warningHints: [],
+      }},
+      quickChips: [], history: [], indexCount: 5581,
+    }});
+
+    console.log(JSON.stringify({{ suggestHtml, mixedHtml, allPassHtml, allFailHtml }}));
+    """
+    proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
+    out = json.loads(proc.stdout)
+
+    # 1. Name/pinyin autocomplete dropdown
+    assert "长电科技" in out["suggestHtml"] and "沪主板" in out["suggestHtml"]
+    assert "宁德时代" in out["suggestHtml"] and "创业板" in out["suggestHtml"] and "禁买" in out["suggestHtml"]
+    assert "is-active" in out["suggestHtml"]
+
+    # 2. Search input supports Chinese names/pinyin (NOT numeric-only), segmented control, single-row quick strip
+    mh = out["mixedHtml"]
+    assert 'inputmode="numeric"' not in mh
+    assert 'id="diag-suggest-box"' in mh
+    assert 'id="btn-diag-clear"' in mh
+    assert "diag-segmented" in mh
+    assert "diag-quick-strip" in mh
+
+    # 3. SVG circular score ring & 2-row dimension progress bars (zero broken sent-bar-wrap/sent-comp-bar)
+    assert "diag-ring-svg" in mh and "<svg" in mh
+    assert "差 41.5 分" in mh
+    assert "diag-dim-item" in mh and "diag-dim-track" in mh and "diag-dim-fill" in mh
+    assert "sent-bar-wrap" not in mh and "sent-comp-bar" not in mh and "sent-needle" not in mh
+
+    # 4. Default-collapsed passed checklist across mixed / all-pass / all-fail states
+    assert '<details class="diag-passed-details">' in mh
+    assert '<details class="diag-passed-details" open' not in mh
+    assert "3 项已通过" in mh
+    assert "所属板块主线阶段" in mh and "当日上影偏长" in mh
+    assert "超门槛 +14.5" in out["allPassHtml"]
+    assert "全部通过" in out["allPassHtml"] and '<details class="diag-passed-details">' in out["allPassHtml"]
+    assert '<details class="diag-passed-details">' not in out["allFailHtml"]
+
+    # 5. 2x2 price matrix + disclaimer + zero NaN/undefined
+    assert "diag-price-grid" in mh
+    assert "不构成任何证券投资建议" in mh
+    for k in ("suggestHtml", "mixedHtml", "allPassHtml", "allFailHtml"):
+        assert "NaN" not in out[k] and "undefined" not in out[k]
+
+    # 6. CSS hygiene & app.js IME-safe integration
+    for cls in (".diag-ring-svg", ".diag-dim-item", ".diag-dim-track", ".diag-dim-fill", ".diag-segmented", ".diag-suggest-box", ".diag-passed-details", ".diag-price-grid"):
+        assert cls in css, f"Missing CSS class {cls}"
+    assert "prefers-reduced-motion" in css
+    assert "ensureStocksIndexLoaded" in app_js
+    assert "updateDiagnoseSuggestDropdown" in app_js
+    assert "resolveStockQuery" in app_js
 
 
 
