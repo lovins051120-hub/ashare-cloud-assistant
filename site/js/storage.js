@@ -281,7 +281,7 @@ export function loadDiagnoseHistory(storage) {
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter(it => it && /^\d{6}$/.test(String(it.code || "")))
-      .slice(0, 6)
+      .slice(0, 10)
       .map(it => ({ code: String(it.code), name: String(it.name || it.code) }));
   } catch {
     return [];
@@ -293,7 +293,7 @@ export function saveDiagnoseHistory(storage, items) {
   if (!store) return;
   const clean = (Array.isArray(items) ? items : [])
     .filter(it => it && /^\d{6}$/.test(String(it.code || "")))
-    .slice(0, 6)
+    .slice(0, 10)
     .map(it => ({ code: String(it.code), name: String(it.name || it.code) }));
   store.setItem(STORAGE_KEYS.DIAGNOSE_HISTORY, JSON.stringify(clean));
 }

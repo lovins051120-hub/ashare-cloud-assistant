@@ -171,7 +171,7 @@ def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
     assert "enableMiddayTrading" in app_js
     assert "午盘买入建议" in app_js
     assert "micro_tag" in app_js or "microstructure" in app_js
-    assert "ashare-pwa-shell-v15" in sw_js
+    assert "ashare-pwa-shell-v16" in sw_js
     assert "./js/diagnose.js" in sw_js and "./js/diagnose_view.js" in sw_js
     assert "url.origin !== self.location.origin" in sw_js
 
@@ -219,7 +219,7 @@ def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
 
     # Verify sw.js v9 + independent BACKTEST_CACHE v2 + route priority before generic /data/ + old ?v= cleanup
     sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
-    assert "ashare-pwa-shell-v15" in sw_js
+    assert "ashare-pwa-shell-v16" in sw_js
     assert "ashare-backtest-pack-v2" in sw_js
     assert sw_js.index("/data/backtest/") < sw_js.index('url.pathname.includes("/data/")')
     assert "./js/backtest.js" in sw_js and "./js/backtest_view.js" in sw_js
@@ -277,7 +277,7 @@ def test_task6_expandable_params_pill_drawdown_mode_badges_and_live_views() -> N
     assert ".bt-advanced[open]" in css
 
     # 2. SW cache v9 / v2 synced with app.js cache eviction
-    assert 'SHELL_CACHE = "ashare-pwa-shell-v15"' in sw_js
+    assert 'SHELL_CACHE = "ashare-pwa-shell-v16"' in sw_js
     assert 'BACKTEST_CACHE = "ashare-backtest-pack-v2"' in sw_js
     assert '"ashare-backtest-pack-v2"' in app_js
     assert '"ashare-backtest-pack-v1"' not in app_js
@@ -822,8 +822,7 @@ def test_today_tab_redesign_cleanup_and_diagnose_view() -> None:
 
     const diagEmptyHtml = renderDiagnoseTabHtml({{
       codeInput: "", mode: "close", loading: false, error: "", result: null,
-      quickChips: [{{ code: "600584", name: "长电科技", tag: "观察" }}],
-      history: [],
+      history: [{{ code: "600584", name: "长电科技" }}],
     }});
     const diagResultHtml = renderDiagnoseTabHtml({{
       codeInput: "600584", mode: "close", loading: false, error: "",
@@ -945,7 +944,11 @@ def test_diagnose_ui_redesign_and_name_search_autocomplete() -> None:
 
     const mixedHtml = renderDiagnoseTabHtml({{
       codeInput: "长电科技", mode: "close", loading: false, error: "",
-      result: baseRes, quickChips: [{{ code: "600584", name: "长电科技", tag: "观察" }}], history: [], indexCount: 5581,
+      result: baseRes, history: [{{ code: "600584", name: "长电科技" }}, {{ code: "600519", name: "贵州茅台" }}], indexCount: 5581,
+    }});
+    const middayModeHtml = renderDiagnoseTabHtml({{
+      codeInput: "长电科技", mode: "midday", loading: false, error: "",
+      result: {{ ...baseRes, mode: "midday", scoreThreshold: 76 }}, history: [], indexCount: 5581,
     }});
     const allPassHtml = renderDiagnoseTabHtml({{
       codeInput: "600584", mode: "close", loading: false, error: "",
@@ -956,7 +959,7 @@ def test_diagnose_ui_redesign_and_name_search_autocomplete() -> None:
         gateChecks: [{{ label: "大盘趋势大门", status: "pass", detail: "3/4站上20日线" }}],
         warningHints: [],
       }},
-      quickChips: [], history: [], indexCount: 5581,
+      history: [], indexCount: 5581,
     }});
     const allFailHtml = renderDiagnoseTabHtml({{
       codeInput: "300750", mode: "close", loading: false, error: "",
@@ -966,10 +969,10 @@ def test_diagnose_ui_redesign_and_name_search_autocomplete() -> None:
         hardChecks: [{{ label: "沪深主板校验", status: "fail", detail: "非沪深主板" }}],
         gateChecks: [], warningHints: [],
       }},
-      quickChips: [], history: [], indexCount: 5581,
+      history: [], indexCount: 5581,
     }});
 
-    console.log(JSON.stringify({{ suggestHtml, suggestLoadingHtml, suggestPinyinEmptyHtml, suggestCnEmptyHtml, mixedHtml, allPassHtml, allFailHtml }}));
+    console.log(JSON.stringify({{ suggestHtml, suggestLoadingHtml, suggestPinyinEmptyHtml, suggestCnEmptyHtml, mixedHtml, middayModeHtml, allPassHtml, allFailHtml }}));
     """
     proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
     out = json.loads(proc.stdout)
@@ -982,13 +985,20 @@ def test_diagnose_ui_redesign_and_name_search_autocomplete() -> None:
     assert "按回车将尝试实时查询" not in out["suggestPinyinEmptyHtml"]
     assert "按回车将尝试实时查询" in out["suggestCnEmptyHtml"]
 
-    # 2. Search input supports Chinese names/pinyin (NOT numeric-only), segmented control (compact 360px copy), single-row quick strip
+    # 2. Search input, plain-language scenario segmented toggle + dynamic hint, and pure history strip with one-tap clear
     mh = out["mixedHtml"]
+    mdh = out["middayModeHtml"]
     assert 'inputmode="numeric"' not in mh
     assert 'id="diag-suggest-box"' in mh
     assert 'id="btn-diag-clear"' in mh
     assert "diag-segmented" in mh
-    assert "尾盘5维 · 72分" in mh and "午盘6维 · 76分" in mh
+    assert "尾盘标准 · 72分" in mh and "午盘防骗炮 · 76分" in mh
+    assert "尾盘5维" not in mh and "午盘6维" not in mh
+    assert "14:30 尾盘与盘后复盘" in mh
+    assert "11:35 午间看盘" in mdh and "防骗炮" in mdh
+    assert "历史记录" in mh and 'id="btn-diag-clear-history"' in mh and "贵州茅台" in mh
+    assert "快捷诊股" not in mh
+    assert 'id="btn-diag-clear-history"' not in mdh  # hidden cleanly when history is empty
     assert "diag-quick-strip" in mh
 
     # 3. SVG circular score ring & 2-row dimension progress bars (zero broken sent-bar-wrap/sent-comp-bar)
@@ -1009,11 +1019,11 @@ def test_diagnose_ui_redesign_and_name_search_autocomplete() -> None:
     # 5. 2x2 price matrix + disclaimer + zero NaN/undefined
     assert "diag-price-grid" in mh
     assert "不构成任何证券投资建议" in mh
-    for k in ("suggestHtml", "suggestLoadingHtml", "suggestPinyinEmptyHtml", "suggestCnEmptyHtml", "mixedHtml", "allPassHtml", "allFailHtml"):
+    for k in ("suggestHtml", "suggestLoadingHtml", "suggestPinyinEmptyHtml", "suggestCnEmptyHtml", "mixedHtml", "middayModeHtml", "allPassHtml", "allFailHtml"):
         assert "NaN" not in out[k] and "undefined" not in out[k]
 
-    # 6. CSS hygiene & app.js retryable lazy loading + IME-safe Tab-out ARIA integration
-    for cls in (".diag-ring-svg", ".diag-dim-item", ".diag-dim-track", ".diag-dim-fill", ".diag-segmented", ".diag-suggest-box", ".diag-passed-details", ".diag-price-grid"):
+    # 6. CSS hygiene & app.js retryable lazy loading + IME-safe Tab-out ARIA + instant clear history + time-based default mode
+    for cls in (".diag-ring-svg", ".diag-dim-item", ".diag-dim-track", ".diag-dim-fill", ".diag-segmented", ".diag-mode-hint", ".diag-history-clear", ".diag-suggest-box", ".diag-passed-details", ".diag-price-grid"):
         assert cls in css, f"Missing CSS class {cls}"
     assert "prefers-reduced-motion" in css
     assert "ensureStocksIndexLoaded" in app_js
@@ -1022,6 +1032,8 @@ def test_diagnose_ui_redesign_and_name_search_autocomplete() -> None:
     assert "keyCode !== 229" in app_js
     assert "updateDiagnoseSuggestDropdown" in app_js
     assert "resolveStockQuery" in app_js
+    assert "getDefaultDiagnoseMode" in app_js
+    assert "btn-diag-clear-history" in app_js
 
 
 def test_safari_apple_touch_icon_and_pwa_png_icons() -> None:

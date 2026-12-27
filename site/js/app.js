@@ -67,7 +67,7 @@ const state = {
   backtestDoneTimer: null,
   backtestCapitalCustomized: false,
   diagnoseCodeInput: "",
-  diagnoseMode: "close",
+  diagnoseMode: getDefaultDiagnoseMode(),
   diagnoseLoading: false,
   diagnoseError: "",
   diagnoseRawData: null,
@@ -98,6 +98,14 @@ function getBeijingNowParts(now = new Date()) {
     dayOfWeek: bj.getUTCDay(), // 0=Sun, 6=Sat
     hhmm: bj.getUTCHours() * 100 + bj.getUTCMinutes(),
   };
+}
+
+function getDefaultDiagnoseMode(now = new Date()) {
+  const { dayOfWeek, hhmm } = getBeijingNowParts(now);
+  if (dayOfWeek >= 1 && dayOfWeek <= 5 && hhmm >= 930 && hhmm <= 1330) {
+    return "midday";
+  }
+  return "close";
 }
 
 function getNextScheduledSlotText(now = new Date()) {
@@ -1292,7 +1300,7 @@ async function runStockDiagnosis(rawQuery, { mode = null, displayLabel = "" } = 
     const nextHist = [
       { code: rawData.code, name: rawData.name },
       ...(state.diagnoseHistory || []).filter(h => h.code !== rawData.code),
-    ].slice(0, 6);
+    ].slice(0, 10);
     state.diagnoseHistory = nextHist;
     st.saveDiagnoseHistory(null, nextHist);
   } catch (err) {
@@ -1310,17 +1318,6 @@ async function runStockDiagnosis(rawQuery, { mode = null, displayLabel = "" } = 
 }
 
 function renderDiagnoseTab() {
-  const quickChips = [];
-  for (const pos of state.account?.positions || []) {
-    quickChips.push({ code: pos.code, name: pos.name, tag: "持仓" });
-  }
-  const card = getActiveCard() || state.latest || {};
-  for (const c of (card.candidates || []).slice(0, 4)) {
-    quickChips.push({ code: c.code, name: c.name, tag: c.qualifies_public_rules ? "前排" : "观察" });
-  }
-  for (const l of (card.lhb_highlights || []).slice(0, 3)) {
-    quickChips.push({ code: l.code, name: l.name, tag: "龙虎榜" });
-  }
   if (state.diagnoseRawData) {
     recomputeDiagnoseResultIfLoaded();
   }
@@ -1330,7 +1327,6 @@ function renderDiagnoseTab() {
     loading: state.diagnoseLoading,
     error: state.diagnoseError,
     result: state.diagnoseResult,
-    quickChips,
     history: state.diagnoseHistory,
     indexCount: Array.isArray(state.stocksIndex) ? state.stocksIndex.length : 0,
   });
@@ -1877,6 +1873,13 @@ function wireEvents() {
       }
       const clearBtn = document.getElementById("btn-diag-clear");
       if (clearBtn) clearBtn.hidden = true;
+      return;
+    }
+
+    if (target.id === "btn-diag-clear-history" || target.closest?.("#btn-diag-clear-history")) {
+      state.diagnoseHistory = [];
+      st.saveDiagnoseHistory(null, []);
+      renderAll();
       return;
     }
     const subTabBtn = target.closest?.("[data-verify-subtab]");

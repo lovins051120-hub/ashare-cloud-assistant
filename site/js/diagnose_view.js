@@ -162,31 +162,19 @@ export function renderDiagnoseTabHtml({
   loading = false,
   error = "",
   result = null,
-  quickChips = [],
   history = [],
   indexCount = 0,
 } = {}) {
   const isMidday = mode === "midday";
 
-  // 1. Search & Segmented Mode Card
-  const chipsList = [];
+  // 1. Search, Plain-Language Mode Toggle & Pure History Bar
+  const historyItems = [];
   const seen = new Set();
-  for (const ch of quickChips || []) {
-    if (!ch?.code || seen.has(ch.code)) continue;
-    seen.add(ch.code);
-    const active = result && String(result.code) === String(ch.code);
-    chipsList.push(
-      `<button type="button" class="diag-quick-item${active ? " is-active" : ""}" data-diag-code="${esc(ch.code)}">
-        <span class="diag-quick-name">${esc(ch.name || ch.code)}</span>
-        <span class="diag-quick-meta num">${esc(ch.tag || ch.code)}</span>
-      </button>`
-    );
-  }
   for (const h of history || []) {
     if (!h?.code || seen.has(h.code)) continue;
     seen.add(h.code);
     const active = result && String(result.code) === String(h.code);
-    chipsList.push(
+    historyItems.push(
       `<button type="button" class="diag-quick-item${active ? " is-active" : ""}" data-diag-code="${esc(h.code)}">
         <span class="diag-quick-name">${esc(h.name || h.code)}</span>
         <span class="diag-quick-meta num">${esc(h.code)}</span>
@@ -195,6 +183,10 @@ export function renderDiagnoseTabHtml({
   }
 
   const indexHint = indexCount > 0 ? `已载入 ${indexCount} 只 A 股` : "支持名称 · 拼音 · 代码";
+  const modeHint = isMidday
+    ? "11:35 午间看盘 · 额外严查早盘均价线与冲高回落防骗炮"
+    : "14:30 尾盘与盘后复盘 · 查趋势/换手/资金/板块地位/龙虎榜";
+
   const searchCard = `<section class="card diag-search-card">
     <div class="diag-card-head">
       <h2 class="diag-heading">量化诊股</h2>
@@ -231,14 +223,18 @@ export function renderDiagnoseTabHtml({
       </button>
     </form>
     <div class="diag-segmented" role="tablist" aria-label="诊股模型口径">
-      <button type="button" role="tab" aria-selected="${!isMidday}" class="diag-seg-btn${!isMidday ? " is-active" : ""}" data-diag-mode="close">尾盘5维 · 72分</button>
-      <button type="button" role="tab" aria-selected="${isMidday}" class="diag-seg-btn${isMidday ? " is-active" : ""}" data-diag-mode="midday">午盘6维 · 76分</button>
+      <button type="button" role="tab" aria-selected="${!isMidday}" class="diag-seg-btn${!isMidday ? " is-active" : ""}" data-diag-mode="close">尾盘标准 · 72分</button>
+      <button type="button" role="tab" aria-selected="${isMidday}" class="diag-seg-btn${isMidday ? " is-active" : ""}" data-diag-mode="midday">午盘防骗炮 · 76分</button>
     </div>
+    <div class="diag-mode-hint">${esc(modeHint)}</div>
     ${
-      chipsList.length > 0
-        ? `<div class="diag-quick-row">
-            <span class="diag-quick-label">快捷</span>
-            <div class="diag-quick-strip">${chipsList.slice(0, 10).join("")}</div>
+      historyItems.length > 0
+        ? `<div class="diag-history-wrap">
+            <div class="diag-history-head">
+              <span class="diag-history-title">历史记录</span>
+              <button type="button" id="btn-diag-clear-history" class="diag-history-clear">清空</button>
+            </div>
+            <div class="diag-quick-strip">${historyItems.slice(0, 10).join("")}</div>
           </div>`
         : ""
     }
@@ -265,7 +261,7 @@ export function renderDiagnoseTabHtml({
       <section class="card diag-empty-card">
         <h3 class="diag-empty-title">输入股票名称、拼音首字母或代码即可体检</h3>
         <div class="diag-empty-list">
-          <div class="diag-empty-item"><strong>与实盘同一套规则</strong>：沪深主板红线、近30天公告/解禁/预亏三合一排雷、四指数 20/60 日线深熊门控与 5 维/6 维打分。</div>
+          <div class="diag-empty-item"><strong>与实盘同一套规则</strong>：沪深主板红线、近30天公告/解禁/预亏三合一排雷、四指数 20/60 日线深熊门控与尾盘标准/午盘防骗炮打分。</div>
           <div class="diag-empty-item"><strong>联动你的本金与持仓</strong>：自动按顶部本金和免5/最低5元费率算可买股数与条件单点位；已持有的股票顺手做卖出体检。</div>
           <div class="diag-empty-item"><strong>缺失数据宁可拦截</strong>：关键排雷或 K 线接口失败时直接红条拦截，绝不凑合给出可买信号。</div>
         </div>
@@ -388,7 +384,7 @@ export function renderDiagnoseTabHtml({
 
   const scoreCard = `<section class="card diag-score-card">
     <div class="diag-card-head">
-      <h3 class="diag-section-title">${isMidday ? "午盘 6 维得分明细" : "尾盘 5 维得分明细"}</h3>
+      <h3 class="diag-section-title">${isMidday ? "午盘防骗炮得分明细" : "尾盘标准得分明细"}</h3>
       <span class="diag-sub-meta num">总分 <strong>${scoreVal.toFixed(1)}</strong> · 门槛 ${thresh}</span>
     </div>
     <div class="diag-total-wrap">
