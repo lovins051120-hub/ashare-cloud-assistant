@@ -583,6 +583,144 @@ def render_slot_report(
     return subject, body
 
 
+def _strip_nested_parens(text: str) -> str:
+    """Flatten nested parenthetical hints like '冰点退潮（空仓观望）' into '冰点退潮·空仓观望'."""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    s = s.replace("（", "·").replace("）", "").replace("(", "·").replace(")", "")
+    return re.sub(r"·{2,}", "·", s).strip("·")
+
+
+def build_afterhours_next_day_plan(
+    payload: Mapping[str, Any],
+    settings_cfg: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build deterministic next-trading-day checklist & plain-trader watch plan for 20:30 summary."""
+    strat = (settings_cfg or {}).get("strategy") or {}
+    mid_cfg = strat.get("midday") or {}
+    sent_min = int(round(float(strat.get("sentiment_buy_min", 45))))
+    sent_max = int(round(float(strat.get("sentiment_buy_max", 82))))
+    mid_min = int(round(float(mid_cfg.get("sentiment_buy_min", 58))))
+    attack_min = int(strat.get("market_regime_attack_min_above", 2))
+
+    regime = payload.get("market_regime") or {}
+    has_regime = bool(regime.get("regime"))
+    above_cnt = int(regime.get("above_count") or 0)
+    total_cnt = int(regime.get("total_count") or 4)
+    regime_ok = regime.get("regime") == "attack"
+
+    sent = payload.get("sentiment") or {}
+    score = sent.get("score")
+    score_val = float(score) if score is not None else None
+    sent_ok = score_val is not None and (sent_min <= score_val <= sent_max)
+    metrics = sent.get("metrics") or {}
+    zb_rate = metrics.get("zb_rate_pct")
+    vol_ratio = metrics.get("vol_ratio_20d")
+    dt_cnt = int(metrics.get("dt_count") or 0)
+    zt_cnt = int(metrics.get("zt_count") or 0)
+
+    boards = list(payload.get("drilled_boards") or [])
+    retreats = list(payload.get("retreat_boards") or [])
+    cands = [c for c in (payload.get("candidates") or []) if c.get("qualifies_public_rules")]
+    news_sum = payload.get("news_summary") or {}
+
+    checks: list[dict[str, Any]] = []
+    if has_regime:
+        gap = max(0, attack_min - above_cnt)
+        checks.append(
+            {
+                "key": "regime",
+                "label": "趋势大门",
+                "passed": regime_ok,
+                "detail": (
+                    f"{above_cnt}/{total_cnt}核心指数站上20日线，已处进攻期"
+                    if regime_ok
+                    else f"{above_cnt}/{total_cnt}站上20日线，还差{gap}个指数回归进攻期"
+                ),
+            }
+        )
+    else:
+        checks.append(
+            {
+                "key": "regime",
+                "label": "趋势大门",
+                "passed": False,
+                "detail": f"需至少{attack_min}/4核心指数站上20日线",
+            }
+        )
+
+    if score_val is None:
+        sent_detail = f"开仓区间 {sent_min}–{sent_max} 分，待盘中实时确认"
+    elif score_val < sent_min:
+        sent_detail = f"当前 {score_val:.0f} 分，距尾盘线 {sent_min} 分差 {sent_min - score_val:.0f} 分，距午盘线 {mid_min} 分差 {mid_min - score_val:.0f} 分"
+    elif score_val > sent_max:
+        sent_detail = f"当前 {score_val:.0f} 分已高于过热线 {sent_max} 分，防高位分歧回落"
+    else:
+        sent_detail = f"当前 {score_val:.0f} 分位于 {sent_min}–{sent_max} 可开仓区间"
+    checks.append({"key": "sentiment", "label": "情绪大门", "passed": sent_ok, "detail": sent_detail})
+
+    eco_ok = (zb_rate is None or float(zb_rate) <= 35.0) and (dt_cnt <= max(zt_cnt, 15))
+    eco_parts = [f"涨停{zt_cnt}/跌停{dt_cnt}"]
+    if zb_rate is not None:
+        eco_parts.append(f"炸板率{float(zb_rate):.1f}%")
+    if vol_ratio is not None:
+        eco_parts.append(f"量能{float(vol_ratio):.2f}倍")
+    checks.append(
+        {
+            "key": "ecology",
+            "label": "封板与量能",
+            "passed": eco_ok,
+            "detail": " · ".join(eco_parts),
+        }
+    )
+
+    if (not has_regime or regime_ok) and sent_ok and cands:
+        stance = "顺势择强，盯紧前排承接"
+    elif score_val is not None and score_val > sent_max:
+        stance = "情绪偏热，只看不追高防分歧"
+    elif (has_regime and not regime_ok) or (score_val is not None and score_val < 30):
+        stance = "守住空仓防线，等放量企稳信号"
+    else:
+        stance = "控制出手节奏，盘中看强弱再定"
+
+    watch_points: list[str] = []
+    if dt_cnt > zt_cnt:
+        watch_points.append(f"09:26 竞价先看跌停家数能否从今日 {dt_cnt} 家大幅收敛，跌停不减不抄底。")
+    elif boards:
+        top_names = "、".join(str(b.get("board_name") or "") for b in boards[:2] if b.get("board_name"))
+        watch_points.append(f"09:26 竞价盯紧今日领涨方向 {top_names} 的前排封单与高开承接。")
+    else:
+        watch_points.append("09:26 竞价先看核心指数开盘强弱与主板前排资金承接，早盘不盲目追高。")
+
+    if cands:
+        watch_points.append(f"11:35 午盘与 14:30 尾盘重点跟踪 {len(cands)} 只达标观察主板股，按条件单执行。")
+    elif score_val is not None and score_val < sent_min:
+        watch_points.append(f"11:35 / 14:30 需情绪回暖至 {sent_min} 分以上且放量才考虑新开仓，达不到继续空仓。")
+    else:
+        watch_points.append("11:35 午盘严门槛防骗炮，14:30 尾盘再结合全天量能与板块持续性确认出手。")
+
+    bull_secs = list(news_sum.get("bullish_sectors") or [])
+    bear_secs = list(news_sum.get("bearish_sectors") or [])
+    if retreats:
+        ret_names = "、".join(str(b.get("board_name") or "") for b in retreats[:2] if b.get("board_name"))
+        watch_points.append(f"风控避坑：远离退潮板块 {ret_names}，有老仓严格按券商止损/10日线纪律执行。")
+    elif bull_secs:
+        watch_points.append(f"消息面催化集中在 {'、'.join(bull_secs[:2])}，明早观察资金是否兑现而非高开砸盘。")
+    elif bear_secs:
+        watch_points.append(f"消息面提示 {'、'.join(bear_secs[:2])} 承压，回避相关弱势票并盯紧持仓防守线。")
+    else:
+        watch_points.append("持仓股以券商条件单止损/移动止盈为准，不盘中情绪化临时改规则。")
+
+    plan_text = stance + "\n" + "\n".join(watch_points) + "\n" + "\n".join(c["detail"] for c in checks)
+    assert_no_ai_cliches(plan_text)
+    return {
+        "stance": stance,
+        "checks": checks,
+        "watch_points": watch_points[:3],
+    }
+
+
 def build_slot_summary_card(slot: str, payload: Mapping[str, Any]) -> dict[str, str]:
     """Build concise plain-trader-vernacular title/headline/subline for public mobile PWA cards."""
     indices = payload.get("indices") or {}
@@ -648,9 +786,23 @@ def build_slot_summary_card(slot: str, payload: Mapping[str, Any]) -> dict[str, 
         subline = "填好你的本金后自动算仓，涨6%抬保本、涨10%移动止盈、破10日线走"
     elif slot == "afterhours":
         s_txt = f"{s_score:.0f}" if s_score is not None else "--"
-        title = f"20:30 总结｜收盘情绪{s_txt} 日终复盘与净值更新"
-        headline = f"收盘大盘情绪{s_txt}分（{s_label}），今日行情与公开验证净值已完成结算。"
-        subline = "打开“账本”将自动结算你本地持仓的止损止盈与净值"
+        metrics = sent.get("metrics") or {}
+        up_cnt = int(metrics.get("up_count") or 0)
+        down_cnt = int(metrics.get("down_count") or 0)
+        vol_ratio = metrics.get("vol_ratio_20d")
+        vol_tag = "放量" if (vol_ratio is not None and float(vol_ratio) >= 1.05) else ("缩量" if (vol_ratio is not None and float(vol_ratio) <= 0.85) else "平量")
+        breadth_tag = "普涨" if up_cnt > down_cnt * 1.4 else ("普跌" if down_cnt > up_cnt * 1.4 else "分化")
+        clean_label = _strip_nested_parens(s_label) or "收盘复盘"
+        if s_score is not None and float(s_score) < 30:
+            title = f"{breadth_tag}{vol_tag}冰点，明日先守空仓等企稳"
+        elif s_score is not None and float(s_score) >= 65:
+            title = f"{breadth_tag}{vol_tag}走强，明日盯紧主线前排承接"
+        elif s_score is not None and float(s_score) >= 45:
+            title = f"盘面{breadth_tag}偏暖，明日去弱留强看核心"
+        else:
+            title = f"盘面{breadth_tag}{vol_tag}偏冷，明日管住手少折腾"
+        headline = f"收盘情绪 {s_txt}/100 · {clean_label}，今日行情与公开验证净值已结算。"
+        subline = "下拉查看五大指数、情绪拆解、主线板块、账户战报与明日计划"
     elif slot == "weekend":
         title = f"周日要闻｜下周重点关注（下个交易日{target_date}）"
         headline = f"周末重磅消息梳理完毕，下个交易日（{target_date}）盘前看竞价承接，不盲目追高。"

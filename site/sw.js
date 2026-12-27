@@ -1,4 +1,4 @@
-const SHELL_CACHE = "ashare-pwa-shell-v9";
+const SHELL_CACHE = "ashare-pwa-shell-v10";
 const BACKTEST_CACHE = "ashare-backtest-pack-v2";
 const SHELL_ASSETS = [
   "./",
@@ -9,6 +9,7 @@ const SHELL_ASSETS = [
   "./js/engine.js",
   "./js/backtest.js",
   "./js/backtest_view.js",
+  "./js/today_view.js",
   "./js/storage.js",
   "./js/charts.js",
   "./js/app.js",

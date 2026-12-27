@@ -54,7 +54,8 @@ from ashare.config import (  # noqa: E402
     now_beijing,
 )
 from ashare.engine.boards import evaluate_boards, load_hot_history, select_drilldown_boards, upsert_hot_history  # noqa: E402
-from ashare.engine.reporting import check_verification_status  # noqa: E402
+from ashare.engine.news_analyzer import analyze_news_batch  # noqa: E402
+from ashare.engine.reporting import build_afterhours_next_day_plan, check_verification_status  # noqa: E402
 from ashare.engine.screener import (  # noqa: E402
     compute_intraday_microstructure,
     compute_market_regime,
@@ -67,6 +68,7 @@ from ashare.engine.sentiment import compute_market_sentiment  # noqa: E402
 from ashare.git_ops import GitPushError, git_commit_and_push  # noqa: E402
 from ashare.site_builder import (  # noqa: E402
     collect_tracked_codes,
+    publish_news_feed,
     publish_public_track_only,
     publish_slot_error,
     publish_slot_success,
@@ -669,6 +671,158 @@ def unlock_public_track_cli(
     }
 
 
+def _extract_lhb_highlights(lhb_by_code: Mapping[str, Mapping[str, Any]], *, max_buy: int = 3, max_sell: int = 2) -> list[dict[str, Any]]:
+    """Select Main Board (60/00) Dragon-Tiger List top net-buy and net-sell highlights."""
+    mb_rows: list[dict[str, Any]] = []
+    for code, rec in (lhb_by_code or {}).items():
+        c = str(rec.get("code") or code).strip()[-6:]
+        if not market_src.is_main_board_stock(c):
+            continue
+        net_yi = round(float(rec.get("net_buy_yi") or 0.0), 2)
+        mb_rows.append(
+            {
+                "code": c,
+                "name": str(rec.get("name") or c).strip(),
+                "net_buy_yi": net_yi,
+                "days_on_list": int(rec.get("days_on_list") or 1),
+                "latest_date": str(rec.get("latest_date") or ""),
+                "latest_reason": str(rec.get("latest_reason") or "").strip()[:36],
+            }
+        )
+    buys = sorted([r for r in mb_rows if r["net_buy_yi"] > 0], key=lambda x: -x["net_buy_yi"])[:max_buy]
+    sells = sorted([r for r in mb_rows if r["net_buy_yi"] < 0], key=lambda x: x["net_buy_yi"])[:max_sell]
+    return buys + sells
+
+
+def _compact_margin_info(margin: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not margin or not margin.get("ok"):
+        return {"ok": False}
+    rz_5d = margin.get("rz_5d_pct")
+    return {
+        "ok": True,
+        "trade_date": str(margin.get("trade_date") or ""),
+        "rzye_yi": round(float(margin.get("rzye_yi") or 0.0), 2),
+        "rz_5d_pct": round(float(rz_5d) * 100.0, 2) if rz_5d is not None else None,
+    }
+
+
+def run_news_refresh(
+    *,
+    dry_run: bool = False,
+    git_push: bool = False,
+    trading_day_only: bool = False,
+    site_data_dir: Path = SITE_DATA_DIR,
+    repo_root: Path = REPO_ROOT,
+    calendar_path: Path | None = None,
+    now_fn: Callable[[], datetime] = now_beijing,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    git_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Refresh only site/data/news_feed.json & manifest.news_updated_at_bj (preserves latest market card)."""
+    now_dt = now_fn()
+    run_time_bj = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    if trading_day_only:
+        try:
+            cal = TradingCalendar.load(calendar_path) if calendar_path is not None else TradingCalendar.load()
+            today_str = now_dt.strftime("%Y-%m-%d")
+            if not cal.is_trading_day(today_str):
+                return {
+                    "ok": True,
+                    "exit_code": EXIT_OK,
+                    "skipped": True,
+                    "action": "news_refresh",
+                    "reason": f"{SKIP_NON_TRADING_DAY}: {today_str} 非交易日，跳过盘中快讯刷新",
+                }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "exit_code": EXIT_DATA_ERROR,
+                "action": "news_refresh",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    try:
+        news_res = risk_src.fetch_fast_news(limit=50)
+        raw_items = list(news_res.get("items") or [])
+        if not raw_items:
+            raise ValueError("快讯接口返回空列表")
+        bundle = analyze_news_batch(raw_items, now_bj=now_dt, max_items=10)
+        source_name = str(news_res.get("source") or "eastmoney")
+    except Exception as exc:  # noqa: BLE001
+        err_text = f"{type(exc).__name__}: {exc}"
+        if not dry_run:
+            publish_news_feed(
+                site_data_dir=site_data_dir,
+                news_bundle={"items": [], "summary": {}},
+                updated_at_bj=run_time_bj,
+                source="none",
+                status="error",
+                error=err_text,
+            )
+            if git_push:
+                try:
+                    git_commit_and_push(
+                        repo_root=repo_root,
+                        paths_to_add=[_rel_path(site_data_dir, repo_root)],
+                        commit_msg=f"chore(news): {now_dt.strftime('%Y-%m-%d %H:%M')} news fetch error",
+                        runner=git_runner,
+                        sleep_fn=sleep_fn,
+                    )
+                except Exception as git_exc:  # noqa: BLE001
+                    return {
+                        "ok": False,
+                        "exit_code": EXIT_INFRA_ERROR,
+                        "action": "news_refresh",
+                        "error": f"{err_text} | git_push_failed: {git_exc}",
+                    }
+        return {
+            "ok": False,
+            "exit_code": EXIT_DATA_ERROR,
+            "action": "news_refresh",
+            "error": err_text,
+        }
+
+    if not dry_run:
+        publish_news_feed(
+            site_data_dir=site_data_dir,
+            news_bundle=bundle,
+            updated_at_bj=run_time_bj,
+            source=source_name,
+            status="ok",
+        )
+
+    git_result: dict[str, Any] | None = None
+    if git_push and not dry_run:
+        try:
+            git_result = git_commit_and_push(
+                repo_root=repo_root,
+                paths_to_add=[_rel_path(site_data_dir, repo_root)],
+                commit_msg=f"chore(news): {now_dt.strftime('%Y-%m-%d %H:%M')} quant news refresh",
+                runner=git_runner,
+                sleep_fn=sleep_fn,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "exit_code": EXIT_INFRA_ERROR,
+                "action": "news_refresh",
+                "error": str(exc),
+            }
+
+    return {
+        "ok": True,
+        "exit_code": EXIT_OK,
+        "skipped": False,
+        "action": "news_refresh",
+        "updated_at_bj": run_time_bj,
+        "source": source_name,
+        "items_count": len(bundle["items"]),
+        "overall_score": bundle["summary"].get("overall_score", 0),
+        "overall_label": bundle["summary"].get("overall_label", ""),
+        "git": git_result,
+    }
+
+
 def run_slot(
     slot: str,
     *,
@@ -676,6 +830,7 @@ def run_slot(
     dry_run: bool = False,
     git_push: bool = False,
     force: bool = False,
+    refresh_news_on_holiday: bool = False,
     data_dir: Path = DATA_DIR,
     site_data_dir: Path = SITE_DATA_DIR,
     repo_root: Path = REPO_ROOT,
@@ -725,6 +880,28 @@ def run_slot(
 
         should_run, target_date, gate_reason = check_slot_schedule_gate(slot, cal, gate_dt)
         if not should_run:
+            if refresh_news_on_holiday:
+                nr = run_news_refresh(
+                    dry_run=dry_run,
+                    git_push=git_push,
+                    trading_day_only=False,
+                    site_data_dir=site_data_dir,
+                    repo_root=repo_root,
+                    calendar_path=calendar_path,
+                    now_fn=now_fn,
+                    sleep_fn=sleep_fn,
+                    git_runner=git_runner,
+                )
+                return {
+                    "ok": bool(nr.get("ok")),
+                    "exit_code": int(nr.get("exit_code", EXIT_OK)),
+                    "skipped": True,
+                    "news_refreshed": bool(nr.get("ok")),
+                    "reason": gate_reason,
+                    "slot": slot,
+                    "code_tag": SKIP_NON_TRADING_DAY,
+                    "news_result": nr,
+                }
             return {
                 "ok": True,
                 "exit_code": EXIT_OK,
@@ -801,6 +978,12 @@ def run_slot(
         decision_gates: dict[str, Any] = {}
         etf_panel: dict[str, Any] = {"ok": False, "items": []}
         top_news: list[dict[str, Any]] = []
+        news_feed_items: list[dict[str, Any]] = []
+        news_summary: dict[str, Any] = {}
+        news_source = "eastmoney"
+        lhb_highlights: list[dict[str, Any]] = []
+        margin_info: dict[str, Any] = {}
+        next_day_plan: dict[str, Any] = {}
         auction_leaders: list[dict[str, Any]] = []
         hot_list_hash = ""
         pt_trades_today: list[dict[str, Any]] = []
@@ -815,12 +998,18 @@ def run_slot(
 
         # ==================== SLOT DISPATCH ====================
         if slot == "premarket":
-            news_res = risk_src.fetch_fast_news(limit=20)
-            top_news = list(news_res.get("items") or [])
+            news_res = risk_src.fetch_fast_news(limit=50)
+            news_source = str(news_res.get("source") or "eastmoney")
+            news_bundle = analyze_news_batch(list(news_res.get("items") or []), now_bj=now_dt, max_items=10)
+            news_feed_items = list(news_bundle["items"])
+            top_news = news_feed_items[:6]
+            news_summary = dict(news_bundle["summary"])
             indices = market_src.fetch_benchmark_indices(expected_trade_date=target_date, allow_previous_trading_day=True, cal=cal)
             data_time = max((q.get("data_time", "") for q in indices.values()), default=data_time) or data_time
-            _safe_degradable(risk_src.fetch_margin_balance, {"ok": False}, "两融数据", degraded_notes)
-            _safe_degradable(lambda: risk_src.fetch_lhb_recent(as_of_date=cal.prev_trading_day(target_date)), {}, "前日龙虎榜", degraded_notes)
+            margin_res = _safe_degradable(risk_src.fetch_margin_balance, {"ok": False}, "两融数据", degraded_notes)
+            margin_info = _compact_margin_info(margin_res)
+            lhb_prev = _safe_degradable(lambda: risk_src.fetch_lhb_recent(as_of_date=cal.prev_trading_day(target_date)), {}, "前日龙虎榜", degraded_notes)
+            lhb_highlights = _extract_lhb_highlights(lhb_prev)
             etf_panel = _safe_degradable(
                 lambda: etf_src.fetch_star_etf_panel(expected_trade_date=target_date, allow_previous_trading_day=True, cal=cal),
                 {"ok": False, "items": []},
@@ -842,8 +1031,12 @@ def run_slot(
                 key=lambda q: (-float(q.get("bid1_amount_yuan") or 0.0), -float(q.get("pct_chg") or 0.0)),
             )[:8]
             data_time = max([q.get("data_time", "") for q in indices.values()] + [q.get("data_time", "") for q in auction_quotes], default=data_time) or data_time
-            news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=10), {"items": []}, "快讯", degraded_notes)
-            top_news = list((news_res or {}).get("items") or [])
+            news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=30), {"items": []}, "快讯", degraded_notes)
+            news_source = str((news_res or {}).get("source") or "eastmoney")
+            news_bundle = analyze_news_batch(list((news_res or {}).get("items") or []), now_bj=now_dt, max_items=10)
+            news_feed_items = list(news_bundle["items"])
+            top_news = news_feed_items[:6]
+            news_summary = dict(news_bundle["summary"])
             etf_panel = _safe_degradable(lambda: etf_src.fetch_star_etf_panel(expected_trade_date=target_date, cal=cal), {"ok": False, "items": []}, "科创ETF", degraded_notes)
 
         elif slot in ("midday", "close_decision"):
@@ -890,9 +1083,15 @@ def run_slot(
             yzt_perf = _safe_degradable(lambda: market_src.fetch_yesterday_zt_performance(target_date, prev_zt_codes=prev_zt_codes or None), {"ok": False, "prev_zt_cnt": None, "prev_zt_avg_pct": None}, "昨涨溢价", degraded_notes)
             ths_board_items, hot_list_hash = _fetch_ths_boards_with_cache_guard(prev_hot_list_hash, degraded_notes)
             margin = _safe_degradable(risk_src.fetch_margin_balance, {"ok": False, "rz_5d_pct": None}, "两融", degraded_notes)
+            margin_info = _compact_margin_info(margin)
             lhb_by_code = _safe_degradable(lambda: risk_src.fetch_lhb_recent(as_of_date=target_date), {}, "龙虎榜", degraded_notes)
-            news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=15), {"items": []}, "快讯", degraded_notes)
-            top_news = list((news_res or {}).get("items") or [])
+            lhb_highlights = _extract_lhb_highlights(lhb_by_code)
+            news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=50), {"items": []}, "快讯", degraded_notes)
+            news_source = str((news_res or {}).get("source") or "eastmoney")
+            news_bundle = analyze_news_batch(list((news_res or {}).get("items") or []), now_bj=now_dt, max_items=10)
+            news_feed_items = list(news_bundle["items"])
+            top_news = news_feed_items[:6]
+            news_summary = dict(news_bundle["summary"])
             etf_panel = _safe_degradable(lambda: etf_src.fetch_star_etf_panel(expected_trade_date=target_date, cal=cal), {"ok": False, "items": []}, "科创ETF", degraded_notes)
 
             data_time = breadth.get("data_time") or (indices.get(default_bench) or {}).get("data_time") or now_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -1174,9 +1373,15 @@ def run_slot(
             yzt_perf = _safe_degradable(lambda: market_src.fetch_yesterday_zt_performance(target_date, prev_zt_codes=prev_zt_codes or None), {"ok": False, "prev_zt_cnt": None, "prev_zt_avg_pct": None}, "昨涨溢价", degraded_notes)
             ths_board_items, hot_list_hash = _fetch_ths_boards_with_cache_guard(prev_hot_list_hash, degraded_notes)
             margin = _safe_degradable(risk_src.fetch_margin_balance, {"ok": False, "rz_5d_pct": None}, "两融", degraded_notes)
+            margin_info = _compact_margin_info(margin)
             lhb_by_code = _safe_degradable(lambda: risk_src.fetch_lhb_recent(as_of_date=target_date), {}, "龙虎榜", degraded_notes)
-            news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=15), {"items": []}, "快讯", degraded_notes)
-            top_news = list((news_res or {}).get("items") or [])
+            lhb_highlights = _extract_lhb_highlights(lhb_by_code)
+            news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=50), {"items": []}, "快讯", degraded_notes)
+            news_source = str((news_res or {}).get("source") or "eastmoney")
+            news_bundle = analyze_news_batch(list((news_res or {}).get("items") or []), now_bj=now_dt, max_items=10)
+            news_feed_items = list(news_bundle["items"])
+            top_news = news_feed_items[:6]
+            news_summary = dict(news_bundle["summary"])
             etf_panel = _safe_degradable(lambda: etf_src.fetch_star_etf_panel(expected_trade_date=target_date, cal=cal), {"ok": False, "items": []}, "科创ETF", degraded_notes)
 
             data_time = breadth.get("data_time") or (indices.get(default_bench) or {}).get("data_time") or f"{target_date} 15:00:00"
@@ -1312,9 +1517,25 @@ def run_slot(
                 "boards_by_code": boards_map,
             }
 
+            next_day_plan = build_afterhours_next_day_plan(
+                {
+                    "market_regime": market_regime,
+                    "sentiment": sentiment,
+                    "drilled_boards": board_eval["drilled_boards"][:10],
+                    "retreat_boards": board_eval["retreat_boards"][:6],
+                    "candidates": public_candidates,
+                    "news_summary": news_summary,
+                },
+                settings,
+            )
+
         elif slot == "weekend":
-            news_res = risk_src.fetch_fast_news(limit=20)
-            top_news = list(news_res.get("items") or [])
+            news_res = risk_src.fetch_fast_news(limit=50)
+            news_source = str(news_res.get("source") or "eastmoney")
+            news_bundle = analyze_news_batch(list(news_res.get("items") or []), now_bj=now_dt, max_items=10)
+            news_feed_items = list(news_bundle["items"])
+            top_news = news_feed_items[:6]
+            news_summary = dict(news_bundle["summary"])
             data_time = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
     except (CalendarExpiredError, Exception) as exc:  # noqa: BLE001
@@ -1377,6 +1598,12 @@ def run_slot(
         "auction_leaders": auction_leaders,
         "etf_panel": etf_panel,
         "top_news": top_news[:6],
+        "news_feed_items": news_feed_items[:10],
+        "news_summary": news_summary,
+        "news_source": news_source,
+        "lhb_highlights": lhb_highlights,
+        "margin_info": margin_info,
+        "next_day_plan": next_day_plan,
         "trades_today": pt_trades_today,
     }
 
@@ -1502,6 +1729,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--site-data-dir", type=Path, default=SITE_DATA_DIR, help="公开网页数据目录（默认 site/data/）")
     parser.add_argument("--unlock-public-track", action="store_true", help="维护者专用：解除公开验证账15%回撤熔断")
     parser.add_argument("--unlock-reason", default="", help="解除公开验证账熔断的复盘说明")
+    parser.add_argument("--refresh-news", action="store_true", help="仅刷新 site/data/news_feed.json（不动最新行情与收盘复盘）")
+    parser.add_argument("--trading-day-only", action="store_true", help="与 --refresh-news 联用：仅交易日执行，节假日静默跳过")
+    parser.add_argument("--refresh-news-on-holiday", action="store_true", help="交易日槽位遇法定节假日时转为仅刷新核心快讯")
     return parser.parse_args(argv)
 
 
@@ -1515,9 +1745,16 @@ def main(argv: list[str] | None = None) -> int:
             data_dir=args.data_dir,
             site_data_dir=args.site_data_dir,
         )
+    elif args.refresh_news:
+        result = run_news_refresh(
+            dry_run=args.dry_run,
+            git_push=args.git_push,
+            trading_day_only=args.trading_day_only,
+            site_data_dir=args.site_data_dir,
+        )
     else:
         if not args.slot:
-            print("必须指定 --slot 或 --unlock-public-track", file=sys.stderr)
+            print("必须指定 --slot、--refresh-news 或 --unlock-public-track", file=sys.stderr)
             return EXIT_DATA_ERROR
         result = run_slot(
             args.slot,
@@ -1525,6 +1762,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             git_push=args.git_push,
             force=args.force,
+            refresh_news_on_holiday=args.refresh_news_on_holiday,
             data_dir=args.data_dir,
             site_data_dir=args.site_data_dir,
         )

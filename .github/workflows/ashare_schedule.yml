@@ -2,18 +2,24 @@ name: A股开源看盘选股调度与手机端发布（GitHub Pages）
 
 on:
   schedule:
-    # 08:25 北京时间（交易日盘前 08:30）
+    # 08:25 北京时间（交易日盘前 08:30；法定节假日顺带刷新核心快讯）
     - cron: "25 0 * * 1-5"
     # 09:25 北京时间（交易日竞价 09:26，短等至 09:25:40）
     - cron: "25 1 * * 1-5"
+    # 10:15 北京时间（交易日早盘快讯刷新，仅更新 news_feed.json，不动行情选股）
+    - cron: "15 2 * * 1-5"
     # 11:35 北京时间（交易日午间复盘）
     - cron: "35 3 * * 1-5"
+    # 13:30 北京时间（交易日午后快讯刷新，仅更新 news_feed.json，不动行情选股）
+    - cron: "30 5 * * 1-5"
     # 14:25 北京时间（交易日尾盘决策 14:30，短等至 14:28:30）
     - cron: "25 6 * * 1-5"
-    # 20:30 北京时间（交易日收盘总结与公开验证净值结算）
+    # 20:30 北京时间（交易日收盘总结与公开验证净值结算；法定节假日顺带刷新核心快讯）
     - cron: "30 12 * * 1-5"
     # 周日 20:00 北京时间（周末重磅要闻与下周关注）
     - cron: "0 12 * * 0"
+    # 周六、周日北京时间 09:00 / 13:00 / 17:00 / 21:00 刷新核心快讯并量化分析（不动周五收盘复盘）
+    - cron: "0 1,5,9,13 * * 6,0"
 
   push:
     branches:
@@ -35,6 +41,7 @@ on:
           - close_decision
           - afterhours
           - weekend
+          - news_refresh
       date:
         description: "可选：指定日期 YYYY-MM-DD（留空按北京时间今日）"
         required: false
@@ -124,12 +131,15 @@ jobs:
               SLOT="${INPUT_SLOT:-close_decision}"
             else
               case "$EVENT_SCHEDULE" in
-                "25 0 * * 1-5")   SLOT="premarket" ;;
-                "25 1 * * 1-5")   SLOT="auction" ;;
-                "35 3 * * 1-5")   SLOT="midday" ;;
-                "25 6 * * 1-5")   SLOT="close_decision" ;;
-                "30 12 * * 1-5")  SLOT="afterhours" ;;
-                "0 12 * * 0")     SLOT="weekend" ;;
+                "25 0 * * 1-5")       SLOT="premarket" ;;
+                "25 1 * * 1-5")       SLOT="auction" ;;
+                "15 2 * * 1-5")       SLOT="news_refresh_intraday" ;;
+                "35 3 * * 1-5")       SLOT="midday" ;;
+                "30 5 * * 1-5")       SLOT="news_refresh_intraday" ;;
+                "25 6 * * 1-5")       SLOT="close_decision" ;;
+                "30 12 * * 1-5")      SLOT="afterhours" ;;
+                "0 12 * * 0")         SLOT="weekend" ;;
+                "0 1,5,9,13 * * 6,0") SLOT="news_refresh" ;;
                 *)
                   echo "未识别的定时表达式: $EVENT_SCHEDULE" >&2
                   echo "slot_exit=2" >> "$GITHUB_OUTPUT"
@@ -138,15 +148,24 @@ jobs:
               esac
             fi
 
-            ARGS=(--slot "$SLOT" --git-push)
-            if [ -n "$INPUT_DATE" ]; then
-              ARGS+=(--date "$INPUT_DATE")
+            if [ "$SLOT" = "news_refresh" ]; then
+              ARGS=(--refresh-news --git-push)
+            elif [ "$SLOT" = "news_refresh_intraday" ]; then
+              ARGS=(--refresh-news --trading-day-only --git-push)
+            else
+              ARGS=(--slot "$SLOT" --git-push)
+              if [ "$SLOT" = "premarket" ] || [ "$SLOT" = "afterhours" ]; then
+                ARGS+=(--refresh-news-on-holiday)
+              fi
+              if [ -n "$INPUT_DATE" ]; then
+                ARGS+=(--date "$INPUT_DATE")
+              fi
+              if [ "$INPUT_FORCE" = "true" ]; then
+                ARGS+=(--force)
+              fi
             fi
             if [ "$INPUT_DRY_RUN" = "true" ]; then
               ARGS+=(--dry-run)
-            fi
-            if [ "$INPUT_FORCE" = "true" ]; then
-              ARGS+=(--force)
             fi
           fi
 

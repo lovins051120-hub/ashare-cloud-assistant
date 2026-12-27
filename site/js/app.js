@@ -3,6 +3,12 @@ import * as bt from "./backtest.js";
 import * as st from "./storage.js";
 import { renderNavComparisonSvg } from "./charts.js";
 import { renderVerifySegmentedTabs, renderBacktestSubTab } from "./backtest_view.js";
+import {
+  renderSentimentDashboardHtml,
+  renderStarEtfCardHtml,
+  renderNewsCardHtml,
+  renderAfterhoursSummaryHtml,
+} from "./today_view.js";
 
 const SLOT_SHORT_LABELS = {
   premarket: "08:30 盘前",
@@ -22,6 +28,8 @@ const state = {
   manifest: null,
   latest: null,
   todayFeed: null,
+  newsFeed: null,
+  newsFilter: "all",
   publicTrack: null,
   trackedQuotes: null,
   selectedHistoryDate: "",
@@ -71,14 +79,29 @@ function getBeijingNowParts(now = new Date()) {
 
 function getNextScheduledSlotText(now = new Date()) {
   const { dayOfWeek, hhmm } = getBeijingNowParts(now);
-  if (dayOfWeek === 6) return "周日 20:00";
-  if (dayOfWeek === 0) return hhmm < 2000 ? "今晚 20:00" : "周一 08:30";
+  if (dayOfWeek === 6) {
+    if (hhmm < 900) return "09:00 快讯";
+    if (hhmm < 1300) return "13:00 快讯";
+    if (hhmm < 1700) return "17:00 快讯";
+    if (hhmm < 2100) return "21:00 快讯";
+    return "周日 09:00 快讯";
+  }
+  if (dayOfWeek === 0) {
+    if (hhmm < 900) return "09:00 快讯";
+    if (hhmm < 1300) return "13:00 快讯";
+    if (hhmm < 1700) return "17:00 快讯";
+    if (hhmm < 2000) return "今晚 20:00";
+    if (hhmm < 2100) return "21:00 快讯";
+    return "周一 08:30";
+  }
   if (hhmm < 830) return "08:30 盘前";
   if (hhmm < 926) return "09:26 竞价";
+  if (hhmm < 1015) return "10:15 快讯";
   if (hhmm < 1135) return "11:35 午间";
+  if (hhmm < 1330) return "13:30 快讯";
   if (hhmm < 1430) return "14:30 尾盘";
   if (hhmm < 2030) return "20:30 收盘";
-  return dayOfWeek === 5 ? "周日 20:00" : "次日 08:30";
+  return dayOfWeek === 5 ? "周六 09:00 快讯" : "次日 08:30";
 }
 
 function formatRelativeAge(updatedAtBj, now = new Date()) {
@@ -103,14 +126,18 @@ function formatRelativeAge(updatedAtBj, now = new Date()) {
 function updateTopbarMetaText() {
   const metaEl = document.getElementById("topbar-meta");
   if (!metaEl || !state.manifest) return;
-  const rawTs = String(state.manifest.updated_at_bj || "");
+  const slotTs = String(state.manifest.updated_at_bj || "");
+  const newsTs = String(state.manifest.news_updated_at_bj || "");
+  const newsNewer = Boolean(newsTs && newsTs > slotTs);
+  const rawTs = newsNewer ? newsTs : slotTs;
   const shortTs = rawTs ? rawTs.slice(5, 16) : "--";
   const age = formatRelativeAge(rawTs);
   if (state.manifest.latest_status === "error") {
-    metaEl.textContent = `数据异常 · ${shortTs}${age ? `(${age})` : ""}`;
+    metaEl.textContent = `数据异常 · ${slotTs.slice(5, 16) || "--"}${formatRelativeAge(slotTs) ? `(${formatRelativeAge(slotTs)})` : ""}`;
     return;
   }
-  metaEl.textContent = `节点更新 ${shortTs}${age ? `(${age})` : ""} · 下次 ${getNextScheduledSlotText()}`;
+  const label = newsNewer ? "快讯更新" : "节点更新";
+  metaEl.textContent = `${label} ${shortTs}${age ? `(${age})` : ""} · 下次 ${getNextScheduledSlotText()}`;
 }
 
 function esc(raw) {
@@ -491,23 +518,27 @@ async function runMultiDayCatchup() {
 }
 
 async function loadAllData({ markSeen = false } = {}) {
-  const [manifest, latest, todayFeed, publicTrack, trackedQuotes] = await Promise.all([
+  const [manifest, latest, todayFeed, publicTrack, trackedQuotes, newsFeed] = await Promise.all([
     fetchJson("./data/manifest.json"),
     fetchJson("./data/latest.json"),
     fetchJson("./data/today_feed.json"),
     fetchJson("./data/public_track.json"),
     fetchJson("./data/tracked_quotes.json"),
+    fetchJson("./data/news_feed.json").catch(() => null),
   ]);
 
   const prevSeen = state.lastSeenUpdatedAt;
   state.manifest = manifest;
   state.latest = latest;
   state.todayFeed = todayFeed;
+  state.newsFeed = newsFeed;
   state.publicTrack = publicTrack;
   state.trackedQuotes = trackedQuotes;
   state.backtestIndex = null;
 
-  const latestTs = String(manifest.updated_at_bj || "");
+  const latestTs = String(manifest.news_updated_at_bj || "") > String(manifest.updated_at_bj || "")
+    ? String(manifest.news_updated_at_bj)
+    : String(manifest.updated_at_bj || "");
   if (markSeen || !prevSeen) {
     state.hasUnreadUpdate = false;
     state.pendingRefreshBanner = false;
@@ -538,7 +569,9 @@ async function pollForUpdates() {
   if (document.visibilityState !== "visible" || !state.manifest) return;
   try {
     const fresh = await fetchJson("./data/manifest.json");
-    if (fresh.updated_at_bj && fresh.updated_at_bj !== state.manifest.updated_at_bj) {
+    const changedSlot = fresh.updated_at_bj && fresh.updated_at_bj !== state.manifest.updated_at_bj;
+    const changedNews = fresh.news_updated_at_bj && fresh.news_updated_at_bj !== state.manifest.news_updated_at_bj;
+    if (changedSlot || changedNews) {
       state.pendingRefreshBanner = true;
       state.hasUnreadUpdate = true;
       renderTopBars();
@@ -699,7 +732,7 @@ function renderTodayTab() {
           <button class="btn btn-ghost btn-sm" id="btn-dismiss-guide" type="button">知道了，收起</button>
         </div>
         <div class="guide-step"><strong>1. 先在顶部填本金</strong>：只保存在你自己手机，填完自动去掉买不起一手的高价股并算好买几百股。</div>
-        <div class="guide-step"><strong>2. 按节点看盘，不用盯盘</strong>：每天只在 <strong>08:30 / 09:26 / 11:35 / 14:30 / 20:30</strong>（及周日 20:00）自动更新，顶部时间是“上次云端抓取时间”，不是秒表。</div>
+        <div class="guide-step"><strong>2. 按节点看盘，不用盯盘</strong>：交易日 <strong>08:30 / 09:26 / 11:35 / 14:30 / 20:30</strong> 更新行情与选股；盘中 <strong>10:15 / 13:30</strong> 与周末每天 4 次（09/13/17/21 点）自动刷新量化快讯。</div>
         <div class="guide-step"><strong>3. 11:35 午盘 + 14:30 尾盘双引擎出击</strong>：11:35 午盘用更严防骗炮标准抓主线启动（13:00 午后挂单），14:30 尾盘补齐剩余仓位；不想午盘操作可在右上角“设置”一键关闭，晚上 20:30 自动结算模拟账。</div>
         <div class="signal-actions">
           <button class="btn btn-accent btn-sm" id="btn-open-full-guide" type="button">查看完整使用说明</button>
@@ -721,8 +754,22 @@ function renderTodayTab() {
       </div>`;
   }
 
+  if (card.slot === "afterhours") {
+    return renderAfterhoursSummaryHtml({
+      card,
+      evalRes,
+      publicTrack: state.publicTrack,
+      manifest: state.manifest,
+      verTag,
+      account: state.account,
+      settings: state.settings,
+      newsFeed: state.newsFeed,
+      newsFilter: state.newsFilter,
+      guideHtml,
+    });
+  }
+
   const sent = card.sentiment || {};
-  const m = sent.metrics || {};
   const hasSent = sent.applicable && sent.score !== null && sent.score !== undefined;
 
   const isMiddayCard = card.slot === "midday";
@@ -749,14 +796,7 @@ function renderTodayTab() {
     heroLine = "你在设置里关闭了午盘操作，本时段只看主板前排观察池，14:30 尾盘再确认出手。";
   }
 
-  const metricsHtml = hasSent
-    ? `<div class="metrics-grid num">
-         <div class="metric-box"><div class="metric-label">大盘情绪</div><div class="metric-val ${sent.score >= 50 ? "up" : "down"}">${Number(sent.score).toFixed(0)}分</div></div>
-         <div class="metric-box"><div class="metric-label">涨 / 跌家数</div><div class="metric-val"><span class="up">${m.up_count ?? 0}</span>/<span class="down">${m.down_count ?? 0}</span></div></div>
-         <div class="metric-box"><div class="metric-label">涨停 / 跌停 / 炸</div><div class="metric-val">${m.zt_count ?? 0}/${m.dt_count ?? 0}/${m.zb_count ?? "--"}</div></div>
-       </div>
-       <div class="signal-foot num">预估全天成交 ${m.est_full_day_turnover_yi ?? m.sh_sz_turnover_yi ?? "--"}亿（较20日均 ${m.vol_ratio_20d ?? "--"} 倍）· ${esc(sent.label || "")}</div>`
-    : "";
+  const metricsHtml = hasSent ? renderSentimentDashboardHtml(card) : "";
 
   // Sell alerts for user's local holdings at 14:30
   let sellHtml = "";
@@ -927,50 +967,20 @@ function renderTodayTab() {
     </div>`;
   }
 
-  // Independent STAR ETF reference panel (hide empty card on news-only slots or when user disabled in settings)
-  const etfs = card.etf_panel?.ok ? card.etf_panel.items || [] : [];
-  const shouldShowEtf =
-    state.settings.showEtfPanel !== false &&
-    (etfs.length > 0 || (card.slot !== "weekend" && card.slot !== "premarket"));
-  const etfHtml = shouldShowEtf
-    ? `<div class="card">
-        <div class="card-header">
-          <span class="card-title">科创ETF风向参考</span>
-          <span class="badge">独立小栏，不顶替主板个股</span>
-        </div>
-        ${
-          etfs.length === 0
-            ? `<div class="muted">本时段科创ETF行情暂缺</div>`
-            : etfs
-                .map(
-                  it => `<div class="list-row num">
-                    <div><strong>${esc(it.name)}</strong> <span class="muted">${esc(it.code)}</span></div>
-                    <div>${Number(it.price).toFixed(3)} <strong class="${pctClass(it.pct_chg)}">${fmtPct(it.pct_chg)}</strong> <span class="muted">${Number(it.amount_yi).toFixed(1)}亿</span></div>
-                  </div>`
-                )
-                .join("")
-        }
-        <div class="signal-foot">仅用于观察科技线大势强弱（含科创半导体588170），不想看可在右上角“设置”关闭。</div>
-      </div>`
-    : "";
+  // Independent STAR ETF reference panel (4-column headered table, footnote removed)
+  const etfHtml = renderStarEtfCardHtml(card, state.settings);
 
   const nonScreeningHint =
     card.slot === "weekend" || card.slot === "premarket" || card.slot === "auction"
       ? `<div class="signal-foot">提示：本节点只梳理消息/竞价，沪深主板选股池会在交易日 11:35 午间、14:30 尾盘和 20:30 收盘自动更新。</div>`
       : "";
 
-  // Top 6 news
-  const news = card.top_news || [];
-  const newsHtml = `<div class="card">
-    <div class="card-header"><span class="card-title">核心快讯</span><span class="muted">原文标题</span></div>
-    ${
-      news.length === 0
-        ? `<div class="muted">暂无重点新增快讯</div>`
-        : news
-            .map(n => `<div class="list-row"><div>${n.is_major ? '<span class="badge badge-red">重点</span> ' : ""}${esc(n.title)}</div><span class="muted num" style="white-space:nowrap;">${esc(String(n.time_bj || "").slice(11, 16))}</span></div>`)
-            .join("")
-    }
-  </div>`;
+  // Quantified news card (prefers freshest news_feed.json)
+  const newsHtml = renderNewsCardHtml({
+    card,
+    newsFeed: state.newsFeed,
+    filter: state.newsFilter,
+  });
 
   const regimeBadgeHtml = formatRegimeBadge(card.market_regime);
   const defensiveBadgeHtml = evalRes.defensiveSingleSlot
@@ -1399,7 +1409,7 @@ function renderAll() {
 function openGuideModal() {
   openModal(`
     <div class="card-header"><span class="card-title">A股开源看盘助手 · 使用说明</span><button class="icon-btn" id="modal-close" type="button">关闭</button></div>
-    <div class="guide-step"><strong>一、这工具是怎么更新的？（为什么时间不是每秒跳）</strong><br/>这不是每秒闪动的行情软件，而是云端机器人每天按 <strong>6 个固定节点</strong>（北京时间 08:30 盘前、09:26 竞价、11:35 午间、14:30 尾盘、20:30 收盘总结，以及周日 20:00 周末要闻）自动拉数据、算规则并推到页面。顶部显示的是“最近一次云端抓取时间”和“下次自动更新时间”。</div>
+    <div class="guide-step"><strong>一、这工具是怎么更新的？（为什么时间不是每秒跳）</strong><br/>这不是每秒闪动的行情软件，而是云端机器人按固定节点自动拉数据、算规则并推到页面：交易日 <strong>08:30 盘前、09:26 竞价、11:35 午间、14:30 尾盘、20:30 收盘总结</strong> 负责全量行情与选股；盘中 <strong>10:15 / 13:30</strong> 及 <strong>周末每天 4 次（09/13/17/21 点）</strong> 单独刷新核心快讯与多空量化分析，不会冲掉周五收盘复盘。</div>
     <div class="guide-step"><strong>二、实操 4 步走</strong><br/>
       1. <strong>顶部填本金</strong>：填你准备拿来炒股的金额（只存在你手机本地浏览器，绝不上传），点“确认重算”。<br/>
       2. <strong>右上角调参数</strong>：点“设置”可改券商佣金、是否“免5”、最多持仓 1 只还是 2 只、对标哪个大盘指数，以及是否显示科创ETF参考栏。<br/>
@@ -1477,8 +1487,11 @@ function wireEvents() {
     if (btn) btn.textContent = "同步中";
     try {
       await loadAllData({ markSeen: true });
-      const ts = String(state.manifest?.updated_at_bj || "").slice(5, 16) || "--";
-      state.refreshNotice = `已同步最新云端节点（${ts}），页面按每日6个交易节点自动更新`;
+      const slotTs = String(state.manifest?.updated_at_bj || "");
+      const newsTs = String(state.manifest?.news_updated_at_bj || "");
+      const latestAny = newsTs > slotTs ? newsTs : slotTs;
+      const ts = latestAny.slice(5, 16) || "--";
+      state.refreshNotice = `已同步最新云端数据（${ts}）`;
       renderTopBars();
       setTimeout(() => {
         state.refreshNotice = "";
@@ -1603,6 +1616,31 @@ function wireEvents() {
     if (target.id === "btn-bt-toggle-trades") {
       state.backtestShowAllTrades = !state.backtestShowAllTrades;
       renderAll();
+      return;
+    }
+
+    const newsFilterBtn = target.closest?.("[data-news-filter]");
+    if (newsFilterBtn) {
+      const nextF = newsFilterBtn.dataset.newsFilter;
+      if (nextF && state.newsFilter !== nextF) {
+        state.newsFilter = nextF;
+        renderAll();
+      }
+      return;
+    }
+
+    const gotoTabBtn = target.closest?.("[data-goto-tab]");
+    if (gotoTabBtn && gotoTabBtn.dataset.gotoTab) {
+      state.tab = gotoTabBtn.dataset.gotoTab;
+      if (state.tab === "verify" && state.selectedHistoryDate && !state.selectedHistoryDoc) {
+        try {
+          state.selectedHistoryDoc = await fetchJson(`./data/history/${state.selectedHistoryDate}.json`);
+        } catch {
+          state.selectedHistoryDoc = null;
+        }
+      }
+      renderAll();
+      window.scrollTo({ top: 0, behavior: "smooth" });
       return;
     }
 

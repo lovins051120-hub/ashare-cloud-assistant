@@ -345,3 +345,105 @@ def test_site_builder_exposes_market_regime_trailing_and_global_drawdown(tmp_pat
     assert pt_json["positions"][0]["peak_price"] == 11.5
     assert pt_json["positions"][0]["trailing_stage"] == "trailing_1"
 
+
+def test_publish_news_feed_updates_manifest_without_touching_latest_or_today_feed(tmp_path: Path) -> None:
+    from ashare.site_builder import publish_news_feed
+
+    settings = load_settings()
+    site_data = tmp_path / "site_data"
+    snaps = tmp_path / "snapshots"
+    pt_state = init_public_track_state(as_of_date="2026-12-25")
+
+    payload = _sample_slot_payload("afterhours", "2026-12-25")
+    payload["margin_info"] = {"ok": True, "trade_date": "2026-12-25", "rzye_yi": 18234.5, "rz_5d_pct": -0.88}
+    payload["lhb_highlights"] = [
+        {"code": "600501", "name": "强势主板A", "net_buy_yi": 1.25, "days_on_list": 1, "latest_date": "2026-12-25", "latest_reason": "涨幅偏离值达7%"},
+    ]
+    payload["news_summary"] = {
+        "overall_score": 25, "overall_direction": "bullish", "overall_label": "偏多催化",
+        "bullish_count": 1, "neutral_count": 0, "bearish_count": 0,
+        "bullish_sectors": ["大金融"], "bearish_sectors": [],
+        "market_impact_note": "消息面偏暖，盯紧开盘承接。",
+    }
+    payload["next_day_plan"] = {
+        "stance": "守住空仓等企稳",
+        "checks": [{"key": "regime", "label": "趋势门", "passed": False, "detail": "0/4站上20日线"}],
+        "watch_points": ["竞价看跌停家数是否锐减"],
+    }
+
+    publish_slot_success(
+        site_data_dir=site_data,
+        snapshots_dir=snaps,
+        slot="afterhours",
+        target_trade_date="2026-12-25",
+        run_time_bj="2026-12-25 20:30:00",
+        slot_payload=payload,
+        public_track_state=pt_state,
+        public_track_nav_rows=[],
+        public_track_trades=[],
+        tracked_quotes=None,
+        eod_settlement=None,
+        verification_status={"verified": False, "tag": "【未验证】", "span_days": 0, "snapshot_days": 1},
+        calendar_renewal_warning="",
+        settings_cfg=settings,
+    )
+
+    latest_before = (site_data / "latest.json").read_text(encoding="utf-8")
+    feed_before = (site_data / "today_feed.json").read_text(encoding="utf-8")
+    latest_obj = json.loads(latest_before)
+    assert latest_obj["lhb_highlights"][0]["code"] == "600501"
+    assert latest_obj["margin_info"]["rzye_yi"] == 18234.5
+    assert latest_obj["next_day_plan"]["stance"] == "守住空仓等企稳"
+    assert latest_obj["news_summary"]["overall_score"] == 25
+    assert (site_data / "news_feed.json").exists()
+
+    # Weekend refresh updates ONLY news_feed.json and manifest.news_updated_at_bj
+    weekend_bundle = {
+        "items": [
+            {
+                "title": "央行宣布全面降准0.5个百分点",
+                "summary": "释放长期流动性。",
+                "time_bj": "2026-12-27 12:30:00",
+                "source": "eastmoney",
+                "is_major": True,
+                "score": 68,
+                "direction": "bullish",
+                "direction_label": "利多",
+                "impact_level": "强",
+                "scope": "大盘宏观",
+                "affected_sectors": ["大金融"],
+                "matched_signals": ["全面降准"],
+                "analysis_note": "命中全面降准信号，偏暖提振大盘风险偏好。",
+            }
+        ],
+        "summary": {
+            "overall_score": 68, "overall_direction": "bullish", "overall_label": "明显利多",
+            "bullish_count": 1, "neutral_count": 0, "bearish_count": 0,
+            "bullish_sectors": ["大金融"], "bearish_sectors": [],
+            "market_impact_note": "最新消息面整体偏暖，下个交易日开盘盯紧承接。",
+        },
+    }
+    nf_path = publish_news_feed(
+        site_data_dir=site_data,
+        news_bundle=weekend_bundle,
+        updated_at_bj="2026-12-27 13:00:00",
+        source="eastmoney",
+        status="ok",
+    )
+    assert nf_path.exists()
+    assert (site_data / "latest.json").read_text(encoding="utf-8") == latest_before
+    assert (site_data / "today_feed.json").read_text(encoding="utf-8") == feed_before
+
+    nf_doc = json.loads(nf_path.read_text(encoding="utf-8"))
+    assert nf_doc["status"] == "ok"
+    assert nf_doc["updated_at_bj"] == "2026-12-27 13:00:00"
+    assert nf_doc["summary"]["overall_score"] == 68
+    assert nf_doc["items"][0]["direction"] == "bullish"
+
+    manifest = json.loads((site_data / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["news_updated_at_bj"] == "2026-12-27 13:00:00"
+    assert manifest["news_status"] == "ok"
+    assert manifest["latest_trade_date"] == "2026-12-25"
+    assert manifest["latest_slot"] == "afterhours"
+
+

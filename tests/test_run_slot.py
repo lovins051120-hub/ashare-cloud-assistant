@@ -577,14 +577,21 @@ def test_github_pages_workflow_contract() -> None:
     expected_crons = [
         "25 0 * * 1-5",
         "25 1 * * 1-5",
+        "15 2 * * 1-5",
         "35 3 * * 1-5",
+        "30 5 * * 1-5",
         "25 6 * * 1-5",
         "30 12 * * 1-5",
         "0 12 * * 0",
+        "0 1,5,9,13 * * 6,0",
     ]
     for expr in expected_crons:
         assert f'cron: "{expr}"' in text
         assert f'"{expr}")' in text
+    assert "--refresh-news" in text
+    assert "--trading-day-only" in text
+    assert "--refresh-news-on-holiday" in text
+    assert "news_refresh" in text
 
     assert "pages: write" in text
     assert "id-token: write" in text
@@ -861,5 +868,119 @@ def test_live_market_regime_3of4_degrade_2of4_fatal_and_zero_timeout_ma10(
         sleep_fn=lambda _: None,
     )
     assert r_short["exit_code"] == 2 and not r_short["ok"]
+
+
+def test_refresh_news_mode_holiday_guard_error_handling_and_afterhours_enrichment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    site_data = tmp_path / "site" / "data"
+    _install_mock_sources(monkeypatch, target_date="2026-12-25", quote_time="2026-12-25 15:00:00")
+    monkeypatch.setattr(
+        rs.risk_src,
+        "fetch_lhb_recent",
+        lambda **kw: {
+            "600501": {"code": "600501", "name": "强势主板A", "days_on_list": 1, "net_buy_yuan": 1.8e8, "net_buy_yi": 1.8, "latest_date": "2026-12-25", "latest_reason": "涨幅偏离值达7%"},
+            "300750": {"code": "300750", "name": "创业板排除", "days_on_list": 1, "net_buy_yuan": 2.5e8, "net_buy_yi": 2.5, "latest_date": "2026-12-25", "latest_reason": "创业板应过滤"},
+            "000888": {"code": "000888", "name": "主板流出B", "days_on_list": 2, "net_buy_yuan": -0.95e8, "net_buy_yi": -0.95, "latest_date": "2026-12-25", "latest_reason": "换手率达20%"},
+        },
+    )
+    monkeypatch.setattr(
+        rs.risk_src,
+        "fetch_fast_news",
+        lambda limit=50: {
+            "ok": True,
+            "source": "eastmoney",
+            "items": [
+                {"title": "央行宣布降准0.5个百分点释放流动性", "summary": "支持实体经济。", "time_bj": "2026-12-25 19:30:00", "is_major": True, "source": "eastmoney"},
+                {"title": "麦当劳中国回应河南餐厅暂停营业", "summary": "餐饮门店调整。", "time_bj": "2026-12-25 19:40:00", "is_major": False, "source": "eastmoney"},
+            ],
+        },
+    )
+
+    # 1. Afterhours populates lhb_highlights (Main Board only), margin_info, news_summary, next_day_plan, and avoids nested parentheses
+    r_ah = rs.run_slot(
+        "afterhours",
+        data_dir=data_dir,
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 25, 20, 30, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_ah["exit_code"] == 0
+    latest_ah = json.loads((site_data / "latest.json").read_text(encoding="utf-8"))
+    assert "（" not in latest_ah["summary"]["headline"] or "））" not in latest_ah["summary"]["headline"]
+    lhb_codes = [x["code"] for x in latest_ah["lhb_highlights"]]
+    assert "600501" in lhb_codes and "000888" in lhb_codes and "300750" not in lhb_codes
+    assert latest_ah["margin_info"]["ok"] is True
+    assert latest_ah["news_summary"]["overall_direction"] == "bullish"
+    assert latest_ah["next_day_plan"]["checks"]
+    assert all("麦当劳" not in it["title"] for it in latest_ah["top_news"])
+
+    latest_raw_before = (site_data / "latest.json").read_text(encoding="utf-8")
+
+    # 2. Weekend news refresh updates news_feed.json WITHOUT modifying Friday's latest.json
+    monkeypatch.setattr(
+        rs.risk_src,
+        "fetch_fast_news",
+        lambda limit=50: {
+            "ok": True,
+            "source": "eastmoney",
+            "items": [
+                {"title": "半导体国产光刻机迎来重大突破", "summary": "国产替代加速落地。", "time_bj": "2026-12-27 12:40:00", "is_major": True, "source": "eastmoney"},
+            ],
+        },
+    )
+    r_wk = rs.run_news_refresh(
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 27, 13, 0, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_wk["exit_code"] == 0 and r_wk["ok"] is True
+    assert (site_data / "latest.json").read_text(encoding="utf-8") == latest_raw_before
+    nf = json.loads((site_data / "news_feed.json").read_text(encoding="utf-8"))
+    assert nf["updated_at_bj"] == "2026-12-27 13:00:00"
+    assert nf["items"][0]["affected_sectors"] == ["半导体"]
+
+    # 3. Intraday --trading-day-only silently skips on Sunday
+    r_skip = rs.run_news_refresh(
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        trading_day_only=True,
+        now_fn=lambda: datetime(2026, 12, 27, 10, 15, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_skip["exit_code"] == 0 and r_skip["skipped"] is True
+
+    # 4. Holiday fallback via run_slot(..., refresh_news_on_holiday=True) refreshes news_feed without touching latest.json
+    r_hol = rs.run_slot(
+        "premarket",
+        data_dir=data_dir,
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        refresh_news_on_holiday=True,
+        now_fn=lambda: datetime(2026, 12, 27, 8, 30, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_hol["exit_code"] == 0 and r_hol["news_refreshed"] is True
+    assert (site_data / "latest.json").read_text(encoding="utf-8") == latest_raw_before
+
+    # 5. All news sources failing writes status="error" to news_feed.json and exits 2 (never fabricates news)
+    def _boom_news(limit=50):
+        raise RuntimeError("all news sources unreachable")
+
+    monkeypatch.setattr(rs.risk_src, "fetch_fast_news", _boom_news)
+    r_err = rs.run_news_refresh(
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 27, 17, 0, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_err["exit_code"] == 2 and r_err["ok"] is False
+    nf_err = json.loads((site_data / "news_feed.json").read_text(encoding="utf-8"))
+    assert nf_err["status"] == "error"
+    assert nf_err["items"] == []
+
 
 

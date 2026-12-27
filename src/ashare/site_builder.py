@@ -255,6 +255,8 @@ def _build_manifest(
     available_dates: list[str],
     settled_dates: list[str],
     settings_cfg: Mapping[str, Any],
+    news_updated_at_bj: str = "",
+    news_status: str = "ok",
 ) -> dict[str, Any]:
     val_cfg = settings_cfg.get("validation") or {}
     bench_cfg = settings_cfg.get("benchmark") or {}
@@ -262,6 +264,8 @@ def _build_manifest(
     return {
         "schema_version": SCHEMA_VERSION,
         "updated_at_bj": updated_at_bj,
+        "news_updated_at_bj": news_updated_at_bj or updated_at_bj,
+        "news_status": news_status,
         "latest_trade_date": latest_trade_date,
         "latest_slot": latest_slot,
         "latest_status": latest_status,
@@ -284,6 +288,37 @@ def _build_manifest(
             for code in PUBLIC_BENCHMARK_CODES
         },
     }
+
+
+def publish_news_feed(
+    *,
+    site_data_dir: Path = SITE_DATA_DIR,
+    news_bundle: Mapping[str, Any],
+    updated_at_bj: str,
+    source: str = "eastmoney",
+    status: str = "ok",
+    error: str = "",
+) -> Path:
+    """Write standalone site/data/news_feed.json and patch manifest.json without touching market cards."""
+    feed_obj: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "status": status,
+        "updated_at_bj": updated_at_bj,
+        "source": source,
+        "error": str(error or "").strip()[:240],
+        "summary": dict(news_bundle.get("summary") or {}),
+        "items": list(news_bundle.get("items") or [])[:10],
+    }
+    nf_path = _write_json(site_data_dir / "news_feed.json", feed_obj)
+
+    manifest_path = site_data_dir / "manifest.json"
+    if manifest_path.exists():
+        manifest = _read_json_safe(manifest_path)
+        if manifest:
+            manifest["news_updated_at_bj"] = updated_at_bj
+            manifest["news_status"] = status
+            _write_json(manifest_path, manifest)
+    return nf_path
 
 
 def publish_public_track_only(
@@ -346,6 +381,10 @@ def publish_slot_success(
         "auction_leaders": list(slot_payload.get("auction_leaders") or [])[:8],
         "etf_panel": slot_payload.get("etf_panel") or {"ok": False, "items": []},
         "top_news": list(slot_payload.get("top_news") or [])[:6],
+        "news_summary": slot_payload.get("news_summary") or {},
+        "lhb_highlights": list(slot_payload.get("lhb_highlights") or [])[:5],
+        "margin_info": slot_payload.get("margin_info") or {},
+        "next_day_plan": slot_payload.get("next_day_plan") or {},
         "trades_today": list(slot_payload.get("trades_today") or [])[:10],
     }
 
@@ -357,6 +396,20 @@ def publish_slot_success(
         new_card=latest_obj,
     )
     written["today_feed"] = site_data_dir / "today_feed.json"
+    news_items_full = list(slot_payload.get("news_feed_items") or slot_payload.get("top_news") or [])[:10]
+    if news_items_full or slot_payload.get("news_summary"):
+        written["news_feed"] = _write_json(
+            site_data_dir / "news_feed.json",
+            {
+                "schema_version": SCHEMA_VERSION,
+                "status": "ok",
+                "updated_at_bj": run_time_bj,
+                "source": str(slot_payload.get("news_source") or "eastmoney"),
+                "error": "",
+                "summary": dict(slot_payload.get("news_summary") or {}),
+                "items": news_items_full,
+            },
+        )
     written["public_track"] = publish_public_track_only(
         site_data_dir=site_data_dir,
         public_track_state=public_track_state,
@@ -396,6 +449,7 @@ def publish_slot_success(
     written["history"] = _write_json(hist_path, hist_doc)
 
     available_dates, settled_dates = _scan_history_dates(hist_dir, keep_days=keep_days)
+    prev_manifest = _read_json_safe(site_data_dir / "manifest.json")
     manifest_obj = _build_manifest(
         updated_at_bj=run_time_bj,
         latest_trade_date=target_trade_date,
@@ -407,6 +461,8 @@ def publish_slot_success(
         available_dates=available_dates,
         settled_dates=settled_dates,
         settings_cfg=settings_cfg,
+        news_updated_at_bj=run_time_bj if "news_feed" in written else str(prev_manifest.get("news_updated_at_bj") or run_time_bj),
+        news_status="ok" if "news_feed" in written else str(prev_manifest.get("news_status") or "ok"),
     )
     written["manifest"] = _write_json(site_data_dir / "manifest.json", manifest_obj)
     return written
@@ -478,6 +534,7 @@ def publish_slot_error(
     written["today_feed"] = site_data_dir / "today_feed.json"
 
     available_dates, settled_dates = _scan_history_dates(site_data_dir / "history", keep_days=keep_days)
+    prev_manifest = _read_json_safe(site_data_dir / "manifest.json")
     manifest_obj = _build_manifest(
         updated_at_bj=run_time_bj,
         latest_trade_date=target_trade_date,
@@ -489,6 +546,8 @@ def publish_slot_error(
         available_dates=available_dates,
         settled_dates=settled_dates,
         settings_cfg=settings_cfg,
+        news_updated_at_bj=str(prev_manifest.get("news_updated_at_bj") or run_time_bj),
+        news_status=str(prev_manifest.get("news_status") or "ok"),
     )
     written["manifest"] = _write_json(site_data_dir / "manifest.json", manifest_obj)
     return written

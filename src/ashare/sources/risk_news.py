@@ -545,41 +545,59 @@ def _is_major_news(text: str) -> bool:
     return any(kw in text for kw in MAJOR_NEWS_KEYWORDS)
 
 
-def fetch_fast_news(*, limit: int = 20) -> dict[str, Any]:
-    """Fetch 7x24 A-share financial news (Eastmoney primary, WallstreetCN backup)."""
-    errors: list[str] = []
-    try:
-        payload, _ = fetch_json(
-            "https://np-listapi.eastmoney.com/comm/web/getFastNewsList",
-            params={
-                "client": "web",
-                "biz": "web_724",
-                "fastColumn": "102",
-                "sortEnd": "",
-                "pageSize": limit,
-                "req_trace": "1",
-            },
-            headers={"Referer": "https://kuaixun.eastmoney.com/"},
+def _fetch_em_fast_column(fast_column: str, *, page_size: int) -> list[dict[str, Any]]:
+    payload, _ = fetch_json(
+        "https://np-listapi.eastmoney.com/comm/web/getFastNewsList",
+        params={
+            "client": "web",
+            "biz": "web_724",
+            "fastColumn": fast_column,
+            "sortEnd": "",
+            "pageSize": page_size,
+            "req_trace": "1",
+        },
+        headers={"Referer": "https://kuaixun.eastmoney.com/"},
+    )
+    raw_items = (payload.get("data") or {}).get("fastNewsList") or []
+    items: list[dict[str, Any]] = []
+    for it in raw_items:
+        title = str(it.get("title") or "").strip()
+        summary = str(it.get("summary") or "").strip()
+        headline = title or summary[:80]
+        if not headline:
+            continue
+        items.append(
+            {
+                "title": headline,
+                "summary": summary[:260],
+                "time_bj": str(it.get("showTime") or "").strip(),
+                "is_major": _is_major_news(headline + summary),
+                "source": "eastmoney",
+            }
         )
-        raw_items = (payload.get("data") or {}).get("fastNewsList") or []
-        if raw_items:
-            items = []
-            for it in raw_items:
-                title = str(it.get("title") or "").strip()
-                summary = str(it.get("summary") or "").strip()
-                headline = title or summary[:80]
-                items.append(
-                    {
-                        "title": headline,
-                        "summary": summary[:160],
-                        "time_bj": str(it.get("showTime") or "").strip(),
-                        "is_major": _is_major_news(headline + summary),
-                        "source": "eastmoney",
-                    }
-                )
-            return {"ok": True, "source": "eastmoney", "items": items}
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"eastmoney:{exc}")
+    return items
+
+
+def fetch_fast_news(*, limit: int = 50) -> dict[str, Any]:
+    """Fetch 7x24 A-share financial news (Eastmoney 102+103 primary, WallstreetCN backup)."""
+    errors: list[str] = []
+    em_items: list[dict[str, Any]] = []
+    col_size = max(15, int(limit))
+    for col in ("102", "103"):
+        try:
+            em_items.extend(_fetch_em_fast_column(col, page_size=col_size))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"eastmoney({col}):{exc}")
+
+    if em_items:
+        dedup: dict[str, dict[str, Any]] = {}
+        for it in em_items:
+            key = str(it["title"]).strip()
+            prev = dedup.get(key)
+            if prev is None or str(it.get("time_bj") or "") > str(prev.get("time_bj") or ""):
+                dedup[key] = it
+        merged = sorted(dedup.values(), key=lambda x: str(x.get("time_bj") or ""), reverse=True)[: max(1, int(limit))]
+        return {"ok": True, "source": "eastmoney", "items": merged}
 
     try:
         payload, _ = fetch_json(
@@ -601,13 +619,14 @@ def fetch_fast_news(*, limit: int = 20) -> dict[str, Any]:
                 items.append(
                     {
                         "title": title,
-                        "summary": text[:160],
+                        "summary": text[:260],
                         "time_bj": time_bj,
                         "is_major": _is_major_news(title + text),
                         "source": "wscn",
                     }
                 )
-            return {"ok": True, "source": "wscn", "items": items}
+            items.sort(key=lambda x: str(x.get("time_bj") or ""), reverse=True)
+            return {"ok": True, "source": "wscn", "items": items[: max(1, int(limit))]}
     except Exception as exc:  # noqa: BLE001
         errors.append(f"wscn:{exc}")
 
