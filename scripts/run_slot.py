@@ -1714,6 +1714,17 @@ def run_slot(
             settings_cfg=settings,
         )
 
+        # Best-effort daily refresh of compact A-share name/pinyin index for browser Diagnose autocomplete
+        if slot == "afterhours":
+            try:
+                from ashare.sources.stock_index import fetch_all_a_stock_index, write_stocks_index_file
+
+                idx_payload = fetch_all_a_stock_index(updated_at_bj=run_time_bj)
+                if idx_payload.get("count", 0) >= 3000:
+                    write_stocks_index_file(site_data_dir / "stocks_index.json", idx_payload)
+            except Exception as exc:  # noqa: BLE001
+                degraded_notes.append(f"全A股检索索引刷新跳过：{exc}")
+
     git_result: dict[str, Any] | None = None
     if git_push and not dry_run:
         try:
