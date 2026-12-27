@@ -1,9 +1,10 @@
-const SHELL_CACHE = "ashare-pwa-shell-v14";
+const SHELL_CACHE = "ashare-pwa-shell-v15";
 const BACKTEST_CACHE = "ashare-backtest-pack-v2";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
   "./manifest.webmanifest",
+  "./apple-touch-icon.png",
   "./icons/icon.svg",
   "./icons/apple-touch-icon.png",
   "./icons/icon-192.png",
@@ -109,6 +110,28 @@ self.addEventListener("fetch", event => {
           return res;
         })
         .catch(() => caches.match(cacheKey))
+    );
+    return;
+  }
+
+  // 3.5. HTML navigation & web manifest: Network-first so iOS Safari pull-to-refresh gets new HTML/icons immediately
+  if (
+    req.mode === "navigate" ||
+    url.pathname.endsWith("/") ||
+    url.pathname.endsWith("/index.html") ||
+    url.pathname.endsWith("/manifest.webmanifest")
+  ) {
+    const cacheKey = new Request(url.origin + url.pathname);
+    event.respondWith(
+      fetch(req)
+        .then(res => {
+          if (res.ok) {
+            const clone = res.clone();
+            caches.open(SHELL_CACHE).then(c => c.put(cacheKey, clone));
+          }
+          return res;
+        })
+        .catch(() => caches.match(cacheKey).then(c => c || caches.match("./index.html")))
     );
     return;
   }
