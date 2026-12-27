@@ -5,6 +5,8 @@
 
 import {
   PRELOSS_PREDICT_TYPES,
+  isCashOrBondEtf,
+  isEtfCode,
   isMainBoardStock,
   isStName,
   matchAnnouncementRisk,
@@ -44,12 +46,31 @@ export function normalizeSearchQuery(raw) {
 
 export function getStockBoardTag(code) {
   const c = String(code || "").trim().slice(-6);
-  if (c.startsWith("60")) return { label: "沪主板", allowed: true };
-  if (c.startsWith("00")) return { label: "深主板", allowed: true };
-  if (c.startsWith("30")) return { label: "创业板", allowed: false };
-  if (c.startsWith("68")) return { label: "科创板", allowed: false };
-  if (c.startsWith("4") || c.startsWith("8") || c.startsWith("92")) return { label: "北交所", allowed: false };
-  return { label: "其他", allowed: false };
+  if (isEtfCode(c)) {
+    return { label: c.startsWith("15") ? "深ETF" : "沪ETF", allowed: true, assetType: "etf" };
+  }
+  if (c.startsWith("60")) return { label: "沪主板", allowed: true, assetType: "stock" };
+  if (c.startsWith("00")) return { label: "深主板", allowed: true, assetType: "stock" };
+  if (c.startsWith("30")) return { label: "创业板", allowed: false, assetType: "stock" };
+  if (c.startsWith("68")) return { label: "科创板", allowed: false, assetType: "stock" };
+  if (c.startsWith("4") || c.startsWith("8") || c.startsWith("92")) return { label: "北交所", allowed: false, assetType: "stock" };
+  return { label: "其他", allowed: false, assetType: "stock" };
+}
+
+const FLAGSHIP_ETF_CODES = new Set([
+  "510300", "510310", "510330", "159919", "510050", "510500", "512100", "563300",
+  "588000", "588080", "159915", "159949", "512480", "512760", "159995", "588170",
+  "512880", "512000", "512010", "512170", "512690", "512660", "512800", "512980",
+  "515030", "515790", "515880", "516160", "510880", "515180", "518880", "513100",
+  "513050", "513180", "513330", "513310", "520500", "511880", "511990", "511010",
+]);
+
+function getMatchCoreLength(nameUpper, assetType) {
+  if (assetType === "etf") {
+    const idx = nameUpper.indexOf("ETF");
+    if (idx >= 0) return idx + 3;
+  }
+  return nameUpper.length;
 }
 
 export function searchStockIndex(rawQuery, indexItems = [], { extraItems = [], limit = 8 } = {}) {
@@ -101,7 +122,10 @@ export function searchStockIndex(rawQuery, indexItems = [], { extraItems = [], l
       py: item.py,
       boardLabel: tag.label,
       allowed: tag.allowed,
+      assetType: tag.assetType,
       _score: score,
+      _coreLen: getMatchCoreLength(item.nameUpper, tag.assetType),
+      _flagship: tag.assetType === "etf" && FLAGSHIP_ETF_CODES.has(item.code) ? 1 : 0,
     });
   }
 
@@ -109,10 +133,12 @@ export function searchStockIndex(rawQuery, indexItems = [], { extraItems = [], l
     (a, b) =>
       b._score - a._score ||
       Number(b.allowed) - Number(a.allowed) ||
+      a._coreLen - b._coreLen ||
+      b._flagship - a._flagship ||
       a.name.length - b.name.length ||
       a.code.localeCompare(b.code)
   );
-  return hits.slice(0, Math.max(1, limit)).map(({ _score, ...rest }) => rest);
+  return hits.slice(0, Math.max(1, limit)).map(({ _score, _coreLen, _flagship, ...rest }) => rest);
 }
 
 export async function searchStockByNameRemote(rawQuery, signal = null) {
@@ -129,7 +155,7 @@ export async function searchStockByNameRemote(rawQuery, signal = null) {
       const name = normalizeSearchQuery(r?.SECURITY_NAME_ABBR || "");
       if (!/^\d{6}$/.test(code) || !name) return null;
       const tag = getStockBoardTag(code);
-      return { code, name, py: "", boardLabel: tag.label, allowed: tag.allowed };
+      return { code, name, py: "", boardLabel: tag.label, allowed: tag.allowed, assetType: tag.assetType };
     })
     .filter(Boolean);
 }
@@ -253,15 +279,19 @@ function formatListDateInt(raw) {
 export function parseEmStockQuotePayload(payload, code, now = new Date()) {
   const d = payload?.data;
   if (!d || typeof d !== "object" || !d.f57) {
-    throw new Error("未查询到该股票行情，请核对 6 位代码");
+    throw new Error("未查询到该标的实时行情，请核对 6 位代码");
   }
+  const cleanCode = String(d.f57).slice(-6);
   const decRaw = parseEmFinite(d.f59);
-  const dec = decRaw !== null && Number.isInteger(decRaw) && decRaw >= 0 && decRaw <= 4 ? decRaw : 2;
+  const defaultDec = isEtfCode(cleanCode) ? 3 : 2;
+  const dec = decRaw !== null && Number.isInteger(decRaw) && decRaw >= 0 && decRaw <= 4 ? decRaw : defaultDec;
   const price = scaleEmPrice(d.f43, dec);
   const high = scaleEmPrice(d.f44, dec);
   const low = scaleEmPrice(d.f45, dec);
   const open = scaleEmPrice(d.f46, dec);
   const prevClose = scaleEmPrice(d.f60, dec);
+  const limitUp = scaleEmPrice(d.f51, dec);
+  const limitDown = scaleEmPrice(d.f52, dec);
   const volRaw = parseEmFinite(d.f47);
   const volLots = volRaw !== null && volRaw > 0 ? volRaw : 0;
   const amtRaw = parseEmFinite(d.f48);
@@ -291,13 +321,16 @@ export function parseEmStockQuotePayload(payload, code, now = new Date()) {
     !hasRealTs || quoteBj.weekday === 0 || quoteBj.weekday === 6 || hhmm >= "15:00" || hhmm < "09:25";
 
   return {
-    code: String(d.f57).slice(-6),
+    code: cleanCode,
     name: String(d.f58 || code).trim(),
     price,
     prev_close: prevClose,
     open,
     high,
     low,
+    limit_up: limitUp,
+    limit_down: limitDown,
+    price_decimals: dec,
     pct_chg: pctChg,
     volume_lots: volLots,
     amount_yuan: amountYuan,
@@ -314,29 +347,25 @@ export function parseEmStockQuotePayload(payload, code, now = new Date()) {
 
 async function fetchEmStockQuote(code, signal = null) {
   const secid = stockToEmSecid(code);
-  const url = `https://push2.eastmoney.com/api/qt/stock/get?secid=${encodeURIComponent(secid)}&fields=f43,f44,f45,f46,f47,f48,f57,f58,f59,f60,f86,f127,f128,f137,f168,f170,f189,f292`;
+  const url = `https://push2.eastmoney.com/api/qt/stock/get?secid=${encodeURIComponent(secid)}&fields=f43,f44,f45,f46,f47,f48,f51,f52,f57,f58,f59,f60,f86,f127,f128,f137,f168,f170,f189,f292`;
   const payload = await fetchWithTimeout(url, { asJson: true, signal });
   return parseEmStockQuotePayload(payload, code);
 }
 
-async function fetchTxStockQuote(code, signal = null) {
-  const txCode = stockToTxCode(code);
-  const raw = await fetchWithTimeout(`https://qt.gtimg.cn/q=${encodeURIComponent(txCode)}`, {
-    asJson: false,
-    encoding: "gbk",
-    signal,
-  });
+export function parseTxStockQuoteRaw(raw, code, now = new Date()) {
   const m = String(raw || "").match(/"([^"]+)"/);
   if (!m) throw new Error("腾讯行情返回为空");
   const parts = m[1].split("~");
-  if (parts.length < 40 || !parts[1]) throw new Error("未查询到该股票代码");
-  const price = roundHalfUp(parseEmFinite(parts[3]) ?? 0, 2);
-  const prevClose = roundHalfUp(parseEmFinite(parts[4]) ?? 0, 2);
-  const open = roundHalfUp(parseEmFinite(parts[5]) ?? 0, 2);
+  if (parts.length < 40 || !parts[1]) throw new Error("未查询到该标的代码");
+  const cleanCode = String(parts[2] || code).slice(-6);
+  const dec = isEtfCode(cleanCode) ? 3 : 2;
+  const price = roundHalfUp(parseEmFinite(parts[3]) ?? 0, dec);
+  const prevClose = roundHalfUp(parseEmFinite(parts[4]) ?? 0, dec);
+  const open = roundHalfUp(parseEmFinite(parts[5]) ?? 0, dec);
   const volLots = parseEmFinite(parts[6]) ?? 0;
   const tsRaw = String(parts[30] || "").trim();
   const hasRealTs = /^\d{14}$/.test(tsRaw);
-  const bjNow = getBeijingNowInfo();
+  const bjNow = getBeijingNowInfo(now);
   const quoteTimeBj = hasRealTs
     ? `${tsRaw.slice(0, 4)}-${tsRaw.slice(4, 6)}-${tsRaw.slice(6, 8)} ${tsRaw.slice(8, 10)}:${tsRaw.slice(10, 12)}:${tsRaw.slice(12, 14)}`
     : bjNow.dateTimeStr;
@@ -348,21 +377,28 @@ async function fetchTxStockQuote(code, signal = null) {
       : prevClose > 0 && price > 0
       ? roundHalfUp(((price - prevClose) / prevClose) * 100, 2)
       : 0;
-  const high = roundHalfUp(parseEmFinite(parts[33]) ?? price, 2);
-  const low = roundHalfUp(parseEmFinite(parts[34]) ?? price, 2);
+  const high = roundHalfUp(parseEmFinite(parts[33]) ?? price, dec);
+  const low = roundHalfUp(parseEmFinite(parts[34]) ?? price, dec);
   const amountYuan = (parseEmFinite(parts[37]) ?? 0) * 10000;
   const turnoverRatePct = roundHalfUp(parseEmFinite(parts[38]) ?? 0, 2);
+  const limitUpRaw = parseEmFinite(parts[47]);
+  const limitDownRaw = parseEmFinite(parts[48]);
+  const limitUp = limitUpRaw !== null && limitUpRaw > 0 ? roundHalfUp(limitUpRaw, dec) : 0;
+  const limitDown = limitDownRaw !== null && limitDownRaw > 0 ? roundHalfUp(limitDownRaw, dec) : 0;
   const hhmm = quoteTimeBj.slice(11, 16);
   const isClosed = !hasRealTs || parsedWeekday === 0 || parsedWeekday === 6 || hhmm >= "15:00" || hhmm < "09:25";
 
   return {
-    code: String(parts[2] || code).slice(-6),
+    code: cleanCode,
     name: String(parts[1] || code).trim(),
     price,
     prev_close: prevClose,
     open,
     high,
     low,
+    limit_up: limitUp,
+    limit_down: limitDown,
+    price_decimals: dec,
     pct_chg: pctChg,
     volume_lots: volLots,
     amount_yuan: amountYuan,
@@ -375,6 +411,16 @@ async function fetchTxStockQuote(code, signal = null) {
     is_closed: isClosed,
     source: "tencent",
   };
+}
+
+async function fetchTxStockQuote(code, signal = null) {
+  const txCode = stockToTxCode(code);
+  const raw = await fetchWithTimeout(`https://qt.gtimg.cn/q=${encodeURIComponent(txCode)}`, {
+    asJson: false,
+    encoding: "gbk",
+    signal,
+  });
+  return parseTxStockQuoteRaw(raw, code);
 }
 
 async function fetchEmDailyKline(code, limit = 90, signal = null) {
@@ -577,8 +623,9 @@ async function fetchMainBoardRankInBoard(boardCode, targetCode, signal = null) {
  */
 export async function fetchStockDiagnosisData(rawCode, { latestCard = null, targetDate = "", signal = null } = {}) {
   const code = normalizeStockCodeInput(rawCode);
-  if (!code) throw new Error("请输入 6 位 A 股股票代码（如 600584、000001）");
+  if (!code) throw new Error("请输入 6 位股票或 ETF 代码（如 600584、510300、159915）");
 
+  const isEtf = isEtfCode(code);
   const bjDateStr = getBeijingNowInfo().dateStr;
   const hintDate = String(targetDate || latestCard?.target_trade_date || "");
   const asOfDate = !hintDate || bjDateStr > hintDate ? bjDateStr : hintDate;
@@ -592,13 +639,57 @@ export async function fetchStockDiagnosisData(rawCode, { latestCard = null, targ
     board: { ok: false, source: "", error: "" },
   };
 
-  // 1. Parallel fetch core quote, kline, 3-in-1 risk, LHB, and F10 boards (1 fast EM retry before Tencent fallback)
+  // 1. Parallel fetch core quote & kline (plus stock-only risk/LHB/F10 when diagnosing individual stocks)
   const quoteTask = fetchEmStockQuote(code, signal)
     .catch(() => fetchEmStockQuote(code, signal))
     .catch(() => fetchTxStockQuote(code, signal));
   const klineTask = fetchEmDailyKline(code, 90, signal)
     .catch(() => fetchEmDailyKline(code, 90, signal))
     .catch(() => fetchTxDailyKline(code, 90, signal));
+
+  if (isEtf) {
+    const [qRes, kRes] = await Promise.allSettled([quoteTask, klineTask]);
+    if (qRes.status !== "fulfilled") {
+      throw new Error(qRes.reason?.message || "ETF 实时行情拉取失败，请检查网络或代码");
+    }
+    const quote = qRes.value;
+    dataStatus.quote = { ok: true, source: quote.source, error: "" };
+    let bars = [];
+    if (kRes.status === "fulfilled") {
+      bars = kRes.value.bars;
+      dataStatus.kline = { ok: true, source: kRes.value.source, error: "" };
+    } else {
+      dataStatus.kline = { ok: false, source: "", error: kRes.reason?.message || "日K线拉取失败" };
+    }
+    dataStatus.riskAnn = { ok: true, source: "etf_na", error: "" };
+    dataStatus.riskUnlock = { ok: true, source: "etf_na", error: "" };
+    dataStatus.riskPreloss = { ok: true, source: "etf_na", error: "" };
+    dataStatus.lhb = { ok: true, source: "etf_na", error: "" };
+    dataStatus.board = { ok: true, source: "etf_na", error: "" };
+
+    const cashBond = isCashOrBondEtf(code, quote.name);
+    return {
+      ...quote,
+      bars,
+      board: {
+        board_code: "",
+        board_name: cashBond ? "现金/固收ETF" : code.startsWith("15") ? "深市股票/主题ETF" : "沪市股票/主题ETF",
+        stage: "ETF专属口径",
+        in_live_pool: true,
+        main_rank: 99,
+      },
+      lhb: null,
+      risk: {
+        passed: true,
+        reasons: [],
+        announcements_hit: [],
+        unlock_hits: [],
+        preloss_hit: null,
+      },
+      dataStatus,
+    };
+  }
+
   const [qRes, kRes, annRes, unlockRes, prelossRes, lhbRes, f10Res] = await Promise.allSettled([
     quoteTask,
     klineTask,

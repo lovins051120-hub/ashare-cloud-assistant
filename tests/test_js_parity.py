@@ -1765,11 +1765,11 @@ def test_stock_name_search_and_resolution_js() -> None:
         {"real_items": real_idx["items"]},
     )
 
-    assert js_out["boardTags"]["shMain"] == {"label": "沪主板", "allowed": True}
-    assert js_out["boardTags"]["szMain"] == {"label": "深主板", "allowed": True}
-    assert js_out["boardTags"]["chinext"] == {"label": "创业板", "allowed": False}
-    assert js_out["boardTags"]["star"] == {"label": "科创板", "allowed": False}
-    assert js_out["boardTags"]["bse"] == {"label": "北交所", "allowed": False}
+    assert js_out["boardTags"]["shMain"] == {"label": "沪主板", "allowed": True, "assetType": "stock"}
+    assert js_out["boardTags"]["szMain"] == {"label": "深主板", "allowed": True, "assetType": "stock"}
+    assert js_out["boardTags"]["chinext"] == {"label": "创业板", "allowed": False, "assetType": "stock"}
+    assert js_out["boardTags"]["star"] == {"label": "科创板", "allowed": False, "assetType": "stock"}
+    assert js_out["boardTags"]["bse"] == {"label": "北交所", "allowed": False, "assetType": "stock"}
 
     assert js_out["byName"][0]["code"] == "600584"
     assert js_out["byPinyin"][0]["code"] == "600519"
@@ -2009,6 +2009,94 @@ def test_etf_quant_model_parity_and_diagnose() -> None:
     assert js_out["diagMoneyEtf"]["canBuy"] is False
     assert js_out["diagBondEtf"]["verdictCode"] == "ETF_NON_EQUITY"
     assert js_out["diagBondEtf"]["canBuy"] is False
+
+
+def test_etf_search_autocomplete_and_3dec_quote_parsers_js() -> None:
+    """RED->GREEN tests for ETF search (name/pinyin/code), ETF board tags, and 3-decimal EM/Tencent quote parsers."""
+    diagnose_js_url = (REPO_ROOT / "site" / "js" / "diagnose.js").resolve().as_uri()
+    real_idx_path = REPO_ROOT / "site" / "data" / "stocks_index.json"
+    real_idx = json.loads(real_idx_path.read_text(encoding="utf-8"))
+
+    js_out = _run_node(
+        f"""
+        import fs from "node:fs";
+        import * as diagMod from {json.dumps(diagnose_js_url)};
+        const inp = JSON.parse(fs.readFileSync(0, "utf-8"));
+        const realItems = inp.real_items;
+
+        const etfTags = {{
+          hs300: diagMod.getStockBoardTag("510300"),
+          star50: diagMod.getStockBoardTag("588000"),
+          hk520: diagMod.getStockBoardTag("520500"),
+          cyb159: diagMod.getStockBoardTag("159915"),
+          sz158: diagMod.getStockBoardTag("158000"),
+        }};
+
+        const searchHs300 = diagMod.searchStockIndex("沪深300ETF", realItems, {{ limit: 8 }});
+        const searchSemi = diagMod.searchStockIndex("半导体ETF", realItems, {{ limit: 8 }});
+        const searchKc50 = diagMod.searchStockIndex("kc50", realItems, {{ limit: 8 }});
+        const search520 = diagMod.searchStockIndex("恒生创新药ETF", realItems, {{ limit: 8 }});
+        const resolvedHs300 = await diagMod.resolveStockQuery("沪深300ETF华泰柏瑞", {{ indexItems: realItems, allowRemote: false }});
+        const resolved510300 = await diagMod.resolveStockQuery("SH510300", {{ indexItems: realItems, allowRemote: false }});
+
+        const emParsed = diagMod.parseEmStockQuotePayload({{
+          data: {{
+            f57: "510300", f58: "沪深300ETF华泰柏瑞", f59: 3,
+            f43: 3978, f44: 4026, f45: 3978, f46: 4002, f60: 4006,
+            f51: 4407, f52: 3605, f47: 9364673, f48: 3743613571.0,
+            f137: -537803200.0, f168: 138, f170: -70, f86: 1798186299, f127: "", f189: 20120528, f292: 13,
+          }},
+        }}, "510300");
+
+        const txSampleParts = new Array(52).fill("");
+        txSampleParts[0] = "1";
+        txSampleParts[1] = "沪深300ETF华泰柏瑞";
+        txSampleParts[2] = "510300";
+        txSampleParts[3] = "3.978";
+        txSampleParts[4] = "4.006";
+        txSampleParts[5] = "4.002";
+        txSampleParts[6] = "9364673";
+        txSampleParts[30] = "20261225161439";
+        txSampleParts[32] = "-0.70";
+        txSampleParts[33] = "4.026";
+        txSampleParts[34] = "3.978";
+        txSampleParts[37] = "374361";
+        txSampleParts[38] = "1.37";
+        txSampleParts[47] = "4.407";
+        txSampleParts[48] = "3.605";
+        const txRaw = `v_sh510300="${{txSampleParts.join("~")}}";`;
+        const txParsed = diagMod.parseTxStockQuoteRaw(txRaw, "510300");
+
+        console.log(JSON.stringify({{
+          etfTags, searchHs300, searchSemi, searchKc50, search520, resolvedHs300, resolved510300, emParsed, txParsed,
+        }}));
+        """,
+        {"real_items": real_idx["items"]},
+    )
+
+    assert js_out["etfTags"]["hs300"] == {"label": "沪ETF", "allowed": True, "assetType": "etf"}
+    assert js_out["etfTags"]["star50"] == {"label": "沪ETF", "allowed": True, "assetType": "etf"}
+    assert js_out["etfTags"]["hk520"] == {"label": "沪ETF", "allowed": True, "assetType": "etf"}
+    assert js_out["etfTags"]["cyb159"] == {"label": "深ETF", "allowed": True, "assetType": "etf"}
+    assert js_out["etfTags"]["sz158"] == {"label": "深ETF", "allowed": True, "assetType": "etf"}
+
+    assert any(x["code"] == "510300" and x["assetType"] == "etf" for x in js_out["searchHs300"])
+    assert any(x["code"] == "512480" and x["assetType"] == "etf" for x in js_out["searchSemi"])
+    assert any(x["code"] == "588000" and x["assetType"] == "etf" for x in js_out["searchKc50"])
+    assert any(x["code"] == "520500" and x["assetType"] == "etf" for x in js_out["search520"])
+    assert js_out["resolvedHs300"]["code"] == "510300"
+    assert js_out["resolved510300"]["code"] == "510300"
+
+    assert js_out["emParsed"]["price"] == 3.978
+    assert js_out["emParsed"]["limit_up"] == 4.407
+    assert js_out["emParsed"]["limit_down"] == 3.605
+    assert js_out["emParsed"]["price_decimals"] == 3
+
+    assert js_out["txParsed"]["price"] == 3.978
+    assert js_out["txParsed"]["prev_close"] == 4.006
+    assert js_out["txParsed"]["limit_up"] == 4.407
+    assert js_out["txParsed"]["limit_down"] == 3.605
+    assert js_out["txParsed"]["price_decimals"] == 3
 
 
 

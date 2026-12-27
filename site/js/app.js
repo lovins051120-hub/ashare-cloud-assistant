@@ -76,6 +76,7 @@ const state = {
   diagnoseReqSeq: 0,
   diagnoseAbortCtrl: null,
   stocksIndex: null,
+  stocksIndexMeta: { stockCount: 0, etfCount: 0 },
   stocksIndexPromise: null,
   stocksIndexFailedAt: 0,
   diagnoseSuggestMatches: [],
@@ -1137,10 +1138,22 @@ function ensureStocksIndexLoaded({ force = false } = {}) {
       const items = Array.isArray(doc?.items) ? doc.items : [];
       if (items.length === 0) throw new Error("empty stock index");
       state.stocksIndex = items;
+      const etfCnt =
+        Number.isFinite(Number(doc?.etf_count)) && Number(doc?.etf_count) > 0
+          ? Number(doc.etf_count)
+          : items.filter(row => Array.isArray(row) && eng.isEtfCode(row[0])).length;
+      const stockCnt =
+        Number.isFinite(Number(doc?.stock_count)) && Number(doc?.stock_count) > 0
+          ? Number(doc.stock_count)
+          : Math.max(0, items.length - etfCnt);
+      state.stocksIndexMeta = { stockCount: stockCnt, etfCount: etfCnt };
       state.stocksIndexFailedAt = 0;
       if (state.tab === "diagnose") {
         const metaEl = document.querySelector(".diag-search-card .diag-sub-meta");
-        if (metaEl) metaEl.textContent = `已载入 ${items.length} 只 A 股`;
+        if (metaEl) {
+          metaEl.textContent =
+            stockCnt > 0 && etfCnt > 0 ? `已载入 ${stockCnt} 股 · ${etfCnt} ETF` : `已载入 ${items.length} 只标的`;
+        }
         const inp = document.getElementById("diagnose-code-input");
         if (inp && document.activeElement === inp && inp.value.trim()) {
           updateDiagnoseSuggestDropdown(inp.value);
@@ -1225,7 +1238,7 @@ async function runStockDiagnosis(rawQuery, { mode = null, displayLabel = "" } = 
   closeDiagnoseSuggestDropdown();
   const trimmed = String(rawQuery || "").trim();
   if (!trimmed) {
-    state.diagnoseError = "请输入股票名称、拼音首字母或 6 位代码（如 长电科技 / cdkj / 600584）";
+    state.diagnoseError = "请输入股票/ETF 名称、拼音首字母或 6 位代码（如 长电科技 / 沪深300ETF / 510300）";
     state.diagnoseResult = null;
     renderAll();
     return;
@@ -1272,7 +1285,7 @@ async function runStockDiagnosis(rawQuery, { mode = null, displayLabel = "" } = 
     state.diagnoseLoading = false;
     state.diagnoseRawData = null;
     state.diagnoseResult = null;
-    state.diagnoseError = `未找到「${trimmed}」对应的 A 股，可试试输入股票简称、拼音首字母或 6 位代码`;
+    state.diagnoseError = `未找到「${trimmed}」对应的股票或 ETF，可试试输入简称、拼音首字母或 6 位代码`;
     renderAll();
     return;
   }
@@ -1329,6 +1342,8 @@ function renderDiagnoseTab() {
     result: state.diagnoseResult,
     history: state.diagnoseHistory,
     indexCount: Array.isArray(state.stocksIndex) ? state.stocksIndex.length : 0,
+    stockCount: state.stocksIndexMeta?.stockCount || 0,
+    etfCount: state.stocksIndexMeta?.etfCount || 0,
   });
 }
 

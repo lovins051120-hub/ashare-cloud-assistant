@@ -1548,6 +1548,7 @@ html, body {
   flex-shrink: 0;
 }
 .diag-suggest-board.is-main { color: var(--text-muted); }
+.diag-suggest-board.is-etf { color: var(--accent); }
 .diag-suggest-board.is-blocked { color: var(--down); }
 
 .diag-suggest-empty {

@@ -1085,6 +1085,66 @@ def test_safari_apple_touch_icon_and_pwa_png_icons() -> None:
     assert 'req.mode === "navigate"' in sw_js and "manifest.webmanifest" in sw_js
 
 
+def test_etf_diagnose_view_3dec_and_suggest_badge() -> None:
+    """RED->GREEN test for ETF diagnose view: 3-decimal prices, ETF badge in autocomplete, exempt fee note, and ETF tech grid."""
+    dv_url = (SITE_DIR / "js" / "diagnose_view.js").resolve().as_uri()
+    css = (SITE_DIR / "css" / "app.css").read_text(encoding="utf-8")
+
+    script = f"""
+    import {{ renderDiagnoseTabHtml, renderDiagnoseSuggestHtml }} from {json.dumps(dv_url)};
+
+    const suggestHtml = renderDiagnoseSuggestHtml([
+      {{ code: "510300", name: "沪深300ETF华泰柏瑞", py: "hs300etfhtbr", boardLabel: "沪ETF", allowed: true, assetType: "etf" }},
+      {{ code: "600584", name: "长电科技", py: "cdkj", boardLabel: "沪主板", allowed: true, assetType: "stock" }},
+    ], 0, "沪深300");
+
+    const etfRes = {{
+      code: "512480", name: "半导体ETF国联安", mode: "close",
+      assetType: "etf", priceDecimals: 3, limitPct: 10,
+      price: 1.235, prevClose: 1.195, pctChg: 3.35, quoteTime: "2026-12-25 14:35:00",
+      verdictCode: "BUY_QUALIFIED", verdictLabel: "符合 ETF 诊股开仓条件",
+      verdictTone: "up", verdictSummary: "ETF 专属口径体检通过，尾盘标准得分 86.0 达标。",
+      canBuy: true, score: 86.0, scoreThreshold: 72,
+      scoreBreakdown: [
+        {{ label: "趋势与均线结构", value: 30, max: 30, note: "均线完美多头" }},
+        {{ label: "量价突破与回踩", value: 30, max: 30, note: "放量突破" }},
+        {{ label: "主力资金净流入", value: 14, max: 20, note: "+0.35亿" }},
+        {{ label: "成交活跃与流动性", value: 12, max: 20, note: "均额3.2亿 · 温和放量" }},
+      ],
+      board: {{ board_name: "沪市股票/主题ETF", stage: "ETF专属口径", main_rank: 99, in_live_pool: true }},
+      hardChecks: [{{ label: "ETF 品种校验", status: "pass", detail: "沪市场内 ETF（免印花税）" }}],
+      gateChecks: [{{ label: "ETF 量化打分（≥72分）", status: "pass", detail: "当前 86.0 分" }}],
+      warningHints: [],
+      levels: {{ ref_price: 1.235, max_buy_price: 1.254, stop_loss: 1.198, breakeven_trigger_price: 1.309, take_profit: 0, abandon_rule: "突破追高上限(1.254)则放弃" }},
+      sizing: {{ hasAccount: true, eligible: true, shares: 2000, cash_needed: 2475.0, rt_fee_pct: 0.0010, reason: "" }},
+      technicals: {{ ma5: 1.210, ma10: 1.180, ma20: 1.120, high10: 1.225, volRatio5d: 1.45, estTurnoverRate: 0.9, estTurnoverYi: 4.5, prev5AvgTurnoverYi: 3.2, mainNetInflowYi: 0.35, lhbNetBuyYi: null, atr14Pct: 2.8, bias5Pct: 2.1, bias10Pct: 4.7 }},
+      holdingCheck: null,
+      missingDataLabels: [],
+    }};
+
+    const etfHtml = renderDiagnoseTabHtml({{
+      codeInput: "半导体ETF国联安", mode: "close", loading: false, error: "",
+      result: etfRes, history: [], indexCount: 7419, stockCount: 5579, etfCount: 1840,
+    }});
+
+    console.log(JSON.stringify({{ suggestHtml, etfHtml }}));
+    """
+    proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
+    out = json.loads(proc.stdout)
+
+    assert "is-etf" in out["suggestHtml"] and "沪ETF" in out["suggestHtml"]
+    eh = out["etfHtml"]
+    assert "5579 股" in eh and "1840 ETF" in eh
+    assert "搜股票/ETF名称、拼音或代码" in eh
+    assert "1.235" in eh and "1.254" in eh and "1.198" in eh and "1.309" in eh
+    assert "1.210 / 1.180" in eh and "1.120 / 1.225" in eh
+    assert "ETF 尾盘打分明细" in eh
+    assert "免印花税" in eh
+    assert "近5日均额 / 涨跌停" in eh and "3.2亿 / ±10%" in eh
+    assert "近5日龙虎榜" not in eh
+    assert ".diag-suggest-board.is-etf" in css
+
+
 
 
 
