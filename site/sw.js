@@ -1,4 +1,4 @@
-const SHELL_CACHE = "ashare-pwa-shell-v10";
+const SHELL_CACHE = "ashare-pwa-shell-v11";
 const BACKTEST_CACHE = "ashare-backtest-pack-v2";
 const SHELL_ASSETS = [
   "./",
@@ -10,6 +10,8 @@ const SHELL_ASSETS = [
   "./js/backtest.js",
   "./js/backtest_view.js",
   "./js/today_view.js",
+  "./js/diagnose.js",
+  "./js/diagnose_view.js",
   "./js/storage.js",
   "./js/charts.js",
   "./js/app.js",
@@ -41,6 +43,7 @@ self.addEventListener("fetch", event => {
   const req = event.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
 
   // 1. Backtest monthly index: Network-first so weekly Sunday updates are immediately visible
   if (url.pathname.endsWith("/data/backtest/index.json")) {

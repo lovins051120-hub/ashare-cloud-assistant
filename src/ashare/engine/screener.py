@@ -109,11 +109,20 @@ def compute_market_regime(
     index_ma_inputs: Mapping[str, Mapping[str, Any]],
     *,
     attack_min_above: int = 2,
+    deep_bear_ma_window: int = 60,
+    deep_bear_attack_min_above: int = 3,
 ) -> dict[str, Any]:
-    """Compute causal 4-index MA20 market trend regime (attack=2, caution=1, bear=0)."""
+    """Compute causal 4-index MA20 trend regime with KHunter deep-bear MA60 escalation (attack=2, caution=1, bear=0).
+
+    Normal market (>=1 index above MA60 or MA60 unavailable): >= attack_min_above (2/4) above MA20 -> attack.
+    Deep bear (all valid MA60 indices below MA60, i.e. 0/4 > MA60): escalates attack gate to >= 3/4 above MA20.
+    """
     details: dict[str, dict[str, Any]] = {}
     above_count = 0
     total_count = 0
+    above_ma60_count = 0
+    ma60_total_count = 0
+    ma60_win = max(20, int(deep_bear_ma_window))
     for code, item in index_ma_inputs.items():
         prior = [float(x) for x in (item.get("prior_closes") or []) if float(x) > 0]
         cur_close = float(item.get("current_close") or 0.0)
@@ -125,11 +134,21 @@ def compute_market_regime(
         if above:
             above_count += 1
         total_count += 1
-        details[str(code)] = {
+        det: dict[str, Any] = {
             "close": round_half_up(cur_close, 2),
             "ma20": ma20,
             "above_ma20": above,
         }
+        if len(prior) >= ma60_win - 1:
+            win60 = prior[-(ma60_win - 1) :] + [cur_close]
+            ma60 = round_half_up(sum(win60) / float(ma60_win), 4)
+            above60 = bool(ma60 > 0 and cur_close > ma60)
+            if above60:
+                above_ma60_count += 1
+            ma60_total_count += 1
+            det["ma60"] = ma60
+            det["above_ma60"] = above60
+        details[str(code)] = det
 
     if total_count <= 0:
         return {
@@ -137,14 +156,22 @@ def compute_market_regime(
             "regime_code": 0,
             "above_count": 0,
             "total_count": 0,
+            "above_ma60_count": 0,
+            "ma60_total_count": 0,
+            "deep_bear_active": False,
+            "required_above": int(attack_min_above),
             "label": "退潮空头",
             "details": details,
         }
 
-    if above_count >= int(attack_min_above):
+    deep_bear_active = bool(ma60_total_count >= 3 and above_ma60_count == 0)
+    required_above = max(int(attack_min_above), int(deep_bear_attack_min_above)) if deep_bear_active else int(attack_min_above)
+
+    if above_count >= required_above:
         regime, code_num, label = "attack", 2, "进攻期"
-    elif above_count == 1:
-        regime, code_num, label = "caution", 1, "偏弱观望"
+    elif above_count >= 1:
+        regime, code_num = "caution", 1
+        label = "深熊观望" if deep_bear_active else "偏弱观望"
     else:
         regime, code_num, label = "bear", 0, "退潮空头"
 
@@ -153,6 +180,10 @@ def compute_market_regime(
         "regime_code": code_num,
         "above_count": above_count,
         "total_count": total_count,
+        "above_ma60_count": above_ma60_count,
+        "ma60_total_count": ma60_total_count,
+        "deep_bear_active": deep_bear_active,
+        "required_above": required_above,
         "label": label,
         "details": details,
     }
@@ -179,7 +210,7 @@ def resolve_effective_max_positions(
         msg = (
             "四大指数全线跌破20日线，退潮空头期空仓观望"
             if regime == "bear"
-            else "仅1/4核心指数站上20日线，偏弱观望不开新仓"
+            else "核心指数站上20日线数量未达进攻门槛，偏弱观望不开新仓"
         )
         return {"effective_max_positions": 0, "defensive_single_slot": False, "blocked_reason": msg}
     if drawdown_mode != "off" and float(live_cycle_dd) > max_dd:

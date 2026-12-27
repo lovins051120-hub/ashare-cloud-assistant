@@ -385,6 +385,8 @@ def extract_backtest_pack(
     min_stock_score = float(strategy_cfg.get("min_stock_score", 72))
     regime_indices = list(strategy_cfg.get("market_regime_indices") or MARKET_REGIME_INDICES)
     attack_min_above = int(strategy_cfg.get("market_regime_attack_min_above", 2))
+    deep_bear_ma_window = int(strategy_cfg.get("market_regime_deep_bear_ma_window", 60))
+    deep_bear_attack_min_above = int(strategy_cfg.get("market_regime_deep_bear_attack_min_above", 3))
 
     all_days = sorted(d for d in dataset.trading_days if d <= end_date)
     sim_days = [d for d in all_days if start_date <= d <= end_date]
@@ -485,15 +487,16 @@ def extract_backtest_pack(
             if b_cl > 0:
                 last_bench_close[bc] = round_half_up(b_cl, 2)
 
-        # Causal 4-index MA20 regime (uses strictly prior 19 closes + Day td close)
+        # Causal 4-index MA20 regime with KHunter deep-bear MA60 escalation (uses strictly prior closes + Day td close)
         ma_inputs: dict[str, dict[str, Any]] = {}
         short_above = 0
         short_total = 0
+        prior_cap = max(19, deep_bear_ma_window - 1)
         for bc in regime_indices:
             cur_bc = last_bench_close.get(bc, 0.0)
             hist_bc = idx_close_hist[bc]
             if len(hist_bc) >= 19 and cur_bc > 0:
-                ma_inputs[bc] = {"prior_closes": hist_bc[-19:], "current_close": cur_bc}
+                ma_inputs[bc] = {"prior_closes": hist_bc[-prior_cap:], "current_close": cur_bc}
             elif len(hist_bc) >= 4 and cur_bc > 0:
                 ma5_b = round_half_up((sum(hist_bc[-4:]) + cur_bc) / 5.0, 4)
                 if cur_bc > ma5_b:
@@ -503,7 +506,14 @@ def extract_backtest_pack(
                 hist_bc.append(cur_bc)
 
         if ma_inputs:
-            regime_code_td = int(compute_market_regime(ma_inputs, attack_min_above=attack_min_above)["regime_code"])
+            regime_code_td = int(
+                compute_market_regime(
+                    ma_inputs,
+                    attack_min_above=attack_min_above,
+                    deep_bear_ma_window=deep_bear_ma_window,
+                    deep_bear_attack_min_above=deep_bear_attack_min_above,
+                )["regime_code"]
+            )
         elif short_total > 0:
             regime_code_td = 2 if short_above >= attack_min_above else (1 if short_above == 1 else 0)
         else:
@@ -700,6 +710,8 @@ def extract_backtest_pack(
             "trailing_tier2_trigger_pct": float(strategy_cfg.get("trailing_tier2_trigger_pct", 0.20)),
             "trailing_tier2_drawdown_pct": float(strategy_cfg.get("trailing_tier2_drawdown_pct", 0.06)),
             "ma10_exit_enabled": bool(strategy_cfg.get("ma10_exit_enabled", True)),
+            "market_regime_deep_bear_ma_window": deep_bear_ma_window,
+            "market_regime_deep_bear_attack_min_above": deep_bear_attack_min_above,
             "st_limit_change_date": st_change_date,
         },
         "days": sim_days,

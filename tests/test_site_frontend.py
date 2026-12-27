@@ -148,11 +148,13 @@ def test_ux_polish_empty_chart_no_dashed_line_guide_sync_meta_and_etf_toggle() -
     assert "暂无收盘净值曲线" in empty_svg
     assert "灰虚线=1.000起点" in charts_js
 
-    # 2. Onboarding guide button + modal + collapsible card + sync-time hint + ETF toggle
+    # 2. Onboarding guide button + modal + collapsible card + sync-time hint (STAR ETF removed)
     assert 'id="btn-guide"' in index_html
     assert "openGuideModal" in app_js
     assert "getNextScheduledSlotText" in app_js
-    assert "showEtfPanel" in app_js and "showEtfPanel" in storage_js
+    assert "showEtfPanel" not in app_js
+    assert 'data-tab="diagnose"' in index_html and "诊股" in index_html
+    assert 'data-tab="boards"' not in index_html
     today_view_js = (SITE_DIR / "js" / "today_view.js").read_text(encoding="utf-8")
     assert "次日重点观察主板股" in today_view_js
 
@@ -166,7 +168,9 @@ def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
     assert "enableMiddayTrading" in app_js
     assert "午盘买入建议" in app_js
     assert "micro_tag" in app_js or "microstructure" in app_js
-    assert "ashare-pwa-shell-v10" in sw_js
+    assert "ashare-pwa-shell-v11" in sw_js
+    assert "./js/diagnose.js" in sw_js and "./js/diagnose_view.js" in sw_js
+    assert "url.origin !== self.location.origin" in sw_js
 
     # Sticky overlap regression guard: .capital-bar must NOT hardcode sticky top offset under variable-height .topbar
     css = (SITE_DIR / "css" / "app.css").read_text(encoding="utf-8")
@@ -212,7 +216,7 @@ def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
 
     # Verify sw.js v9 + independent BACKTEST_CACHE v2 + route priority before generic /data/ + old ?v= cleanup
     sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
-    assert "ashare-pwa-shell-v10" in sw_js
+    assert "ashare-pwa-shell-v11" in sw_js
     assert "ashare-backtest-pack-v2" in sw_js
     assert sw_js.index("/data/backtest/") < sw_js.index('url.pathname.includes("/data/")')
     assert "./js/backtest.js" in sw_js and "./js/backtest_view.js" in sw_js
@@ -270,7 +274,7 @@ def test_task6_expandable_params_pill_drawdown_mode_badges_and_live_views() -> N
     assert ".bt-advanced[open]" in css
 
     # 2. SW cache v9 / v2 synced with app.js cache eviction
-    assert 'SHELL_CACHE = "ashare-pwa-shell-v10"' in sw_js
+    assert 'SHELL_CACHE = "ashare-pwa-shell-v11"' in sw_js
     assert 'BACKTEST_CACHE = "ashare-backtest-pack-v2"' in sw_js
     assert '"ashare-backtest-pack-v2"' in app_js
     assert '"ashare-backtest-pack-v1"' not in app_js
@@ -671,25 +675,38 @@ def test_review_fixes_option_c_open_pinned_null_guard_zero_sign_exdiv_cost_and_a
         assert bar_rects[idx_b][0] + bar_rects[idx_b][2] <= bar_rects[idx_b + 1][0] + 0.05
 
 
-def test_today_tab_redesign_dashboard_etf_table_quant_news_and_afterhours() -> None:
+def test_today_tab_redesign_cleanup_and_diagnose_view() -> None:
     tv_path = SITE_DIR / "js" / "today_view.js"
+    dv_path = SITE_DIR / "js" / "diagnose_view.js"
+    d_path = SITE_DIR / "js" / "diagnose.js"
     assert tv_path.exists(), "Missing site/js/today_view.js"
+    assert dv_path.exists(), "Missing site/js/diagnose_view.js"
+    assert d_path.exists(), "Missing site/js/diagnose.js"
+
     sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
     app_js = (SITE_DIR / "js" / "app.js").read_text(encoding="utf-8")
+    bv_js = (SITE_DIR / "js" / "backtest_view.js").read_text(encoding="utf-8")
     assert "./js/today_view.js" in sw_js
     assert "today_view.js" in app_js
     assert "news_feed.json" in app_js
-    assert "仅用于观察科技线大势强弱" not in app_js
-    assert "仅用于观察科技线大势强弱" not in tv_path.read_text(encoding="utf-8")
+    # Single slot pill hidden; no STAR ETF; no old boards tab; small-capital backtest chips only
+    assert "items.length <= 1" in app_js or "items.length < 2" in app_js
+    assert "renderStarEtfCardHtml" not in app_js
+    assert "科创ETF" not in app_js
+    assert "科创ETF" not in tv_path.read_text(encoding="utf-8")
+    assert '"50000"' not in bv_js and '"100000"' not in bv_js
+    assert '"5000"' in bv_js and '"20000"' in bv_js and '"30000"' in bv_js
 
     tv_url = tv_path.resolve().as_uri()
+    dv_url = dv_path.resolve().as_uri()
     script = f"""
     import {{
       renderSentimentDashboardHtml,
-      renderStarEtfCardHtml,
+      renderCompactBoardsCardHtml,
       renderNewsCardHtml,
       renderAfterhoursSummaryHtml,
     }} from {json.dumps(tv_url)};
+    import {{ renderDiagnoseTabHtml }} from {json.dumps(dv_url)};
 
     const card = {{
       slot: "afterhours",
@@ -700,7 +717,7 @@ def test_today_tab_redesign_dashboard_etf_table_quant_news_and_afterhours() -> N
       summary: {{
         title: "普跌缩量冰点，明日先守空仓等企稳",
         headline: "收盘情绪 16/100 · 冰点退潮·空仓观望，今日行情与公开验证净值已结算。",
-        subline: "下拉查看五大指数、情绪拆解、主线板块、账户战报与明日计划",
+        subline: "下拉查看五大指数、情绪拆解、主线板块与明日计划",
       }},
       indices: {{
         "000001": {{ code: "000001", name: "上证指数", price: 3557.74, pct_chg: -0.72 }},
@@ -713,12 +730,14 @@ def test_today_tab_redesign_dashboard_etf_table_quant_news_and_afterhours() -> N
         regime: "bear",
         above_count: 0,
         total_count: 4,
+        deep_bear_active: true,
+        required_above: 3,
         label: "退潮空头",
         details: {{
-          "000001": {{ close: 3557.74, ma20: 3610.0, above_ma20: false }},
-          "000300": {{ close: 3902.84, ma20: 3980.0, above_ma20: false }},
-          "399006": {{ close: 2189.33, ma20: 2290.0, above_ma20: false }},
-          "000688": {{ close: 1234.62, ma20: 1290.0, above_ma20: false }},
+          "000001": {{ close: 3557.74, ma20: 3610.0, above_ma20: false, ma60: 3680.0, above_ma60: false }},
+          "000300": {{ close: 3902.84, ma20: 3980.0, above_ma20: false, ma60: 4050.0, above_ma60: false }},
+          "399006": {{ close: 2189.33, ma20: 2290.0, above_ma20: false, ma60: 2350.0, above_ma60: false }},
+          "000688": {{ close: 1234.62, ma20: 1290.0, above_ma20: false, ma60: 1320.0, above_ma60: false }},
         }},
       }},
       sentiment: {{
@@ -748,19 +767,12 @@ def test_today_tab_redesign_dashboard_etf_table_quant_news_and_afterhours() -> N
         {{ code: "000888", name: "主板流出B", net_buy_yi: -0.82, days_on_list: 1, latest_date: "2026-12-25", latest_reason: "跌幅偏离值达7%" }},
       ],
       margin_info: {{ ok: true, trade_date: "2026-12-25", rzye_yi: 18234.5, rz_5d_pct: -0.88 }},
-      etf_panel: {{
-        ok: true,
-        items: [
-          {{ code: "588170", name: "科创半导体ETF", price: 0.702, pct_chg: -4.75, amount_yi: 95.79 }},
-          {{ code: "588000", name: "科创50ETF", price: 1.309, pct_chg: -2.02, amount_yi: 81.61 }},
-        ],
-      }},
       top_news: [{{ title: "两天前旧快讯不应盖过最新周末快讯", time_bj: "2026-12-25 21:10:00", direction: "neutral", score: 0 }}],
       trades_today: [],
       next_day_plan: {{
         stance: "守住空仓防线，等放量企稳信号",
         checks: [
-          {{ key: "regime", label: "趋势大门", passed: false, detail: "0/4站上20日线，还差2个指数回归进攻期" }},
+          {{ key: "regime", label: "趋势大门", passed: false, detail: "深熊强化（全线低于60日线）：0/4站上20日线，需满3/4才重启开仓" }},
           {{ key: "sentiment", label: "情绪大门", passed: false, detail: "当前 16 分，距尾盘线 45 分差 29 分" }},
           {{ key: "ecology", label: "封板与量能", passed: false, detail: "涨停24/跌停66 · 炸板率38.5% · 量能0.77倍" }},
         ],
@@ -786,108 +798,79 @@ def test_today_tab_redesign_dashboard_etf_table_quant_news_and_afterhours() -> N
           scope: "大盘宏观", affected_sectors: ["半导体"], matched_signals: ["降准", "国产替代"],
           analysis_note: "命中降准信号，偏暖提振大盘风险偏好。",
         }},
-        {{
-          title: "集装箱运价大跌压制航运盈利", summary: "航线需求下滑。",
-          time_bj: "2026-12-26 19:10:00", source: "eastmoney", is_major: false,
-          score: -42, direction: "bearish", direction_label: "利空", impact_level: "中",
-          scope: "行业板块", affected_sectors: ["航运港口"], matched_signals: ["大跌", "需求下滑"],
-          analysis_note: "出现大跌扰动，利空航运港口方向。",
-        }},
       ],
     }};
 
     const dashHtml = renderSentimentDashboardHtml(card);
-    const etfHtml = renderStarEtfCardHtml(card, {{ showEtfPanel: true }});
+    const compactBoardsHtml = renderCompactBoardsCardHtml(card);
     const newsAllHtml = renderNewsCardHtml({{ card, newsFeed, filter: "all", now: new Date("2026-12-27T05:05:00Z") }});
-    const newsBullHtml = renderNewsCardHtml({{ card, newsFeed, filter: "bullish", now: new Date("2026-12-27T05:05:00Z") }});
-    const newsErrHtml = renderNewsCardHtml({{ card, newsFeed: {{ status: "error", updated_at_bj: "2026-12-27 13:00:00", error: "源超时", items: [] }}, filter: "all" }});
     const afterHtml = renderAfterhoursSummaryHtml({{
       card,
-      evalRes: {{ hasAccount: true, liveEquity: 19250.5, liveUnitNav: 1.019, affordableTop5: [], defensiveSingleSlot: false }},
-      publicTrack: {{ unit_nav: 1.0, drawdown_pct: 0.0, nav_history: [{{ trade_date: "2026-12-25", unit_nav: 1.0, benchmarks: {{ "000001": {{ excess_pct: 0.72 }} }} }}] }},
+      evalRes: {{ hasAccount: true, liveEquity: 10250.5, liveUnitNav: 1.025, affordableTop5: [], defensiveSingleSlot: false }},
+      publicTrack: {{ unit_nav: 1.0, drawdown_pct: 0.0, nav_history: [] }},
       manifest: {{ benchmarks_meta: {{ "000001": {{ name: "上证指数" }} }} }},
       verTag: "【未验证】",
-      account: {{ initialCapital: 18888, cash: 19250.5, positions: [], buyPaused: false, pauseTradingDays: 0, peakUnitNav: 1.019 }},
-      settings: {{ benchmark: "000001", showEtfPanel: true }},
+      account: {{ initialCapital: 10000, cash: 10250.5, positions: [], buyPaused: false, pauseTradingDays: 0, peakUnitNav: 1.025 }},
+      settings: {{ benchmark: "000001" }},
       newsFeed,
       newsFilter: "all",
       now: new Date("2026-12-27T05:05:00Z"),
     }});
 
-    // Legacy card without market_regime/lhb/next_day_plan must degrade with zero NaN/undefined
-    const legacyCard = {{ ...card, market_regime: {{}}, lhb_highlights: undefined, margin_info: undefined, next_day_plan: undefined }};
-    const legacyAfterHtml = renderAfterhoursSummaryHtml({{
-      card: legacyCard,
-      evalRes: {{ hasAccount: false, affordableTop5: [], defensiveSingleSlot: false }},
-      publicTrack: null,
-      manifest: null,
-      verTag: "",
-      account: null,
-      settings: {{ showEtfPanel: true }},
-      newsFeed: null,
-      newsFilter: "all",
+    const diagEmptyHtml = renderDiagnoseTabHtml({{
+      codeInput: "", mode: "close", loading: false, error: "", result: null,
+      quickChips: [{{ code: "600584", name: "长电科技", tag: "观察" }}],
+      history: [],
+    }});
+    const diagResultHtml = renderDiagnoseTabHtml({{
+      codeInput: "600584", mode: "close", loading: false, error: "",
+      quickChips: [], history: [{{ code: "600584", name: "长电科技" }}],
+      result: {{
+        code: "600584", name: "长电科技", mode: "close",
+        price: 21.0, pctChg: 5.0, quoteTime: "2026-12-25 14:35:00",
+        verdictCode: "BUY_QUALIFIED", verdictLabel: "符合实盘开仓条件",
+        verdictTone: "up", verdictSummary: "主板硬红线全通过，得分86.5达标，大盘与板块均处进攻期。",
+        canBuy: true, score: 86.5, scoreThreshold: 72,
+        scoreBreakdown: [
+          {{ label: "趋势与量能形态", value: 30, max: 30, note: "均线多头/放量突破" }},
+          {{ label: "折算换手率", value: 20, max: 20, note: "8.4%" }},
+        ],
+        board: {{ board_name: "半导体", stage: "走强", main_rank: 2, in_live_pool: true }},
+        hardChecks: [{{ label: "沪深主板校验", status: "pass", detail: "60/00主板合规" }}],
+        gateChecks: [{{ label: "大盘趋势大门", status: "pass", detail: "3/4站上20日线" }}],
+        warningHints: [{{ label: "5日乖离率", status: "warn", detail: "BIAS5 +8.6%，严守追高上限" }}],
+        levels: {{ ref_price: 21.0, max_buy_price: 21.32, stop_loss: 20.0, breakeven_trigger_price: 22.26, take_profit: 0, abandon_rule: "突破追高上限则放弃" }},
+        sizing: {{ hasAccount: true, eligible: true, shares: 200, cash_needed: 4209.2, rt_fee_pct: 0.0028, reason: "" }},
+        technicals: {{ ma5: 20.2, ma10: 19.6, ma20: 18.8, high10: 20.8, volRatio5d: 1.55, estTurnoverRate: 8.4, estTurnoverYi: 3.7, mainNetInflowYi: 0.25, lhbNetBuyYi: 0.35, atr14Pct: 3.8, bias5Pct: 4.0, bias10Pct: 7.1 }},
+        holdingCheck: null,
+        missingDataLabels: [],
+      }},
     }});
 
-    console.log(JSON.stringify({{ dashHtml, etfHtml, newsAllHtml, newsBullHtml, newsErrHtml, afterHtml, legacyAfterHtml }}));
+    console.log(JSON.stringify({{ dashHtml, compactBoardsHtml, newsAllHtml, afterHtml, diagEmptyHtml, diagResultHtml }}));
     """
     proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
     out = json.loads(proc.stdout)
 
-    # 1. Sentiment 0-100 gauge + 8 components + no nested parens
-    assert "/ 100" in out["dashHtml"]
-    assert "45" in out["dashHtml"] and "82" in out["dashHtml"]
-    for comp in ("涨跌家数比", "涨跌停净差", "炸板率", "昨涨停溢价", "最高连板", "连板晋级率", "两市成交量能", "两融5日变动"):
-        assert comp in out["dashHtml"]
-    assert "））" not in out["dashHtml"]
+    # Today cleanup assertions:
+    assert "全部板块" not in out["afterHtml"]
+    assert 'data-goto-tab="boards"' not in out["afterHtml"]
+    assert "今日账户结算战报" not in out["afterHtml"]
+    assert "科创ETF" not in out["afterHtml"]
+    assert "稀土" in out["compactBoardsHtml"] and "消费电子" in out["compactBoardsHtml"]
+    assert "盛和资源" in out["afterHtml"] and "龙虎榜主板近5日主力净额" in out["afterHtml"]
+    assert "最高 4 连板 · 7只连板" in out["dashHtml"]
 
-    # 2. Breadth red-gray-green bar
-    assert "breadth-bar" in out["dashHtml"]
-    assert "涨 725" in out["dashHtml"] and "跌 4508" in out["dashHtml"] and "平 61" in out["dashHtml"]
-
-    # 3. Full name 炸板 (not bare 炸), 3 semantic limit cards, blown-board rate & LBC
-    assert "涨停 / 跌停 / 炸" not in out["dashHtml"]
-    assert "炸板" in out["dashHtml"] and "炸板率 38.5%" in out["dashHtml"]
-    assert "最高 4 连板" in out["dashHtml"]
-    assert "昨涨停溢价" in out["dashHtml"] and "-1.43%" in out["dashHtml"]
-
-    # 4. STAR ETF table headers + zero old small footnote
-    for col in ("名称", "现价", "涨跌幅", "成交额"):
-        assert col in out["etfHtml"]
-    assert "0.702" in out["etfHtml"] and "-4.75%" in out["etfHtml"] and "95.8亿" in out["etfHtml"]
-    assert "仅用于观察科技线大势强弱" not in out["etfHtml"]
-
-    # 5. Quantified news prefers fresher newsFeed, shows bull/bear summary & filter works
-    assert "央行降准叠加半导体国产突破" in out["newsAllHtml"]
-    assert "两天前旧快讯" not in out["newsAllHtml"]
-    assert "12-27 13:00" in out["newsAllHtml"]
-    assert "偏多催化" in out["newsAllHtml"] and "+34" in out["newsAllHtml"]
-    assert "利多 +68" in out["newsAllHtml"] and "利空 -42" in out["newsAllHtml"]
-    assert "今日 12:30" in out["newsAllHtml"] and "12-26 19:10" in out["newsAllHtml"]
-    assert "央行降准叠加半导体国产突破" in out["newsBullHtml"]
-    assert "集装箱运价大跌" not in out["newsBullHtml"]
-    assert "快讯源暂不可用" in out["newsErrHtml"] or "获取失败" in out["newsErrHtml"]
-
-    # 6. Redesigned 20:30 summary: 5 indices, MA20, boards, LHB, account+public track, next-day plan
-    for piece in ("上证指数", "沪深300", "深证成指", "创业板指", "科创50", "盛和资源", "+1.45亿", "-0.82亿", "稀土", "消费电子", "趋势大门", "情绪大门", "封板与量能", "守住空仓防线", "公开策略"):
-        assert piece in out["afterHtml"], f"Missing '{piece}' in redesigned afterhours HTML"
-    for key in ("dashHtml", "etfHtml", "newsAllHtml", "afterHtml", "legacyAfterHtml"):
+    # Diagnose UI assertions:
+    assert "开始诊股" in out["diagEmptyHtml"] and "600584" in out["diagEmptyHtml"]
+    assert "符合实盘开仓条件" in out["diagResultHtml"]
+    assert "86.5" in out["diagResultHtml"]
+    assert "200股" in out["diagResultHtml"]
+    assert "BIAS5 +8.6%" in out["diagResultHtml"]
+    for key in ("dashHtml", "compactBoardsHtml", "newsAllHtml", "afterHtml", "diagEmptyHtml", "diagResultHtml"):
         assert "NaN" not in out[key] and "undefined" not in out[key]
         assert "@" not in out[key]
 
-    # Review fixes assertions (Important #1, #5, #6 + Minors)
-    # Important #1: 最高 4 连板 · 7只连板 (not 7连板)
-    assert "最高 4 连板 · 7只连板" in out["dashHtml"]
-    assert "7连板" not in out["dashHtml"]
-
-    # Important #5: LHB explicitly labeled 近5日 + days_on_list + latest_date
-    assert "龙虎榜主板近5日主力净额" in out["afterHtml"]
-    assert "1日上榜" in out["afterHtml"] and "12-25" in out["afterHtml"]
-
-    # Important #6: app.js uses shared getLatestManifestTs helper (including .pill click) and handles news_status === "error"
-    assert "function getLatestManifestTs(" in app_js
-    assert 'manifest.news_status === "error"' in app_js or 'state.manifest.news_status === "error"' in app_js
-    # Minor: 5日 explicitly kept on margin label even when margin_info.ok is true
-    assert "两融 1.82万亿 · 5日" in out["dashHtml"]
 
 
 

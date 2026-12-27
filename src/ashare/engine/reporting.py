@@ -627,17 +627,25 @@ def build_afterhours_next_day_plan(
 
     checks: list[dict[str, Any]] = []
     if has_regime:
-        gap = max(0, attack_min - above_cnt)
+        req_above = int(regime.get("required_above") or attack_min)
+        deep_bear = bool(regime.get("deep_bear_active"))
+        gap = max(0, req_above - above_cnt)
+        if regime_ok:
+            detail_txt = (
+                f"深熊达标：{above_cnt}/{total_cnt}核心指数站上20日线（≥{req_above}/{total_cnt}），进入进攻期"
+                if deep_bear
+                else f"{above_cnt}/{total_cnt}核心指数站上20日线，已处进攻期"
+            )
+        elif deep_bear:
+            detail_txt = f"深熊强化（全线低于60日线）：{above_cnt}/{total_cnt}站上20日线，需满{req_above}/{total_cnt}（还差{gap}个）才重启开仓"
+        else:
+            detail_txt = f"{above_cnt}/{total_cnt}站上20日线，还差{gap}个指数回归进攻期"
         checks.append(
             {
                 "key": "regime",
                 "label": "趋势大门",
                 "passed": regime_ok,
-                "detail": (
-                    f"{above_cnt}/{total_cnt}核心指数站上20日线，已处进攻期"
-                    if regime_ok
-                    else f"{above_cnt}/{total_cnt}站上20日线，还差{gap}个指数回归进攻期"
-                ),
+                "detail": detail_txt,
             }
         )
     else:

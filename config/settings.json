@@ -28,6 +28,8 @@
     "market_regime_indices": ["000001", "000300", "399006", "000688"],
     "market_regime_ma_window": 20,
     "market_regime_attack_min_above": 2,
+    "market_regime_deep_bear_ma_window": 60,
+    "market_regime_deep_bear_attack_min_above": 3,
     "sentiment_buy_min": 45,
     "sentiment_buy_max": 82,
     "min_stock_score": 72,

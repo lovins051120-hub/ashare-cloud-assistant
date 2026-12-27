@@ -119,11 +119,12 @@ function formatRegimeBadgeHtml(marketRegime) {
   if (!marketRegime || !marketRegime.regime) return "";
   const above = Number(marketRegime.above_count ?? marketRegime.above_ma20_count ?? 0);
   const total = Number(marketRegime.total_count ?? marketRegime.valid_index_count ?? 4);
+  const deepBear = Boolean(marketRegime.deep_bear_active);
   if (marketRegime.regime === "attack") {
     return `<span class="badge badge-red">进攻期 · ${above}/${total}站20日线</span>`;
   }
   if (marketRegime.regime === "caution") {
-    return `<span class="badge badge-warn">偏弱观望 · ${above}/${total}站20日线</span>`;
+    return `<span class="badge badge-warn">${deepBear ? "深熊观望" : "偏弱观望"} · ${above}/${total}站20日线</span>`;
   }
   return `<span class="badge badge-green">退潮空头 · ${above}/${total}站20日线</span>`;
 }
@@ -317,49 +318,6 @@ export function renderSentimentDashboardHtml(card, options = {}) {
   return `<div class="today-dash">${inner}</div>`;
 }
 
-export function renderStarEtfCardHtml(card, settings = {}) {
-  const etfs = card?.etf_panel?.ok ? card.etf_panel.items || [] : [];
-  const shouldShow =
-    settings?.showEtfPanel !== false &&
-    (etfs.length > 0 || (card?.slot !== "weekend" && card?.slot !== "premarket"));
-  if (!shouldShow) return "";
-
-  return `<div class="card">
-    <div class="card-header">
-      <span class="card-title">科创ETF风向参考</span>
-      <span class="badge">独立参考</span>
-    </div>
-    ${
-      etfs.length === 0
-        ? `<div class="muted">本时段科创ETF行情暂缺</div>`
-        : `<div class="etf-table num">
-            <div class="etf-head">
-              <span>名称</span>
-              <span class="etf-col-r">现价</span>
-              <span class="etf-col-r">涨跌幅</span>
-              <span class="etf-col-r">成交额</span>
-            </div>
-            ${etfs
-              .map(it => {
-                const px = toFiniteNum(it.price);
-                const pct = toFiniteNum(it.pct_chg);
-                const amt = toFiniteNum(it.amount_yi);
-                return `<div class="etf-row">
-                  <div class="etf-name-cell">
-                    <strong>${esc(it.name)}</strong>
-                    <span class="etf-code muted">${esc(it.code)}</span>
-                  </div>
-                  <div class="etf-col-r">${px !== null ? px.toFixed(3) : "--"}</div>
-                  <div class="etf-col-r"><strong class="${pctClass(pct)}">${fmtPct(pct)}</strong></div>
-                  <div class="etf-col-r muted">${amt !== null ? `${amt.toFixed(1)}亿` : "--"}</div>
-                </div>`;
-              })
-              .join("")}
-          </div>`
-    }
-  </div>`;
-}
-
 function selectFreshestNewsSource(card, newsFeed) {
   const cardTs = String(card?.run_time_bj || "");
   const feedTs = String(newsFeed?.updated_at_bj || "");
@@ -538,6 +496,8 @@ function deriveFallbackNextDayPlan(card) {
   const hasRegime = Boolean(regime.regime);
   const above = Number(regime.above_count ?? 0);
   const total = Number(regime.total_count ?? 4);
+  const reqAbove = Number(regime.required_above ?? 2);
+  const deepBear = Boolean(regime.deep_bear_active);
 
   const checks = [
     {
@@ -545,7 +505,11 @@ function deriveFallbackNextDayPlan(card) {
       label: "趋势大门",
       passed: hasRegime && regime.regime === "attack",
       detail: hasRegime
-        ? (regime.regime === "attack" ? `${above}/${total}核心指数站上20日线` : `${above}/${total}站上20日线，还差${Math.max(0, 2 - above)}个回归进攻期`)
+        ? regime.regime === "attack"
+          ? `${above}/${total}核心指数站上20日线`
+          : deepBear
+          ? `深熊强化（全线低于60日线）：${above}/${total}站上20日线，需满${reqAbove}/${total}才重启开仓`
+          : `${above}/${total}站上20日线，还差${Math.max(0, reqAbove - above)}个回归进攻期`
         : "需至少2/4核心指数站上20日线",
     },
     {
@@ -615,31 +579,40 @@ function renderAfterhoursIndicesHtml(card) {
   </div>`;
 }
 
-function renderAfterhoursBoardsAndLhbHtml(card) {
-  const boards = Array.isArray(card?.drilled_boards) ? card.drilled_boards.slice(0, 4) : [];
+function renderBoardItemRowHtml(b) {
+  const pct = toFiniteNum(b.pct_chg);
+  const excess = toFiniteNum(b.excess_pct);
+  const zt = Math.round(toFiniteNum(b.limit_up_count) ?? 0);
+  return `<div class="list-row">
+    <div>
+      <div class="ah-board-title">
+        <strong>${esc(b.board_name)}</strong>
+        ${stageBadgeHtml(b.stage)}
+        ${b.ths_hot_hit ? `<span class="badge badge-warn">热榜</span>` : ""}
+      </div>
+      <div class="muted num" style="font-size:11.5px;">涨停 ${zt}家 · 超额 ${fmtPct(excess)}</div>
+    </div>
+    <div class="num ${pctClass(pct)}" style="font-weight:800;font-size:14px;">${fmtPct(pct)}</div>
+  </div>`;
+}
+
+export function renderCompactBoardsCardHtml(card, { title = "今日主线与资金复盘", includeLhb = true } = {}) {
+  const allBoards = Array.isArray(card?.drilled_boards) ? card.drilled_boards : [];
+  const topBoards = allBoards.slice(0, 4);
+  const extraBoards = allBoards.slice(4);
   const retreats = Array.isArray(card?.retreat_boards) ? card.retreat_boards : [];
-  const lhb = Array.isArray(card?.lhb_highlights) ? card.lhb_highlights : [];
+  const lhb = includeLhb && Array.isArray(card?.lhb_highlights) ? card.lhb_highlights : [];
 
-  if (boards.length === 0 && retreats.length === 0 && lhb.length === 0) return "";
+  if (allBoards.length === 0 && retreats.length === 0 && lhb.length === 0) return "";
 
-  const boardsRows = boards
-    .map(b => {
-      const pct = toFiniteNum(b.pct_chg);
-      const excess = toFiniteNum(b.excess_pct);
-      const zt = Math.round(toFiniteNum(b.limit_up_count) ?? 0);
-      return `<div class="list-row">
-        <div>
-          <div class="ah-board-title">
-            <strong>${esc(b.board_name)}</strong>
-            ${stageBadgeHtml(b.stage)}
-            ${b.ths_hot_hit ? `<span class="badge badge-warn">热榜</span>` : ""}
-          </div>
-          <div class="muted num" style="font-size:11.5px;">涨停 ${zt}家 · 超额 ${fmtPct(excess)}</div>
-        </div>
-        <div class="num ${pctClass(pct)}" style="font-weight:800;font-size:14px;">${fmtPct(pct)}</div>
-      </div>`;
-    })
-    .join("");
+  const boardsRows = topBoards.map(renderBoardItemRowHtml).join("");
+  const extraHtml =
+    extraBoards.length > 0
+      ? `<details class="boards-more-details">
+          <summary class="boards-more-summary">展开其余 ${extraBoards.length} 个下钻板块 ▾</summary>
+          <div class="boards-more-body">${extraBoards.map(renderBoardItemRowHtml).join("")}</div>
+        </details>`
+      : "";
 
   const retreatStrip =
     retreats.length > 0
@@ -661,7 +634,7 @@ function renderAfterhoursBoardsAndLhbHtml(card) {
               const metaParts = [`${daysCnt}日上榜`, dtShort, row.latest_reason].filter(Boolean);
               return `<div class="lhb-row num">
                 <div class="lhb-left">
-                  <div><strong>${esc(row.name)}</strong> <span class="muted">${esc(row.code)}</span></div>
+                  <div><strong>${esc(row.name)}</strong> <span class="muted">${esc(row.code)}</span> <button type="button" class="inline-diag-btn" data-diagnose-code="${esc(row.code)}">诊股</button></div>
                   <div class="muted lhb-reason">${esc(metaParts.join(" · "))}</div>
                 </div>
                 <strong class="${pctClass(netYi)}">${fmtYiSigned(netYi)}</strong>
@@ -673,105 +646,13 @@ function renderAfterhoursBoardsAndLhbHtml(card) {
 
   return `<div class="card">
     <div class="card-header">
-      <span class="card-title">今日主线与资金复盘</span>
-      <button type="button" class="btn btn-ghost btn-sm" data-goto-tab="boards">全部板块 ›</button>
+      <span class="card-title">${esc(title)}</span>
+      <span class="muted" style="font-size:11.5px;">东财主干 · 热榜加分</span>
     </div>
     ${boardsRows || `<div class="muted">今日暂无下钻强势板块数据</div>`}
+    ${extraHtml}
     ${retreatStrip}
     ${lhbSection}
-  </div>`;
-}
-
-function renderAfterhoursSettlementHtml({ card, evalRes, publicTrack, manifest, account, settings }) {
-  const benchCode = settings?.benchmark || "000001";
-  const benchName = manifest?.benchmarks_meta?.[benchCode]?.name || "上证指数";
-  const ptNav = toFiniteNum(publicTrack?.unit_nav);
-  const ptDd = toFiniteNum(publicTrack?.drawdown_pct);
-  const ptHist = Array.isArray(publicTrack?.nav_history) ? publicTrack.nav_history : [];
-  const lastHist = ptHist.length > 0 ? ptHist[ptHist.length - 1] : null;
-  const ptExcess = toFiniteNum(lastHist?.benchmarks?.[benchCode]?.excess_pct);
-  const tradesToday = Array.isArray(card?.trades_today) ? card.trades_today : [];
-
-  let userBoxHtml = "";
-  if (evalRes?.hasAccount && account) {
-    const eq = toFiniteNum(evalRes.liveEquity);
-    const nav = toFiniteNum(evalRes.liveUnitNav);
-    const peak = toFiniteNum(account.peakUnitNav) || 1;
-    const ddPct = nav !== null && peak > 0 ? Math.max(0, (1 - nav / peak) * 100) : 0;
-    const posCnt = (account.positions || []).length;
-    userBoxHtml = `<div class="settle-box">
-      <div class="settle-k">我的模拟账</div>
-      <div class="settle-v num ${nav !== null && nav >= 1 ? "up" : "down"}">${nav !== null ? nav.toFixed(3) : "--"}</div>
-      <div class="settle-sub num">资产 ${fmtYuan(eq)}</div>
-      <div class="settle-sub num">持仓 ${posCnt}只 · 回撤 ${ddPct.toFixed(1)}%</div>
-      ${account.buyPaused ? `<div class="settle-sub up">熔断冷静 ${Number(account.pauseTradingDays || 0)}/10天</div>` : ""}
-    </div>`;
-  } else {
-    userBoxHtml = `<div class="settle-box">
-      <div class="settle-k">我的模拟账</div>
-      <div class="settle-sub" style="margin:6px 0 8px;">填本金后自动算仓与每日结算</div>
-      <button type="button" class="btn btn-primary btn-sm" id="btn-focus-capital">去填本金</button>
-    </div>`;
-  }
-
-  const ptBoxHtml = `<div class="settle-box">
-    <div class="settle-k">公开策略验证</div>
-    <div class="settle-v num ${ptNav !== null && ptNav >= 1 ? "up" : "down"}">${ptNav !== null ? ptNav.toFixed(3) : "--"}</div>
-    <div class="settle-sub num">相对${esc(benchName)} <strong class="${pctClass(ptExcess)}">${fmtPct(ptExcess)}</strong></div>
-    <div class="settle-sub num">今日成交 ${tradesToday.length}笔 · 回撤 ${ptDd !== null ? ptDd.toFixed(1) : "0.0"}%</div>
-  </div>`;
-
-  const targetDate = String(card?.target_trade_date || "");
-  const userTradesToday =
-    evalRes?.hasAccount && account && Array.isArray(account.trades) && targetDate
-      ? account.trades.filter(t => String(t.trade_date || "") === targetDate && (t.side === "BUY" || t.side === "SELL"))
-      : [];
-
-  const userTradesHtml =
-    userTradesToday.length > 0
-      ? `<div class="ah-subblock">
-          <div class="ah-subhead"><span>我的模拟账今日成交</span></div>
-          ${userTradesToday
-            .map(tr => {
-              const isBuy = tr.side === "BUY";
-              const px = toFiniteNum(tr.exec_price);
-              return `<div class="list-row num">
-                <div><span class="badge ${isBuy ? "badge-red" : "badge-green"}">${isBuy ? "买入" : "卖出"}</span> <strong>${esc(tr.name)}</strong> <span class="muted">${esc(tr.code)}</span></div>
-                <div>${px !== null ? `${px.toFixed(2)}元` : "--"} · ${Number(tr.shares || 0)}股</div>
-              </div>`;
-            })
-            .join("")}
-        </div>`
-      : "";
-
-  const tradesListHtml =
-    tradesToday.length > 0
-      ? `<div class="ah-subblock">
-          <div class="ah-subhead"><span>公开策略今日结算成交</span></div>
-          ${tradesToday
-            .map(tr => {
-              const isBuy = tr.side === "BUY";
-              const px = toFiniteNum(tr.exec_price);
-              return `<div class="list-row num">
-                <div><span class="badge ${isBuy ? "badge-red" : "badge-green"}">${isBuy ? "买入" : "卖出"}</span> <strong>${esc(tr.name)}</strong> <span class="muted">${esc(tr.code)}</span></div>
-                <div>${px !== null ? `${px.toFixed(2)}元` : "--"} · ${esc(tr.reason || "")}</div>
-              </div>`;
-            })
-            .join("")}
-        </div>`
-      : "";
-
-  return `<div class="card">
-    <div class="card-header">
-      <span class="card-title">今日账户结算战报</span>
-      <div style="display:flex;gap:6px;">
-        <button type="button" class="btn btn-ghost btn-sm" data-goto-tab="account">账本 ›</button>
-        <button type="button" class="btn btn-ghost btn-sm" data-goto-tab="verify">验证 ›</button>
-      </div>
-    </div>
-    <div class="settle-grid">${userBoxHtml}${ptBoxHtml}</div>
-    ${userTradesHtml}
-    ${tradesListHtml}
   </div>`;
 }
 
@@ -847,7 +728,10 @@ function renderAfterhoursNextDayPlanHtml({ card, evalRes, account }) {
                   return `<div class="signal-item">
                     <div class="signal-top">
                       <strong>${idx + 1}. ${esc(c.name)} ${esc(c.code)} · ${esc(c.board_name)}</strong>
-                      <span class="badge ${c.qualifies_public_rules ? "badge-red" : "badge-warn"}">${isPending ? "已挂单 · " : ""}得分 ${Number(c.score || 0).toFixed(0)}</span>
+                      <div style="display:flex;align-items:center;gap:5px;">
+                        <button type="button" class="inline-diag-btn" data-diagnose-code="${esc(c.code)}">诊股</button>
+                        <span class="badge ${c.qualifies_public_rules ? "badge-red" : "badge-warn"}">${isPending ? "已挂单 · " : ""}得分 ${Number(c.score || 0).toFixed(0)}</span>
+                      </div>
                     </div>
                     <div class="signal-grid num">
                       <div>参考价：<strong>${Number(c.ref_price || c.price || 0).toFixed(2)}</strong></div>
@@ -918,10 +802,8 @@ export function renderAfterhoursSummaryHtml({
   </div>`;
 
   const dashCardHtml = renderSentimentDashboardHtml(card, { wrapInCard: true });
-  const boardsLhbHtml = renderAfterhoursBoardsAndLhbHtml(card);
-  const settleHtml = renderAfterhoursSettlementHtml({ card, evalRes, publicTrack, manifest, account, settings });
+  const boardsLhbHtml = renderCompactBoardsCardHtml(card, { title: "今日主线与资金复盘", includeLhb: true });
   const planHtml = renderAfterhoursNextDayPlanHtml({ card, evalRes, account });
-  const etfHtml = renderStarEtfCardHtml(card, settings);
   const newsHtml = renderNewsCardHtml({ card, newsFeed, filter: newsFilter, expandedIds: expandedNewsIds, now });
 
   return `
@@ -929,9 +811,7 @@ export function renderAfterhoursSummaryHtml({
     ${heroCardHtml}
     ${dashCardHtml}
     ${boardsLhbHtml}
-    ${settleHtml}
     ${planHtml}
-    ${etfHtml}
     ${newsHtml}
   `;
 }

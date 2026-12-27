@@ -8,6 +8,7 @@ export const STORAGE_KEYS = Object.freeze({
   ACCOUNT: "ashare_oss_local_account_v1",
   LAST_SEEN: "ashare_oss_last_seen_updated_v1",
   GUIDE_DISMISSED: "ashare_oss_guide_dismissed_v1",
+  DIAGNOSE_HISTORY: "ashare_oss_diagnose_history_v1",
 });
 
 export const DEFAULT_USER_SETTINGS = Object.freeze({
@@ -17,7 +18,6 @@ export const DEFAULT_USER_SETTINGS = Object.freeze({
   commissionRate: 0.0005,
   commissionMin: 5.0,
   maxPositions: 2,
-  showEtfPanel: true,
   enableMiddayTrading: true,
 });
 
@@ -54,7 +54,6 @@ export function sanitizeSettings(parsed) {
     commissionRate: rate,
     commissionMin: minFee,
     maxPositions: parsed.maxPositions === 1 ? 1 : 2,
-    showEtfPanel: parsed.showEtfPanel !== false,
     enableMiddayTrading: parsed.enableMiddayTrading !== false,
   };
 }
@@ -271,4 +270,30 @@ export function setGuideDismissed(storage, dismissed) {
   const store = getStore(storage);
   if (!store) return;
   store.setItem(STORAGE_KEYS.GUIDE_DISMISSED, dismissed ? "1" : "0");
+}
+
+export function loadDiagnoseHistory(storage) {
+  const store = getStore(storage);
+  if (!store) return [];
+  try {
+    const raw = store.getItem(STORAGE_KEYS.DIAGNOSE_HISTORY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(it => it && /^\d{6}$/.test(String(it.code || "")))
+      .slice(0, 6)
+      .map(it => ({ code: String(it.code), name: String(it.name || it.code) }));
+  } catch {
+    return [];
+  }
+}
+
+export function saveDiagnoseHistory(storage, items) {
+  const store = getStore(storage);
+  if (!store) return;
+  const clean = (Array.isArray(items) ? items : [])
+    .filter(it => it && /^\d{6}$/.test(String(it.code || "")))
+    .slice(0, 6)
+    .map(it => ({ code: String(it.code), name: String(it.name || it.code) }));
+  store.setItem(STORAGE_KEYS.DIAGNOSE_HISTORY, JSON.stringify(clean));
 }

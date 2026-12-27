@@ -790,3 +790,28 @@ def test_round_trip_sell_return_pct_corporate_action_and_open_positions() -> Non
     assert isinstance(op["return_pct"], float)
 
 
+def test_extract_backtest_pack_applies_deep_bear_ma60_escalation() -> None:
+    """When all 4 core benchmarks sit below MA60, 2/4 > MA20 MUST become caution (1), not attack (2)."""
+    from ashare.backtest.engine import extract_backtest_pack
+
+    days = _synthetic_trading_days(65, start="2026-01-05")
+    ds = _build_synthetic_dataset(days, hfq_factor=1.0)
+    # Construct 40 high days (120) then 19 lower days (100), then final day: 2/4 at 102 (>MA20, <MA60), 2/4 at 98 (<MA20, <MA60)
+    for idx, d in enumerate(days):
+        for bc in ("000001", "000300", "399006", "000688", "399001"):
+            if idx < 40:
+                px = 120.0
+            elif idx < 59:
+                px = 100.0
+            else:
+                px = 102.0 if bc in ("000001", "000300") else 98.0
+            ds.benchmarks[bc][d] = {"close": px, "amount": 5e11}
+
+    pack = extract_backtest_pack(ds, start_date=days[59], end_date=days[-1])
+    assert pack["strategy"]["market_regime_deep_bear_ma_window"] == 60
+    assert pack["strategy"]["market_regime_deep_bear_attack_min_above"] == 3
+    # Day 59: 0/4 > MA60 and 2/4 > MA20 -> MUST be downgraded to 1 (caution), NOT 2 (attack)
+    assert pack["market_regime"][0] == 1
+
+
+

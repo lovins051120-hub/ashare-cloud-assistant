@@ -5,10 +5,12 @@ import { renderNavComparisonSvg } from "./charts.js";
 import { renderVerifySegmentedTabs, renderBacktestSubTab } from "./backtest_view.js";
 import {
   renderSentimentDashboardHtml,
-  renderStarEtfCardHtml,
+  renderCompactBoardsCardHtml,
   renderNewsCardHtml,
   renderAfterhoursSummaryHtml,
 } from "./today_view.js";
+import { fetchStockDiagnosisData, normalizeStockCodeInput } from "./diagnose.js";
+import { renderDiagnoseTabHtml } from "./diagnose_view.js";
 
 const SLOT_SHORT_LABELS = {
   premarket: "08:30 盘前",
@@ -59,6 +61,13 @@ const state = {
   backtestJustCompleted: false,
   backtestDoneTimer: null,
   backtestCapitalCustomized: false,
+  diagnoseCodeInput: "",
+  diagnoseMode: "close",
+  diagnoseLoading: false,
+  diagnoseError: "",
+  diagnoseRawData: null,
+  diagnoseResult: null,
+  diagnoseHistory: st.loadDiagnoseHistory(),
 };
 
 function waitNextPaint() {
@@ -671,14 +680,14 @@ function renderTopBars() {
       </div>`;
   }
 
-  // Slot switcher pills (only visible on Today tab)
+  // Slot switcher pills (only visible on Today tab when >=2 slots exist)
   const pillsEl = document.getElementById("slot-pills");
-  if (state.tab !== "today") {
+  const items = state.todayFeed?.items || [];
+  if (state.tab !== "today" || items.length <= 1) {
     pillsEl.innerHTML = "";
     pillsEl.classList.add("hidden");
   } else {
     pillsEl.classList.remove("hidden");
-    const items = state.todayFeed?.items || [];
     pillsEl.innerHTML = items
       .map((it, idx) => {
         const isActive = it.slot === state.selectedSlot;
@@ -696,11 +705,12 @@ function formatRegimeBadge(marketRegime) {
   if (!marketRegime || !marketRegime.regime) return "";
   const above = Number(marketRegime.above_count ?? marketRegime.above_ma20_count ?? 0);
   const total = Number(marketRegime.total_count ?? marketRegime.valid_index_count ?? 4);
+  const deepBear = Boolean(marketRegime.deep_bear_active);
   if (marketRegime.regime === "attack") {
     return `<span class="badge badge-red">进攻期 · ${above}/${total}站上20日线</span>`;
   }
   if (marketRegime.regime === "caution") {
-    return `<span class="badge badge-warn">偏弱观望 · ${above}/${total}站上20日线</span>`;
+    return `<span class="badge badge-warn">${deepBear ? "深熊观望" : "偏弱观望"} · ${above}/${total}站上20日线</span>`;
   }
   return `<span class="badge badge-green">退潮空头 · ${above}/${total}站上20日线</span>`;
 }
@@ -933,14 +943,24 @@ function renderTodayTab() {
     </div>`;
   }
 
-  // Watchlist preview on midday (when disabled or no buy signals) right on Today tab
+  // Watchlist preview on midday AND close_decision right on Today tab
   let watchPreviewHtml = "";
-  if (isMiddayCard && (!isTradingCard || (evalRes.hasAccount && evalRes.buySignals.length === 0))) {
+  const showCloseWatch = card.slot === "close_decision" && evalRes.watchlist.length > 0;
+  const showMiddayWatch = isMiddayCard && (!isTradingCard || (evalRes.hasAccount && evalRes.buySignals.length === 0));
+  if (showMiddayWatch || showCloseWatch) {
     const list = evalRes.watchlist.length > 0 ? evalRes.watchlist.slice(0, 5) : (evalRes.affordableTop5 || []);
-    const titleLabel = isTradingCard ? "午盘主板观察股（差什么条件）" : "午间主板前排观察池（已关闭午盘操作）";
-    const tipLabel = isTradingCard
-      ? "以上标的暂未同时满足午盘严门槛（或今日仓位已占满），留到 14:30 尾盘再看。"
-      : "你在右上角“设置”关闭了午盘操作，本节点仅做观察，14:30 尾盘再确认出手。";
+    const titleLabel =
+      card.slot === "close_decision"
+        ? "主板观察股（还差什么条件）"
+        : isTradingCard
+        ? "午盘主板观察股（差什么条件）"
+        : "午间主板前排观察池（已关闭午盘操作）";
+    const tipLabel =
+      card.slot === "close_decision"
+        ? "以上主板标的暂未满足全部开仓条件，点击“诊股”可查看完整量化体检。"
+        : isTradingCard
+        ? "以上标的暂未同时满足午盘严门槛（或今日仓位已占满），留到 14:30 尾盘再看。"
+        : "你在右上角“设置”关闭了午盘操作，本节点仅做观察，14:30 尾盘再确认出手。";
     watchPreviewHtml = `<div class="card">
       <div class="card-header">
         <span class="card-title">${titleLabel}</span>
@@ -954,7 +974,10 @@ function renderTodayTab() {
                 (c, idx) => `<div class="signal-item">
                   <div class="signal-top">
                     <strong>${idx + 1}. ${esc(c.name)} (${esc(c.code)}) · ${esc(c.board_name)}</strong>
-                    <span class="badge ${c.qualifies_public_rules ? "badge-red" : "badge-warn"}">${evalRes.pendingBuyCodes.includes(c.code) ? "已挂单 · " : ""}得分 ${Number(c.score || 0).toFixed(0)}</span>
+                    <div style="display:flex;align-items:center;gap:5px;">
+                      <button type="button" class="inline-diag-btn" data-diagnose-code="${esc(c.code)}">诊股</button>
+                      <span class="badge ${c.qualifies_public_rules ? "badge-red" : "badge-warn"}">${evalRes.pendingBuyCodes.includes(c.code) ? "已挂单 · " : ""}得分 ${Number(c.score || 0).toFixed(0)}</span>
+                    </div>
                   </div>
                   <div class="signal-grid num">
                     <div>参考价：<strong>${Number(c.ref_price || c.price || 0).toFixed(2)}</strong></div>
@@ -973,8 +996,11 @@ function renderTodayTab() {
     </div>`;
   }
 
-  // Independent STAR ETF reference panel (4-column headered table, footnote removed)
-  const etfHtml = renderStarEtfCardHtml(card, state.settings);
+  // Compact boards card directly inside Today tab for intraday screening slots
+  const boardsTodayHtml =
+    card.slot === "midday" || card.slot === "close_decision"
+      ? renderCompactBoardsCardHtml(card, { title: "当前热门板块强度与阶段", includeLhb: false })
+      : "";
 
   const nonScreeningHint =
     card.slot === "weekend" || card.slot === "premarket" || card.slot === "auction"
@@ -1014,78 +1040,97 @@ function renderTodayTab() {
     ${sellHtml}
     ${buyHtml}
     ${watchPreviewHtml}
+    ${boardsTodayHtml}
     ${auctionHtml}
-    ${etfHtml}
     ${newsHtml}
   `;
 }
 
-function stageBadge(stage) {
-  if (stage === "刚启动") return `<span class="badge badge-red">刚启动</span>`;
-  if (stage === "走强") return `<span class="badge badge-red">走强</span>`;
-  if (stage === "过热") return `<span class="badge badge-warn">过热</span>`;
-  if (stage === "退潮") return `<span class="badge badge-green">退潮</span>`;
-  return `<span class="badge">${esc(stage || "观察")}</span>`;
+function getDiagnoseMarketContext() {
+  const card = getActiveCard() || state.latest || {};
+  return {
+    targetTradeDate: card.target_trade_date || state.manifest?.latest_trade_date || "",
+    marketRegime: card.market_regime || state.latest?.market_regime || null,
+    sentiment: card.sentiment?.applicable ? card.sentiment : state.latest?.sentiment || null,
+  };
 }
 
-function renderBoardsTab() {
-  const card = getActiveCard() || state.latest || {};
-  const boards = card.drilled_boards || [];
-  const retreats = card.retreat_boards || [];
-  const evalRes = eng.evaluateUserSignals({
-    slot: card.slot || "midday",
-    latestData: card,
-    trackedQuotes: state.trackedQuotes,
+function recomputeDiagnoseResultIfLoaded() {
+  if (!state.diagnoseRawData) return;
+  state.diagnoseResult = eng.diagnoseSingleStock({
+    stockData: state.diagnoseRawData,
+    mode: state.diagnoseMode,
+    marketContext: getDiagnoseMarketContext(),
     localAccount: state.account,
     userSettings: state.settings,
   });
+}
 
-  const boardsHtml = `<div class="card">
-    <div class="card-header"><span class="card-title">热门板块强度与四阶段</span><span class="muted">东财主干+热榜加分</span></div>
-    ${
-      boards.length === 0
-        ? `<div class="muted">当前时段暂无下钻板块数据（盘中11:35 / 尾盘14:30 / 收盘20:30更新）</div>`
-        : boards
-            .map(
-              b => `<div class="list-row">
-                <div>
-                  <div><strong>${esc(b.board_name)}</strong> ${stageBadge(b.stage)}</div>
-                  <div class="muted num" style="font-size:12px;">涨停${b.limit_up_count}家 · 量比${Number(b.turnover_ratio_5d || 0).toFixed(2)} · 连榜${b.consecutive_days}天 · 强度${Number(b.strength_score || 0).toFixed(0)}</div>
-                </div>
-                <div class="num" style="text-align:right;">
-                  <div class="${pctClass(b.pct_chg)}"><strong>${fmtPct(b.pct_chg)}</strong></div>
-                  <div class="muted" style="font-size:11px;">超额${fmtPct(b.excess_pct)}</div>
-                </div>
-              </div>`
-            )
-            .join("")
-    }
-    ${retreats.length ? `<div class="signal-foot">退潮避坑：${retreats.map(b => esc(b.board_name)).join("、")}</div>` : ""}
-  </div>`;
+async function runStockDiagnosis(rawCode, { mode = null } = {}) {
+  const cleanCode = normalizeStockCodeInput(rawCode);
+  if (!cleanCode) {
+    state.diagnoseError = "请输入 6 位 A 股股票代码（如 600584、000001）";
+    state.diagnoseResult = null;
+    renderAll();
+    return;
+  }
+  if (mode === "midday" || mode === "close") {
+    state.diagnoseMode = mode;
+  }
+  state.diagnoseCodeInput = cleanCode;
+  state.diagnoseLoading = true;
+  state.diagnoseError = "";
+  renderAll();
+  await waitNextPaint();
 
-  const watchHtml = `<div class="card">
-    <div class="card-header"><span class="card-title">主板观察股（还差什么条件）</span><span class="muted">仅60/00主板</span></div>
-    ${
-      evalRes.watchlist.length === 0
-        ? `<div class="muted">当前暂无主板观察股</div>`
-        : evalRes.watchlist
-            .map(
-              w => `<div class="list-row">
-                <div>
-                  <div><strong>${esc(w.name)}</strong> <span class="muted">${esc(w.code)} · ${esc(w.board_name)}</span></div>
-                  <div class="muted" style="font-size:12px;">差：${esc((w.missing_conditions || []).join("；"))}</div>
-                </div>
-                <div class="num" style="text-align:right;">
-                  <div><strong>${Number(w.price || w.ref_price).toFixed(2)}</strong></div>
-                  <div class="muted" style="font-size:11px;">得分${Number(w.score || 0).toFixed(0)}</div>
-                </div>
-              </div>`
-            )
-            .join("")
-    }
-  </div>`;
+  try {
+    const latestCard = getActiveCard() || state.latest || {};
+    const rawData = await fetchStockDiagnosisData(cleanCode, {
+      latestCard,
+      targetDate: latestCard.target_trade_date || state.manifest?.latest_trade_date || "",
+    });
+    state.diagnoseRawData = rawData;
+    recomputeDiagnoseResultIfLoaded();
+    const nextHist = [
+      { code: rawData.code, name: rawData.name },
+      ...(state.diagnoseHistory || []).filter(h => h.code !== rawData.code),
+    ].slice(0, 6);
+    state.diagnoseHistory = nextHist;
+    st.saveDiagnoseHistory(null, nextHist);
+  } catch (err) {
+    state.diagnoseError = err?.message || "诊股数据拉取失败，请稍后重试";
+    state.diagnoseRawData = null;
+    state.diagnoseResult = null;
+  } finally {
+    state.diagnoseLoading = false;
+    renderAll();
+  }
+}
 
-  return boardsHtml + watchHtml;
+function renderDiagnoseTab() {
+  const quickChips = [];
+  for (const pos of state.account?.positions || []) {
+    quickChips.push({ code: pos.code, name: pos.name, tag: "持仓" });
+  }
+  const card = getActiveCard() || state.latest || {};
+  for (const c of (card.candidates || []).slice(0, 4)) {
+    quickChips.push({ code: c.code, name: c.name, tag: c.qualifies_public_rules ? "前排" : "观察" });
+  }
+  for (const l of (card.lhb_highlights || []).slice(0, 3)) {
+    quickChips.push({ code: l.code, name: l.name, tag: "龙虎榜" });
+  }
+  if (state.diagnoseRawData) {
+    recomputeDiagnoseResultIfLoaded();
+  }
+  return renderDiagnoseTabHtml({
+    codeInput: state.diagnoseCodeInput,
+    mode: state.diagnoseMode,
+    loading: state.diagnoseLoading,
+    error: state.diagnoseError,
+    result: state.diagnoseResult,
+    quickChips,
+    history: state.diagnoseHistory,
+  });
 }
 
 function renderAccountTab() {
@@ -1404,7 +1449,7 @@ function renderAll() {
   renderTopBars();
   const mainEl = document.getElementById("main-content");
   if (state.tab === "today") mainEl.innerHTML = renderTodayTab();
-  else if (state.tab === "boards") mainEl.innerHTML = renderBoardsTab();
+  else if (state.tab === "diagnose") mainEl.innerHTML = renderDiagnoseTab();
   else if (state.tab === "account") mainEl.innerHTML = renderAccountTab();
   else mainEl.innerHTML = renderVerifyTab();
 
@@ -1419,15 +1464,15 @@ function openGuideModal() {
     <div class="guide-step"><strong>一、这工具是怎么更新的？（为什么时间不是每秒跳）</strong><br/>这不是每秒闪动的行情软件，而是云端机器人按固定节点自动拉数据、算规则并推到页面：交易日 <strong>08:30 盘前、09:26 竞价、11:35 午间、14:30 尾盘、20:30 收盘总结</strong> 负责全量行情与选股；盘中 <strong>10:15 / 13:30</strong> 及 <strong>周末每天 4 次（09/13/17/21 点）</strong> 单独刷新核心快讯与多空量化分析，不会冲掉周五收盘复盘。</div>
     <div class="guide-step"><strong>二、实操 4 步走</strong><br/>
       1. <strong>顶部填本金</strong>：填你准备拿来炒股的金额（只存在你手机本地浏览器，绝不上传），点“确认重算”。<br/>
-      2. <strong>右上角调参数</strong>：点“设置”可改券商佣金、是否“免5”、最多持仓 1 只还是 2 只、对标哪个大盘指数，以及是否显示科创ETF参考栏。<br/>
+      2. <strong>右上角调参数</strong>：点“设置”可改券商佣金、是否“免5”、最多持仓 1 只还是 2 只、对标哪个大盘指数，以及是否开启午盘操作。<br/>
       3. <strong>11:35 午盘 + 14:30 尾盘双引擎操作</strong>：11:35 午盘按更严防骗炮门槛（情绪 58–82、低炸板率、站稳分时均价、无长上影、得分 ≥ 76）找主线启动，给出 13:00 午后挂单条件单并同步检查老持仓卖出；若午盘没买满，14:30 尾盘再补齐剩余仓位。不方便午休看盘可在“设置”一键关闭午盘操作。<br/>
-      4. <strong>一键模拟记账</strong>：点建议下的“+ 记入我的模拟账”，晚上 20:30 收盘后系统会自动按真实成交规则结算你的模拟盈亏和净值（回撤超 15% 自动熔断停买）。</div>
+      4. <strong>一键模拟记账</strong>：点建议下的“+ 记入我的模拟账”，晚上 20:30 收盘后系统会自动按真实成交规则结算你的模拟盈亏和净值（回撤超 15% 自动熔断停买；四指数全破 60 日线深熊自动升级需 3/4 站上 20 日线才开新仓）。</div>
     <div class="guide-step"><strong>三、底部 4 个页面分别看什么</strong><br/>
-      · <strong>今日</strong>：当前时段结论、大盘情绪分、尾盘买卖建议 / 盘后观察股与快讯。<br/>
-      · <strong>板块</strong>：当天热门板块处于“刚启动 / 走强 / 过热 / 退潮”哪个阶段，以及差什么条件没入选的主板观察股。<br/>
+      · <strong>今日</strong>：当前时段结论、大盘情绪分、热门主线与龙虎榜、买卖建议 / 观察股与量化快讯。<br/>
+      · <strong>诊股</strong>：输入任意 6 位股票代码，手机直连行情/K线/排雷/龙虎榜，按实盘 100% 同源模型做打分体检并算好条件单与可买股数。<br/>
       · <strong>账本</strong>：你自己的本地模拟持仓、止损止盈线、交易流水、追加/转出本金与 JSON 导出备份。<br/>
       · <strong>验证</strong>：包含「实盘验证」（公开策略长期单位净值曲线、近 60 天回看，跑满 180 天且 ≥120 个交易日前始终标注【未验证】）与「历史回测」（填任意本金与起止日期，手机本地按月分片秒跑离线日线代理压测）。</div>
-    <div class="guide-step"><strong>四、选股硬边界</strong><br/>只选沪深主板（60、00 开头），绝不推创业板(30)、科创板(68)、北交所；自动剔除 ST、次新(&lt;60交易日)、停牌、低成交、近期减持/解禁/立案/预亏股。科创ETF栏仅为观察科技风向参考，绝不顶替个股。</div>
+    <div class="guide-step"><strong>四、选股硬边界</strong><br/>只选沪深主板（60、00 开头），绝不推创业板(30)、科创板(68)、北交所；自动剔除 ST、次新(&lt;60交易日)、停牌、低成交、近期减持/解禁/立案/预亏股。</div>
   `);
 }
 
@@ -1459,9 +1504,6 @@ function openSettingsModal() {
       </div>
       <div class="field">
         <label class="row-inline"><input name="enableMiddayTrading" type="checkbox" style="width:auto;" ${s.enableMiddayTrading !== false ? "checked" : ""} /> <span>开启 11:35 午盘操作建议（严门槛防骗炮，关闭后仅 14:30 尾盘出手）</span></label>
-      </div>
-      <div class="field">
-        <label class="row-inline"><input name="showEtfPanel" type="checkbox" style="width:auto;" ${s.showEtfPanel !== false ? "checked" : ""} /> <span>在“今日”页显示科创ETF风向小栏（不顶替主板个股）</span></label>
       </div>
       <button class="btn btn-primary" style="width:100%;" type="submit">保存并立刻重算</button>
     </form>
@@ -1535,6 +1577,10 @@ function wireEvents() {
 
   document.body.addEventListener("input", e => {
     const t = e.target;
+    if (t.id === "diagnose-code-input") {
+      state.diagnoseCodeInput = t.value;
+      return;
+    }
     if (!state.backtestForm) return;
     if (t.id === "backtest-capital-input") {
       state.backtestForm.capital = t.value;
@@ -1636,6 +1682,33 @@ function wireEvents() {
         state.newsFilter = nextF;
         renderAll();
       }
+      return;
+    }
+
+    const diagModeBtn = target.closest?.("[data-diag-mode]");
+    if (diagModeBtn) {
+      const nextMode = diagModeBtn.dataset.diagMode === "midday" ? "midday" : "close";
+      if (state.diagnoseMode !== nextMode) {
+        state.diagnoseMode = nextMode;
+        if (state.diagnoseRawData) {
+          recomputeDiagnoseResultIfLoaded();
+        }
+        renderAll();
+      }
+      return;
+    }
+
+    const diagChipBtn = target.closest?.("[data-diag-code]");
+    if (diagChipBtn && diagChipBtn.dataset.diagCode) {
+      await runStockDiagnosis(diagChipBtn.dataset.diagCode);
+      return;
+    }
+
+    const inlineDiagBtn = target.closest?.("[data-diagnose-code]");
+    if (inlineDiagBtn && inlineDiagBtn.dataset.diagnoseCode) {
+      state.tab = "diagnose";
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      await runStockDiagnosis(inlineDiagBtn.dataset.diagnoseCode);
       return;
     }
 
@@ -1967,6 +2040,14 @@ function wireEvents() {
   });
 
   document.body.addEventListener("submit", async e => {
+    if (e.target.id === "diagnose-form") {
+      e.preventDefault();
+      const inputEl = document.getElementById("diagnose-code-input");
+      const raw = inputEl ? inputEl.value : state.diagnoseCodeInput;
+      await runStockDiagnosis(raw);
+      return;
+    }
+
     if (e.target.id === "backtest-form") {
       e.preventDefault();
       initBacktestFormIfNeeded(state.backtestIndex);
@@ -2023,7 +2104,6 @@ function wireEvents() {
         commissionMin: fd.get("free5") ? 0 : 5.0,
         maxPositions: Number(fd.get("maxPositions")) === 1 ? 1 : 2,
         enableMiddayTrading: Boolean(fd.get("enableMiddayTrading")),
-        showEtfPanel: Boolean(fd.get("showEtfPanel")),
       };
       st.saveUserSettings(null, state.settings);
       closeModal();

@@ -254,7 +254,7 @@ function regimeCodeToStr(code) {
   return "bear";
 }
 
-function computeFallbackPackRegimes(daysLen, benchmarks, attackMinAbove = 2) {
+function computeFallbackPackRegimes(daysLen, benchmarks, attackMinAbove = 2, deepBearMinAbove = 3) {
   const out = [];
   for (let i = 0; i < daysLen; i += 1) {
     if (i < 4) {
@@ -264,6 +264,8 @@ function computeFallbackPackRegimes(daysLen, benchmarks, attackMinAbove = 2) {
     const win = i >= 19 ? 20 : 5;
     let above = 0;
     let total = 0;
+    let above60 = 0;
+    let total60 = 0;
     for (const bc of MARKET_REGIME_INDICES) {
       const arr = benchmarks[bc] || [];
       if (i < arr.length) {
@@ -277,11 +279,25 @@ function computeFallbackPackRegimes(daysLen, benchmarks, attackMinAbove = 2) {
           if (seg[seg.length - 1] > ma) above += 1;
           total += 1;
         }
+        if (i >= 59) {
+          const seg60 = [];
+          for (let k = i - 59; k <= i; k += 1) {
+            const v = Number(arr[k]);
+            if (v > 0) seg60.push(v);
+          }
+          if (seg60.length === 60) {
+            const ma60 = roundHalfUp(seg60.reduce((a, b) => a + b, 0) / 60, 4);
+            if (seg60[seg60.length - 1] > ma60) above60 += 1;
+            total60 += 1;
+          }
+        }
       }
     }
+    const deepBear = total60 >= 3 && above60 === 0;
+    const reqAbove = deepBear ? Math.max(attackMinAbove, deepBearMinAbove) : attackMinAbove;
     if (total === 0) out.push(2);
-    else if (above >= attackMinAbove) out.push(2);
-    else if (above === 1) out.push(1);
+    else if (above >= reqAbove) out.push(2);
+    else if (above >= 1) out.push(1);
     else out.push(0);
   }
   return out;

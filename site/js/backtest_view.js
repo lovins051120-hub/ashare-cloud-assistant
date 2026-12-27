@@ -250,8 +250,8 @@ export function renderBacktestSubTab({
   const presetCapItems = [
     { val: "5000", label: "5000" },
     { val: "10000", label: "1万" },
-    { val: "50000", label: "5万" },
-    { val: "100000", label: "10万" },
+    { val: "20000", label: "2万" },
+    { val: "30000", label: "3万" },
   ];
   const capChipsList = [];
   if (hasUserCap) {
@@ -355,7 +355,7 @@ export function renderBacktestSubTab({
                 </div>
               </div>
             </div>
-            <div class="signal-foot">四指数20日线趋势门控、阶梯移动止盈与10日线趋势离场均按实盘规则同步锁定，防止过度调参。</div>
+            <div class="signal-foot">四指数20日线与深熊60日线趋势门控、阶梯移动止盈与10日线趋势离场均按实盘规则同步锁定，防止过度调参。</div>
           </div>
         </details>
 

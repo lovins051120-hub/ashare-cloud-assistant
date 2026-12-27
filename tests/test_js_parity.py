@@ -1374,6 +1374,202 @@ def test_local_account_sell_return_pct_after_dividend_and_storage_roundtrip() ->
     assert js_out["sellTrade"]["returnPct"] == js_out["expectedRetPct"]
 
 
+def test_deep_bear_ma60_regime_js_parity() -> None:
+    from ashare.engine.screener import compute_market_regime
+
+    deep_bear_prior = [120.0] * 40 + [100.0] * 19
+    bull_prior = [90.0] * 40 + [100.0] * 19
+    cases = {
+        "deep_bear_2of4": {
+            "000001": {"prior_closes": deep_bear_prior, "current_close": 102.0},
+            "000300": {"prior_closes": deep_bear_prior, "current_close": 101.5},
+            "399006": {"prior_closes": deep_bear_prior, "current_close": 98.0},
+            "000688": {"prior_closes": deep_bear_prior, "current_close": 97.0},
+        },
+        "deep_bear_3of4": {
+            "000001": {"prior_closes": deep_bear_prior, "current_close": 102.0},
+            "000300": {"prior_closes": deep_bear_prior, "current_close": 101.5},
+            "399006": {"prior_closes": deep_bear_prior, "current_close": 101.2},
+            "000688": {"prior_closes": deep_bear_prior, "current_close": 97.0},
+        },
+        "normal_2of4": {
+            "000001": {"prior_closes": bull_prior, "current_close": 102.0},
+            "000300": {"prior_closes": deep_bear_prior, "current_close": 101.5},
+            "399006": {"prior_closes": deep_bear_prior, "current_close": 98.0},
+            "000688": {"prior_closes": deep_bear_prior, "current_close": 97.0},
+        },
+    }
+    py_res = {k: compute_market_regime(v) for k, v in cases.items()}
+    js_res = _run_node(
+        f"""
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        const inp = JSON.parse(await new Response(process.stdin).text());
+        const out = {{}};
+        for (const [k, v] of Object.entries(inp)) {{
+          out[k] = eng.computeMarketRegime(v);
+        }}
+        console.log(JSON.stringify(out));
+        """,
+        cases,
+    )
+    for k in cases:
+        assert js_res[k]["regime"] == py_res[k]["regime"]
+        assert js_res[k]["regime_code"] == py_res[k]["regime_code"]
+        assert js_res[k]["deep_bear_active"] == py_res[k]["deep_bear_active"]
+        assert js_res[k]["required_above"] == py_res[k]["required_above"]
+        assert js_res[k]["above_ma60_count"] == py_res[k]["above_ma60_count"]
+        assert js_res[k]["label"] == py_res[k]["label"]
+
+
+def test_stock_diagnosis_scoring_risk_and_fail_closed_js_parity() -> None:
+    """Strict Python <-> JS parity for 5-dim / midday 6-dim scoring, microstructure, risk keywords, and diagnoseSingleStock."""
+    from ashare.config import load_settings
+    from ashare.engine.screener import (
+        check_midday_microstructure_vetoes,
+        compute_intraday_microstructure,
+        score_stock_5dim,
+        score_stock_midday_6dim,
+    )
+    from ashare.engine.sentiment import estimate_full_day_value
+    from ashare.sources.risk_news import match_announcement_risk
+
+    strat = load_settings()["strategy"]
+    account_cfg = load_account_config()
+
+    # 1. Parity inputs for intraday extrapolation, microstructure, 5-dim, 6-dim, vetoes, announcements
+    est_cases = [
+        (5.0e8, "2026-12-25 10:15:00", False),
+        (5.0e8, "2026-12-25 11:30:00", False),
+        (5.0e8, "2026-12-25 14:30:00", False),
+        (5.0e8, "2026-12-25 15:00:00", True),
+    ]
+    py_est = [estimate_full_day_value(v, t, is_closed=c) for v, t, c in est_cases]
+
+    quote_ok = {
+        "price": 21.00, "prev_close": 20.00, "open": 20.30, "high": 21.15, "low": 20.20,
+        "volume_lots": 50000, "amount_yuan": 103500000.0, "pct_chg": 5.0,
+    }
+    quote_trap = {
+        "price": 20.40, "prev_close": 20.00, "open": 21.00, "high": 21.20, "low": 20.10,
+        "volume_lots": 50000, "amount_yuan": 104500000.0, "pct_chg": 2.0,
+    }
+    py_ms_ok = compute_intraday_microstructure(quote_ok)
+    py_ms_trap = compute_intraday_microstructure(quote_trap)
+    py_veto_ok = check_midday_microstructure_vetoes(quote_ok, py_ms_ok, strat)
+    py_veto_trap = check_midday_microstructure_vetoes(quote_trap, py_ms_trap, strat)
+
+    score_inp = {
+        "close": 21.00, "ma5": 20.20, "ma10": 19.60, "ma20": 18.80,
+        "high10_close": 20.80, "vol_ratio_5d": 1.55, "est_turnover_rate_pct": 8.4,
+        "amount_yuan": 3.5e8, "main_net_inflow_yuan": 1.8e7, "board_main_rank": 2,
+        "lhb_net_buy_yi": 0.35,
+    }
+    py_s5 = score_stock_5dim(**score_inp)
+    py_s6 = score_stock_midday_6dim(**score_inp, microstructure=py_ms_ok)
+
+    ann_titles = [
+        "关于控股股东减持股份计划的公告",
+        "关于股东减持计划期限届满未减持的公告",
+        "关于收到中国证监会立案调查通知书的公告",
+        "关于2026年度利润分配预案的公告",
+    ]
+    py_anns = [match_announcement_risk(t) for t in ann_titles]
+
+    js_out = _run_node(
+        f"""
+        import * as eng from {json.dumps(ENGINE_JS_URL)};
+        const inp = JSON.parse(await new Response(process.stdin).text());
+        const est = inp.est_cases.map(([v, t, c]) => eng.estimateFullDayValue(v, t, c));
+        const ms_ok = eng.computeIntradayMicrostructure(inp.quote_ok);
+        const ms_trap = eng.computeIntradayMicrostructure(inp.quote_trap);
+        const veto_ok = eng.checkMiddayMicrostructureVetoes(inp.quote_ok, ms_ok, inp.strat);
+        const veto_trap = eng.checkMiddayMicrostructureVetoes(inp.quote_trap, ms_trap, inp.strat);
+        const s5 = eng.scoreStock5Dim(inp.score_inp);
+        const s6 = eng.scoreStockMidday6Dim({{ ...inp.score_inp, microstructure: ms_ok }});
+        const anns = inp.ann_titles.map(t => eng.matchAnnouncementRisk(t));
+
+        // 2. Full diagnoseSingleStock scenarios (all using live model rules)
+        const baseBars = Array.from({{ length: 70 }}, (_, i) => ({{
+          date: `2026-09-${{String((i % 28) + 1).padStart(2, "0")}}`,
+          open: 18.0 + i * 0.04,
+          high: 18.4 + i * 0.04,
+          low: 17.7 + i * 0.04,
+          close: 18.1 + i * 0.04,
+          amount_yuan: 2.2e8,
+        }}));
+        const baseMarket = {{
+          targetTradeDate: "2026-12-25",
+          marketRegime: {{ regime: "attack", regime_code: 2, above_count: 3, total_count: 4, deep_bear_active: false, required_above: 2 }},
+          sentiment: {{ applicable: true, score: 65, metrics: {{ zb_rate_pct: 22.0, vol_ratio_20d: 1.12 }} }},
+        }};
+        const userAcct = eng.initLocalAccount(10000, "2026-12-25");
+        const goodStock = {{
+          code: "600584", name: "长电科技",
+          price: 21.00, prev_close: 20.00, open: 20.30, high: 21.15, low: 20.20,
+          pct_chg: 5.0, volume_lots: 180000, amount_yuan: 3.7e8, turnover_rate_pct: 8.4,
+          main_net_inflow_yuan: 2.5e7, suspended: false, list_date: "2003-06-03",
+          quote_time_bj: "2026-12-25 14:35:00", is_closed: false,
+          bars: baseBars,
+          board: {{ board_code: "BK0917", board_name: "半导体", stage: "走强", in_live_pool: true, main_rank: 2 }},
+          lhb: {{ net_buy_yi: 0.35, days_on_list: 1, latest_date: "2026-12-24", latest_reason: "涨幅偏离" }},
+          risk: {{ passed: true, reasons: [], announcements_hit: [], unlock_hits: [], preloss_hit: null }},
+          dataStatus: {{ quote: {{ ok: true }}, kline: {{ ok: true }}, riskAnn: {{ ok: true }}, riskUnlock: {{ ok: true }}, riskPreloss: {{ ok: true }}, lhb: {{ ok: true }}, board: {{ ok: true }} }},
+        }};
+
+        const diagBuy = eng.diagnoseSingleStock({{ stockData: goodStock, mode: "close", marketContext: baseMarket, localAccount: userAcct, userSettings: {{}} }});
+        const diagNonMb = eng.diagnoseSingleStock({{ stockData: {{ ...goodStock, code: "300750", name: "宁德时代" }}, mode: "close", marketContext: baseMarket, localAccount: userAcct, userSettings: {{}} }});
+        const diagFailClosed = eng.diagnoseSingleStock({{
+          stockData: {{ ...goodStock, dataStatus: {{ ...goodStock.dataStatus, riskAnn: {{ ok: false, error: "公告接口超时" }} }} }},
+          mode: "close", marketContext: baseMarket, localAccount: userAcct, userSettings: {{}},
+        }});
+        const diagNonMainBoardSector = eng.diagnoseSingleStock({{
+          stockData: {{ ...goodStock, board: {{ board_code: "BK0477", board_name: "酿酒行业", stage: "非当前主线前排", in_live_pool: false, main_rank: 1 }} }},
+          mode: "close", marketContext: baseMarket, localAccount: userAcct, userSettings: {{}},
+        }});
+        const acctHolding = eng.applyManualBuy(userAcct, {{ code: "600584", name: "长电科技", shares: 200, price: 19.00, stopLoss: 18.20, buyDate: "2026-12-20" }}, inp.account_cfg.fees);
+        const diagHeld = eng.diagnoseSingleStock({{ stockData: goodStock, mode: "close", marketContext: baseMarket, localAccount: acctHolding, userSettings: {{}} }});
+
+        console.log(JSON.stringify({{ est, ms_ok, ms_trap, veto_ok, veto_trap, s5, s6, anns, diagBuy, diagNonMb, diagFailClosed, diagNonMainBoardSector, diagHeld }}));
+        """,
+        {
+            "est_cases": est_cases,
+            "quote_ok": quote_ok,
+            "quote_trap": quote_trap,
+            "strat": strat,
+            "score_inp": score_inp,
+            "ann_titles": ann_titles,
+            "account_cfg": account_cfg,
+        },
+    )
+
+    for a, b in zip(js_out["est"], py_est):
+        assert a == pytest.approx(b, abs=1e-2)
+    assert js_out["ms_ok"]["vwap"] == pytest.approx(py_ms_ok["vwap"], abs=1e-3)
+    assert js_out["ms_ok"]["close_loc"] == pytest.approx(py_ms_ok["close_loc"], abs=1e-4)
+    assert js_out["veto_ok"] == py_veto_ok
+    assert len(js_out["veto_trap"]) == len(py_veto_trap) and len(js_out["veto_trap"]) >= 2
+    assert js_out["s5"]["score"] == py_s5["score"]
+    assert js_out["s5"]["components"] == py_s5["components"]
+    assert js_out["s6"]["score"] == py_s6["score"]
+    assert js_out["s6"]["components"] == py_s6["components"]
+    assert js_out["anns"] == py_anns
+
+    assert js_out["diagBuy"]["verdictCode"] == "BUY_QUALIFIED"
+    assert js_out["diagBuy"]["canBuy"] is True
+    assert js_out["diagBuy"]["sizing"]["shares"] >= 100
+    assert js_out["diagNonMb"]["verdictCode"] == "BLOCKED_REDLINE"
+    assert js_out["diagNonMb"]["canBuy"] is False
+    assert js_out["diagNonMb"]["score"] > 0  # Still shows technical score for reference
+    assert js_out["diagFailClosed"]["verdictCode"] == "INCOMPLETE_DATA"
+    assert js_out["diagFailClosed"]["canBuy"] is False
+    assert js_out["diagNonMainBoardSector"]["verdictCode"] == "WATCH_ONLY"
+    assert js_out["diagNonMainBoardSector"]["canBuy"] is False
+    assert js_out["diagHeld"]["holdingCheck"] is not None
+    assert js_out["diagHeld"]["holdingCheck"]["shares"] == 200
+
+
+
+
 
 
 

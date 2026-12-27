@@ -187,6 +187,16 @@ html, body {
   font-size: 13px;
 }
 
+.capital-summary > .num {
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.capital-summary .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .btn {
   border: none;
   border-radius: 10px;
@@ -1062,57 +1072,6 @@ html, body {
   font-size: 11px;
 }
 
-/* STAR ETF 4-column headered table */
-.etf-table {
-  display: flex;
-  flex-direction: column;
-}
-
-.etf-head,
-.etf-row {
-  display: grid;
-  grid-template-columns: minmax(96px, 1.4fr) 52px 60px 58px;
-  align-items: center;
-  gap: 4px;
-}
-
-.etf-head {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  font-weight: 600;
-  padding: 2px 0 7px;
-  border-bottom: 1px solid var(--border);
-}
-
-.etf-row {
-  padding: 8px 0;
-  border-bottom: 1px solid var(--border);
-  font-size: 13px;
-}
-.etf-row:last-child { border-bottom: none; padding-bottom: 0; }
-
-.etf-name-cell {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.etf-name-cell strong {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.etf-code {
-  font-size: 11px;
-  line-height: 1.25;
-}
-
-.etf-col-r {
-  text-align: right;
-  white-space: nowrap;
-}
-
 /* Quantified News Card */
 .news-summary-box {
   background: var(--surface-alt);
@@ -1382,33 +1341,177 @@ html, body {
   text-overflow: ellipsis;
 }
 
-.settle-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 8px;
+.boards-more-details {
+  margin-top: 6px;
 }
 
-.settle-box {
+.boards-more-summary {
+  list-style: none;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  text-align: center;
+  padding: 5px 0 2px;
+}
+.boards-more-summary::-webkit-details-marker { display: none; }
+
+.inline-diag-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  margin-left: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
   background: var(--surface-alt);
-  border-radius: 11px;
-  padding: 10px;
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  vertical-align: middle;
 }
 
-.settle-k {
-  font-size: 11.5px;
+/* Single-Stock Quant Diagnosis Tab */
+.diag-search-form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.diag-search-form input {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 14px;
+}
+
+.diag-search-form .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 9px 14px;
+}
+
+.diag-mode-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.diag-chips-wrap {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--border);
+}
+
+.diag-stock-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin: 4px 0 6px;
+}
+
+.diag-stock-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 17px;
+  min-width: 0;
+}
+
+.diag-stock-price {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  font-size: 18px;
+  line-height: 1.2;
+  flex-shrink: 0;
+}
+
+.diag-verdict-summary {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.diag-score-note {
+  font-size: 11px;
+  margin: -3px 0 5px 86px;
+}
+
+.diag-check-group {
+  margin-top: 10px;
+}
+.diag-check-group:first-of-type { margin-top: 2px; }
+
+.diag-group-title {
+  font-size: 12px;
+  font-weight: 700;
   color: var(--text-muted);
-  font-weight: 600;
+  margin-bottom: 6px;
 }
 
-.settle-v {
-  font-size: 20px;
+.diag-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.diag-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+}
+
+.diag-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
   font-weight: 800;
-  margin: 2px 0;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.diag-icon.pass { background: var(--up-soft); color: var(--up); }
+.diag-icon.fail { background: var(--down-soft); color: var(--down); }
+.diag-icon.warn { background: #FEF3C7; color: #B45309; }
+.diag-icon.missing { background: var(--border); color: var(--text-muted); }
+[data-theme="dark"] .diag-icon.warn { background: #451A03; color: #FBBF24; }
+
+.diag-check-body {
+  min-width: 0;
+  flex: 1;
 }
 
-.settle-sub {
+.diag-check-label {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.diag-check-detail {
   font-size: 11.5px;
-  color: var(--text-muted);
+  line-height: 1.45;
+  margin-top: 1px;
+}
+
+.diag-sizing-box {
+  margin-top: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--up-soft);
+  font-size: 13px;
   line-height: 1.45;
 }
 

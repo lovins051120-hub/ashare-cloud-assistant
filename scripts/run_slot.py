@@ -252,6 +252,8 @@ def _compute_live_market_regime(
     bench_supported = (settings_cfg.get("benchmark") or {}).get("supported") or {}
     regime_indices = list(strat.get("market_regime_indices") or ["000001", "000300", "399006", "000688"])
     attack_min = int(strat.get("market_regime_attack_min_above", 2))
+    deep_bear_win = int(strat.get("market_regime_deep_bear_ma_window", 60))
+    deep_bear_min = int(strat.get("market_regime_deep_bear_attack_min_above", 3))
 
     ma_inputs: dict[str, dict[str, Any]] = {}
     failed: list[str] = []
@@ -262,14 +264,14 @@ def _compute_live_market_regime(
             failed.append(idx_code)
             continue
         try:
-            bars = market_src.fetch_daily_kline(secid, limit=35, fqt=0, is_index=True)
+            bars = market_src.fetch_daily_kline(secid, limit=max(75, deep_bear_win + 15), fqt=0, is_index=True)
             prior = [
                 float(b["close"])
                 for b in bars
                 if str(b.get("date", "")) < target_date and float(b.get("close") or 0.0) > 0
             ]
             if len(prior) >= 19:
-                ma_inputs[idx_code] = {"prior_closes": prior[-19:], "current_close": cur_close}
+                ma_inputs[idx_code] = {"prior_closes": prior[-(deep_bear_win - 1) :], "current_close": cur_close}
             else:
                 failed.append(idx_code)
         except Exception:  # noqa: BLE001
@@ -283,7 +285,12 @@ def _compute_live_market_regime(
         degraded_notes.append(
             f"核心指数20日线降级({len(ma_inputs)}/{len(regime_indices)}成功，跳过:{','.join(failed)})"
         )
-    return compute_market_regime(ma_inputs, attack_min_above=attack_min)
+    return compute_market_regime(
+        ma_inputs,
+        attack_min_above=attack_min,
+        deep_bear_ma_window=deep_bear_win,
+        deep_bear_attack_min_above=deep_bear_min,
+    )
 
 
 def _load_prior_eod_close_series(
@@ -1016,12 +1023,6 @@ def run_slot(
             margin_info = _compact_margin_info(margin_res)
             lhb_prev = _safe_degradable(lambda: risk_src.fetch_lhb_recent(as_of_date=cal.prev_trading_day(target_date)), {}, "前日龙虎榜", degraded_notes)
             lhb_highlights = _extract_lhb_highlights(lhb_prev)
-            etf_panel = _safe_degradable(
-                lambda: etf_src.fetch_star_etf_panel(expected_trade_date=target_date, allow_previous_trading_day=True, cal=cal),
-                {"ok": False, "items": []},
-                "科创ETF",
-                degraded_notes,
-            )
 
         elif slot == "auction":
             indices = market_src.fetch_benchmark_indices(expected_trade_date=target_date, cal=cal)
@@ -1049,7 +1050,6 @@ def run_slot(
             else:
                 news_ok = False
                 news_error = "本时段快讯拉取降级或返回为空"
-            etf_panel = _safe_degradable(lambda: etf_src.fetch_star_etf_panel(expected_trade_date=target_date, cal=cal), {"ok": False, "items": []}, "科创ETF", degraded_notes)
 
         elif slot in ("midday", "close_decision"):
             indices = market_src.fetch_benchmark_indices(expected_trade_date=target_date, cal=cal)
@@ -1110,7 +1110,6 @@ def run_slot(
             else:
                 news_ok = False
                 news_error = "本时段快讯拉取降级或返回为空"
-            etf_panel = _safe_degradable(lambda: etf_src.fetch_star_etf_panel(expected_trade_date=target_date, cal=cal), {"ok": False, "items": []}, "科创ETF", degraded_notes)
 
             data_time = breadth.get("data_time") or (indices.get(default_bench) or {}).get("data_time") or now_dt.strftime("%Y-%m-%d %H:%M:%S")
             zt_items = list(zt_pool.get("items") or [])
@@ -1406,7 +1405,6 @@ def run_slot(
             else:
                 news_ok = False
                 news_error = "本时段快讯拉取降级或返回为空"
-            etf_panel = _safe_degradable(lambda: etf_src.fetch_star_etf_panel(expected_trade_date=target_date, cal=cal), {"ok": False, "items": []}, "科创ETF", degraded_notes)
 
             data_time = breadth.get("data_time") or (indices.get(default_bench) or {}).get("data_time") or f"{target_date} 15:00:00"
             zt_items = list(zt_pool.get("items") or [])

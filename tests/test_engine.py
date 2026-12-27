@@ -1124,3 +1124,70 @@ def test_trailing_stop_ratchet_classification_and_split_peak_scaling() -> None:
     assert adj["new_peak_price"] == 13.00
 
 
+def test_market_regime_deep_bear_ma60_escalation() -> None:
+    """KHunter deep-bear gate: 0/4 > MA60 escalates attack threshold from 2/4 to 3/4 > MA20."""
+    from ashare.engine.screener import compute_market_regime
+
+    # 40 old days at 120.0 + 19 recent days at 100.0 -> MA60 ≈ 113.3, MA20 ≈ 100.1
+    deep_bear_prior = [120.0] * 40 + [100.0] * 19
+    # 2/4 above MA20 but 0/4 above MA60 -> MUST downgrade to caution (1, 深熊观望, required_above=3)
+    r_downgraded = compute_market_regime(
+        {
+            "000001": {"prior_closes": deep_bear_prior, "current_close": 102.0},  # >MA20, <MA60
+            "000300": {"prior_closes": deep_bear_prior, "current_close": 101.5},  # >MA20, <MA60
+            "399006": {"prior_closes": deep_bear_prior, "current_close": 98.0},   # <MA20, <MA60
+            "000688": {"prior_closes": deep_bear_prior, "current_close": 97.0},   # <MA20, <MA60
+        }
+    )
+    assert r_downgraded["deep_bear_active"] is True
+    assert r_downgraded["above_ma60_count"] == 0
+    assert r_downgraded["required_above"] == 3
+    assert r_downgraded["regime"] == "caution"
+    assert r_downgraded["regime_code"] == 1
+    assert r_downgraded["label"] == "深熊观望"
+
+    # 3/4 above MA20 while 0/4 above MA60 -> passes escalated threshold -> attack (2)
+    r_breakout = compute_market_regime(
+        {
+            "000001": {"prior_closes": deep_bear_prior, "current_close": 102.0},
+            "000300": {"prior_closes": deep_bear_prior, "current_close": 101.5},
+            "399006": {"prior_closes": deep_bear_prior, "current_close": 101.2},
+            "000688": {"prior_closes": deep_bear_prior, "current_close": 97.0},
+        }
+    )
+    assert r_breakout["deep_bear_active"] is True
+    assert r_breakout["required_above"] == 3
+    assert r_breakout["regime"] == "attack"
+    assert r_breakout["regime_code"] == 2
+
+    # 1/4 above MA60 (not deep bear) + 2/4 above MA20 -> normal attack (required_above=2)
+    bull_prior = [90.0] * 40 + [100.0] * 19
+    r_normal = compute_market_regime(
+        {
+            "000001": {"prior_closes": bull_prior, "current_close": 102.0},       # >MA20, >MA60
+            "000300": {"prior_closes": deep_bear_prior, "current_close": 101.5},  # >MA20, <MA60
+            "399006": {"prior_closes": deep_bear_prior, "current_close": 98.0},
+            "000688": {"prior_closes": deep_bear_prior, "current_close": 97.0},
+        }
+    )
+    assert r_normal["deep_bear_active"] is False
+    assert r_normal["above_ma60_count"] == 1
+    assert r_normal["required_above"] == 2
+    assert r_normal["regime"] == "attack"
+    assert r_normal["regime_code"] == 2
+
+    # Backward compat: only 19 prior closes -> no MA60 window -> deep_bear_active False, required_above 2
+    r_short = compute_market_regime(
+        {
+            "000001": {"prior_closes": [100.0] * 19, "current_close": 102.0},
+            "000300": {"prior_closes": [100.0] * 19, "current_close": 101.5},
+            "399006": {"prior_closes": [100.0] * 19, "current_close": 98.0},
+            "000688": {"prior_closes": [100.0] * 19, "current_close": 97.0},
+        }
+    )
+    assert r_short["deep_bear_active"] is False
+    assert r_short["required_above"] == 2
+    assert r_short["regime"] == "attack"
+
+
+

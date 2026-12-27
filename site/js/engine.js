@@ -28,6 +28,8 @@ export const DEFAULT_STRATEGY_CFG = Object.freeze({
   market_regime_indices: ["000001", "000300", "399006", "000688"],
   market_regime_ma_window: 20,
   market_regime_attack_min_above: 2,
+  market_regime_deep_bear_ma_window: 60,
+  market_regime_deep_bear_attack_min_above: 3,
   sentiment_buy_min: 45,
   sentiment_buy_max: 82,
   min_stock_score: 72,
@@ -214,10 +216,16 @@ export function maxAffordableLots(bufferedPrice, budget, feesCfg, lotSize = 100)
   return 0;
 }
 
-export function computeMarketRegime(indexMaInputs, { attackMinAbove = 2 } = {}) {
+export function computeMarketRegime(
+  indexMaInputs,
+  { attackMinAbove = 2, deepBearMaWindow = 60, deepBearAttackMinAbove = 3 } = {}
+) {
   const details = {};
   let aboveCount = 0;
   let totalCount = 0;
+  let aboveMa60Count = 0;
+  let ma60TotalCount = 0;
+  const ma60Win = Math.max(20, Number(deepBearMaWindow || 60));
   for (const [code, item] of Object.entries(indexMaInputs || {})) {
     const prior = (item?.prior_closes || item?.priorCloses || []).map(Number).filter(v => Number.isFinite(v) && v > 0);
     const curClose = Number(item?.current_close ?? item?.currentClose ?? 0);
@@ -227,28 +235,64 @@ export function computeMarketRegime(indexMaInputs, { attackMinAbove = 2 } = {}) 
     const above = ma20 > 0 && curClose > ma20;
     if (above) aboveCount += 1;
     totalCount += 1;
-    details[String(code)] = {
+    const det = {
       close: roundHalfUp(curClose, 2),
       ma20,
       above_ma20: above,
     };
+    if (prior.length >= ma60Win - 1) {
+      const win60 = [...prior.slice(-(ma60Win - 1)), curClose];
+      const ma60 = roundHalfUp(win60.reduce((a, b) => a + b, 0) / ma60Win, 4);
+      const above60 = ma60 > 0 && curClose > ma60;
+      if (above60) aboveMa60Count += 1;
+      ma60TotalCount += 1;
+      det.ma60 = ma60;
+      det.above_ma60 = above60;
+    }
+    details[String(code)] = det;
   }
   if (totalCount <= 0) {
-    return { regime: "bear", regime_code: 0, above_count: 0, total_count: 0, label: "退潮空头", details };
+    return {
+      regime: "bear",
+      regime_code: 0,
+      above_count: 0,
+      total_count: 0,
+      above_ma60_count: 0,
+      ma60_total_count: 0,
+      deep_bear_active: false,
+      required_above: Number(attackMinAbove),
+      label: "退潮空头",
+      details,
+    };
   }
+  const deepBearActive = ma60TotalCount >= 3 && aboveMa60Count === 0;
+  const requiredAbove = deepBearActive
+    ? Math.max(Number(attackMinAbove), Number(deepBearAttackMinAbove))
+    : Number(attackMinAbove);
   let regime = "bear";
   let regimeCode = 0;
   let label = "退潮空头";
-  if (aboveCount >= Number(attackMinAbove)) {
+  if (aboveCount >= requiredAbove) {
     regime = "attack";
     regimeCode = 2;
     label = "进攻期";
-  } else if (aboveCount === 1) {
+  } else if (aboveCount >= 1) {
     regime = "caution";
     regimeCode = 1;
-    label = "偏弱观望";
+    label = deepBearActive ? "深熊观望" : "偏弱观望";
   }
-  return { regime, regime_code: regimeCode, above_count: aboveCount, total_count: totalCount, label, details };
+  return {
+    regime,
+    regime_code: regimeCode,
+    above_count: aboveCount,
+    total_count: totalCount,
+    above_ma60_count: aboveMa60Count,
+    ma60_total_count: ma60TotalCount,
+    deep_bear_active: deepBearActive,
+    required_above: requiredAbove,
+    label,
+    details,
+  };
 }
 
 export function resolveEffectiveMaxPositions({
@@ -270,7 +314,7 @@ export function resolveEffectiveMaxPositions({
     const msg =
       regime === "bear"
         ? "四大指数全线跌破20日线，退潮空头期空仓观望"
-        : "仅1/4核心指数站上20日线，偏弱观望不开新仓";
+        : "核心指数站上20日线数量未达进攻门槛，偏弱观望不开新仓";
     return { effective_max_positions: 0, defensive_single_slot: false, blocked_reason: msg };
   }
   if (drawdownMode !== "off" && Number(liveCycleDd) > maxDd) {
@@ -1702,4 +1746,982 @@ export function replayMissedEodDays(account, historyDays, options) {
     }
   }
   return { account: curr, settledDates };
+}
+
+// =====================================================================
+// Single-Stock Quant Diagnosis (100% parity with src/ashare/engine/screener.py & risk_news.py)
+// =====================================================================
+
+const INTRADAY_VOLUME_CURVE = Object.freeze([
+  [9 * 60 + 30, 0.0],
+  [9 * 60 + 45, 0.14],
+  [10 * 60 + 0, 0.26],
+  [10 * 60 + 30, 0.4],
+  [11 * 60 + 0, 0.5],
+  [11 * 60 + 30, 0.58],
+  [13 * 60 + 0, 0.58],
+  [13 * 60 + 30, 0.68],
+  [14 * 60 + 0, 0.79],
+  [14 * 60 + 30, 0.87],
+  [14 * 60 + 45, 0.93],
+  [15 * 60 + 0, 1.0],
+]);
+
+export const ANNOUNCEMENT_RISK_KEYWORDS = Object.freeze([
+  "减持",
+  "立案",
+  "立案调查",
+  "行政处罚",
+  "终止上市",
+  "退市风险",
+  "实施退市",
+]);
+
+export const ANNOUNCEMENT_WHITELIST_PHRASES = Object.freeze([
+  "期限届满未减持",
+  "未减持",
+  "终止减持",
+  "提前终止减持",
+  "承诺不减持",
+  "不减持承诺",
+  "取消减持",
+]);
+
+export const PRELOSS_PREDICT_TYPES = Object.freeze(["首亏", "续亏", "略减", "预亏"]);
+
+function clampVal(v, lo = 0.0, hi = 1.0) {
+  return Math.max(lo, Math.min(hi, Number(v)));
+}
+
+export function isMainBoardStock(code) {
+  const c = String(code || "").trim().slice(-6);
+  return c.length === 6 && /^\d{6}$/.test(c) && (c.startsWith("60") || c.startsWith("00"));
+}
+
+export function isStName(name) {
+  const s = String(name || "").toUpperCase();
+  return s.includes("ST") || s.includes("退");
+}
+
+function parseHhmmssMinutes(quoteTimeBj) {
+  if (!quoteTimeBj) return null;
+  const s = String(quoteTimeBj).trim();
+  if (!s) return null;
+  let tp = s.includes(" ") ? s.split(" ").pop() : s;
+  if (tp.includes("T")) tp = tp.split("T").pop();
+  tp = tp.split("+")[0].trim();
+  const parts = tp.split(":");
+  if (parts.length < 2) return null;
+  const hh = parseInt(parts[0], 10);
+  const mm = parseInt(parts[1], 10);
+  const ss = parts.length >= 3 && parts[2] ? parseInt(parts[2].slice(0, 2), 10) : 0;
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || !Number.isInteger(ss)) return null;
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) return null;
+  return hh * 60.0 + mm + ss / 60.0;
+}
+
+export function intradayVolumeFraction(quoteTimeBj) {
+  const mins = parseHhmmssMinutes(quoteTimeBj);
+  if (mins === null) return null;
+  if (mins < 9 * 60 + 35) return null;
+  if (mins >= 15 * 60) return 1.0;
+  for (let i = 0; i < INTRADAY_VOLUME_CURVE.length - 1; i += 1) {
+    const [t0, v0] = INTRADAY_VOLUME_CURVE[i];
+    const [t1, v1] = INTRADAY_VOLUME_CURVE[i + 1];
+    if (mins >= t0 && mins <= t1) {
+      if (t1 === t0) return v1;
+      const ratio = (mins - t0) / (t1 - t0);
+      return Number((v0 + (v1 - v0) * ratio).toFixed(6));
+    }
+  }
+  return 1.0;
+}
+
+export function estimateFullDayValue(currentValue, quoteTimeBj, isClosed = false) {
+  const cur = Number(currentValue || 0);
+  if (cur <= 0 || isClosed) return cur;
+  const frac = intradayVolumeFraction(quoteTimeBj);
+  if (frac === null || frac <= 0) return cur;
+  return Number((cur / frac).toFixed(4));
+}
+
+export function matchAnnouncementRisk(title) {
+  const t = String(title || "").trim();
+  if (!t) return null;
+  for (const kw of ANNOUNCEMENT_RISK_KEYWORDS) {
+    if (t.includes(kw)) {
+      if (kw === "减持" && ANNOUNCEMENT_WHITELIST_PHRASES.some(w => t.includes(w))) {
+        continue;
+      }
+      return kw;
+    }
+  }
+  return null;
+}
+
+export function computeIntradayMicrostructure(quote) {
+  if (!quote || typeof quote !== "object") {
+    return {
+      vwap: null,
+      vwap_dev: null,
+      pullback_from_high: null,
+      close_loc: null,
+      open_pct: null,
+      open_ratio: null,
+    };
+  }
+  const price = Number(quote.price || 0);
+  const prevClose = Number(quote.prev_close || 0);
+  const openP = Number(quote.open || 0);
+  const highP = Number(quote.high || 0);
+  const lowP = Number(quote.low || 0);
+  const volLots = Number(quote.volume_lots || 0);
+  const amountYuan = Number(quote.amount_yuan || 0);
+
+  let vwap = null;
+  if (volLots > 0 && amountYuan > 0) {
+    const rawVwap = amountYuan / (volLots * 100.0);
+    if (highP > 0 && lowP > 0) {
+      if (rawVwap >= lowP * 0.98 && rawVwap <= highP * 1.02) {
+        vwap = Number(rawVwap.toFixed(4));
+      }
+    } else if (rawVwap > 0) {
+      vwap = Number(rawVwap.toFixed(4));
+    }
+  }
+  const vwapDev = vwap !== null && vwap > 0 && price > 0 ? Number(((price - vwap) / vwap).toFixed(5)) : null;
+  const pullback = highP > 0 && price > 0 && prevClose > 0 ? Number((Math.max(0.0, highP - price) / prevClose).toFixed(5)) : null;
+  let closeLoc = null;
+  if (highP > lowP && lowP > 0 && price > 0) {
+    closeLoc = Number(clampVal((price - lowP) / (highP - lowP), 0.0, 1.0).toFixed(4));
+  } else if (highP > 0 && highP === lowP && price > 0) {
+    closeLoc = 1.0;
+  }
+  const openPct = openP > 0 && prevClose > 0 ? Number(((openP - prevClose) / prevClose).toFixed(5)) : null;
+  const openRatio = openP > 0 && price > 0 ? Number((price / openP).toFixed(5)) : null;
+  return {
+    vwap,
+    vwap_dev: vwapDev,
+    pullback_from_high: pullback,
+    close_loc: closeLoc,
+    open_pct: openPct,
+    open_ratio: openRatio,
+  };
+}
+
+export function scoreStock5Dim({
+  close,
+  ma5,
+  ma10,
+  ma20,
+  high10_close,
+  vol_ratio_5d,
+  est_turnover_rate_pct,
+  amount_yuan,
+  main_net_inflow_yuan = null,
+  board_main_rank = 99,
+  lhb_net_buy_yi = null,
+}) {
+  const c = Number(close || 0);
+  const m5 = Number(ma5 || 0);
+  const m10 = Number(ma10 || 0);
+  const m20 = Number(ma20 || 0);
+  const h10 = Number(high10_close || 0);
+  const vr = Number(vol_ratio_5d || 0);
+
+  let maScore = 0.0;
+  let maTag = "均线偏弱";
+  if (m5 > 0 && m10 > 0 && c > m5 && m5 > m10) {
+    maScore = 12.0;
+    maTag = "均线多头";
+  } else if (m20 > 0 && c > m20) {
+    maScore = 6.0;
+    maTag = "站上20日线";
+  }
+
+  const ma5Dev = m5 > 0 ? (c - m5) / m5 : 9.9;
+  const breakoutFull = h10 > 0 && c >= h10 && vr >= 1.3;
+  const pullbackFull = ma5Dev >= -0.01 && ma5Dev <= 0.02 && vr <= 0.9;
+  const breakoutNear = h10 > 0 && c >= h10 * 0.98 && vr >= 1.0;
+  const pullbackNear = ma5Dev >= -0.02 && ma5Dev <= 0.04 && vr <= 1.1;
+
+  let patternScore = 0.0;
+  let patternTag = "形态一般";
+  if (breakoutFull || pullbackFull) {
+    patternScore = 18.0;
+    patternTag = breakoutFull ? "放量突破" : "缩量回踩5日线";
+  } else if (breakoutNear || pullbackNear) {
+    patternScore = 9.0;
+    patternTag = breakoutNear ? "贴近突破" : "回踩接近5日线";
+  }
+  const trendVolScore = maScore + patternScore;
+
+  const tr = Number(est_turnover_rate_pct || 0);
+  let trScore = 0.0;
+  if (tr >= 4.0 && tr <= 15.0) trScore = 20.0;
+  else if (tr >= 1.5 && tr < 4.0) trScore = 5.0 + (15.0 * (tr - 1.5)) / 2.5;
+  else if (tr > 15.0 && tr <= 28.0) trScore = 20.0 - (15.0 * (tr - 15.0)) / 13.0;
+
+  let flowScore = 10.0;
+  if (main_net_inflow_yuan !== null && main_net_inflow_yuan !== undefined) {
+    const flowRatio = Number(main_net_inflow_yuan) / Math.max(Number(amount_yuan || 0), 1.0);
+    flowScore = 20.0 * clampVal((flowRatio + 0.03) / 0.09, 0.0, 1.0);
+  }
+
+  const rank = Number(board_main_rank || 99);
+  const rankScore = rank === 1 ? 20.0 : rank === 2 || rank === 3 ? 15.0 : rank === 4 || rank === 5 ? 10.0 : 5.0;
+
+  let lhbScore = 5.0;
+  if (lhb_net_buy_yi !== null && lhb_net_buy_yi !== undefined) {
+    const lv = Number(lhb_net_buy_yi);
+    if (lv > 0) lhbScore = 5.0 + 5.0 * clampVal(lv / 0.5, 0.0, 1.0);
+    else if (lv >= -0.2) lhbScore = 5.0 * (1.0 + lv / 0.2);
+    else lhbScore = 0.0;
+  }
+
+  const total = Number(clampVal(trendVolScore + trScore + flowScore + rankScore + lhbScore, 0.0, 100.0).toFixed(1));
+  return {
+    score: total,
+    components: {
+      trend_vol_30: Number(trendVolScore.toFixed(2)),
+      turnover_20: Number(trScore.toFixed(2)),
+      fundflow_20: Number(flowScore.toFixed(2)),
+      board_rank_20: Number(rankScore.toFixed(2)),
+      lhb_10: Number(lhbScore.toFixed(2)),
+    },
+    tags: { ma_tag: maTag, pattern_tag: patternTag },
+  };
+}
+
+export function scoreStockMidday6Dim({
+  close,
+  ma5,
+  ma10,
+  ma20,
+  high10_close,
+  vol_ratio_5d,
+  est_turnover_rate_pct,
+  amount_yuan,
+  main_net_inflow_yuan = null,
+  board_main_rank = 99,
+  lhb_net_buy_yi = null,
+  microstructure = null,
+}) {
+  const ms = microstructure || {};
+  const vwapDev = ms.vwap_dev;
+  const pullback = ms.pullback_from_high;
+  const closeLoc = ms.close_loc;
+  const openPct = ms.open_pct;
+  const openRatio = ms.open_ratio;
+
+  let vwapScore = 5.0;
+  let vwapTag = "均价线暂缺";
+  if (vwapDev !== null && vwapDev !== undefined) {
+    const vd = Number(vwapDev);
+    if (vd >= 0.0 && vd <= 0.025) {
+      vwapScore = 10.0;
+      vwapTag = "站稳均价线";
+    } else if ((vd >= -0.003 && vd < 0.0) || (vd > 0.025 && vd <= 0.04)) {
+      vwapScore = 6.0;
+      vwapTag = vd < 0.0 ? "贴近均价线" : "偏离均价偏高";
+    } else if (vd > 0.04) {
+      vwapScore = 3.0;
+      vwapTag = "远离均价防回踩";
+    } else {
+      vwapScore = 0.0;
+      vwapTag = "跌破早盘均价";
+    }
+  }
+
+  let shadowScore = 5.0;
+  let shadowTag = "分时形态暂缺";
+  if (pullback !== null && pullback !== undefined && closeLoc !== null && closeLoc !== undefined) {
+    const pb = Number(pullback);
+    const cl = Number(closeLoc);
+    if (pb <= 0.01 && cl >= 0.8) {
+      shadowScore = 10.0;
+      shadowTag = "光头强承接";
+    } else if (pb <= 0.02 && cl >= 0.65) {
+      shadowScore = 7.0;
+      shadowTag = "早盘承接稳";
+    } else if (pb <= 0.025 && cl >= 0.55) {
+      shadowScore = 4.0;
+      shadowTag = "小幅上影";
+    } else {
+      shadowScore = 0.0;
+      shadowTag = "长上影回落";
+    }
+  }
+
+  let candleScore = 2.5;
+  if (openRatio !== null && openRatio !== undefined && openPct !== null && openPct !== undefined) {
+    const orv = Number(openRatio);
+    const opv = Number(openPct);
+    if (orv > 1.0 && opv <= 0.04) candleScore = 5.0;
+    else if (orv >= 1.0) candleScore = 3.0;
+    else candleScore = 0.0;
+  }
+
+  const microScore = vwapScore + shadowScore + candleScore;
+  const microTag = `${vwapTag}/${shadowTag}`;
+
+  const c = Number(close || 0);
+  const m5 = Number(ma5 || 0);
+  const m10 = Number(ma10 || 0);
+  const m20 = Number(ma20 || 0);
+  const h10 = Number(high10_close || 0);
+  const vr = Number(vol_ratio_5d || 0);
+
+  let maScore = 0.0;
+  let maTag = "均线偏弱";
+  if (m5 > 0 && m10 > 0 && c > m5 && m5 > m10) {
+    maScore = 8.0;
+    maTag = "均线多头";
+  } else if (m20 > 0 && c > m20) {
+    maScore = 4.0;
+    maTag = "站上20日线";
+  }
+
+  const ma5Dev = m5 > 0 ? (c - m5) / m5 : 9.9;
+  const breakoutFull = h10 > 0 && c >= h10 && vr >= 1.3;
+  const pullbackFull = ma5Dev >= -0.01 && ma5Dev <= 0.02 && vr <= 0.9;
+  const breakoutNear = h10 > 0 && c >= h10 * 0.98 && vr >= 1.0;
+  const pullbackNear = ma5Dev >= -0.02 && ma5Dev <= 0.04 && vr <= 1.1;
+
+  let patternScore = 0.0;
+  let patternTag = "形态一般";
+  if (breakoutFull || pullbackFull) {
+    patternScore = 12.0;
+    patternTag = breakoutFull ? "放量突破" : "缩量回踩5日线";
+  } else if (breakoutNear || pullbackNear) {
+    patternScore = 6.0;
+    patternTag = breakoutNear ? "贴近突破" : "回踩接近5日线";
+  }
+  const trendVolScore = maScore + patternScore;
+
+  const tr = Number(est_turnover_rate_pct || 0);
+  let trScore = 0.0;
+  if (tr >= 5.0 && tr <= 16.0) trScore = 15.0;
+  else if (tr >= 1.5 && tr < 5.0) trScore = 3.0 + (12.0 * (tr - 1.5)) / 3.5;
+  else if (tr > 16.0 && tr <= 28.0) trScore = 15.0 - (12.0 * (tr - 16.0)) / 12.0;
+
+  let flowScore = 7.5;
+  if (main_net_inflow_yuan !== null && main_net_inflow_yuan !== undefined) {
+    const flowRatio = Number(main_net_inflow_yuan) / Math.max(Number(amount_yuan || 0), 1.0);
+    flowScore = 15.0 * clampVal((flowRatio + 0.03) / 0.09, 0.0, 1.0);
+  }
+
+  const rank = Number(board_main_rank || 99);
+  const rankScore = rank === 1 ? 15.0 : rank === 2 || rank === 3 ? 12.0 : rank === 4 || rank === 5 ? 8.0 : 4.0;
+
+  let lhbScore = 5.0;
+  if (lhb_net_buy_yi !== null && lhb_net_buy_yi !== undefined) {
+    const lv = Number(lhb_net_buy_yi);
+    if (lv > 0) lhbScore = 5.0 + 5.0 * clampVal(lv / 0.5, 0.0, 1.0);
+    else if (lv >= -0.2) lhbScore = 5.0 * (1.0 + lv / 0.2);
+    else lhbScore = 0.0;
+  }
+
+  const total = Number(clampVal(microScore + trendVolScore + trScore + flowScore + rankScore + lhbScore, 0.0, 100.0).toFixed(1));
+  return {
+    score: total,
+    components: {
+      micro_25: Number(microScore.toFixed(2)),
+      trend_vol_20: Number(trendVolScore.toFixed(2)),
+      turnover_15: Number(trScore.toFixed(2)),
+      fundflow_15: Number(flowScore.toFixed(2)),
+      board_rank_15: Number(rankScore.toFixed(2)),
+      lhb_10: Number(lhbScore.toFixed(2)),
+    },
+    tags: { ma_tag: maTag, pattern_tag: patternTag, micro_tag: microTag },
+  };
+}
+
+export function checkMiddayMicrostructureVetoes(cand, microstructure, strategyCfg = {}) {
+  const mCfg = strategyCfg?.midday || {};
+  const minPct = Number(mCfg.min_pct_chg ?? 1.5);
+  const maxPb = Number(mCfg.max_pullback_from_high ?? 0.025);
+  const minLoc = Number(mCfg.min_close_loc ?? 0.55);
+  const minVwapDev = Number(mCfg.min_vwap_dev ?? -0.003);
+  const maxOpenPct = Number(mCfg.max_open_pct_if_red_candle ?? 0.04);
+  const minOpenRatio = Number(mCfg.min_open_ratio ?? 0.995);
+
+  const reasons = [];
+  const pctChg = Number(cand?.pct_chg || 0);
+  if (pctChg < minPct - 1e-9) {
+    reasons.push(`早盘涨幅${pctChg.toFixed(1)}%低于启动门槛${minPct.toFixed(1)}%`);
+  }
+  const ms = microstructure || {};
+  const vwapDev = ms.vwap_dev;
+  const pullback = ms.pullback_from_high;
+  const closeLoc = ms.close_loc;
+  const openPct = ms.open_pct;
+  const openRatio = ms.open_ratio;
+
+  if (vwapDev !== null && vwapDev !== undefined && Number(vwapDev) < minVwapDev - 1e-9) {
+    reasons.push(`跌破早盘分时均价(${(Number(vwapDev) * 100).toFixed(2)}%)`);
+  }
+  if (pullback !== null && pullback !== undefined && Number(pullback) > maxPb + 1e-9) {
+    reasons.push(`早盘冲高回落${(Number(pullback) * 100).toFixed(1)}%超${(maxPb * 100).toFixed(1)}%红线(长上影)`);
+  }
+  if (closeLoc !== null && closeLoc !== undefined && Number(closeLoc) < minLoc - 1e-9) {
+    reasons.push(`11:30收于早盘振幅下半区(${(Number(closeLoc) * 100).toFixed(0)}%)`);
+  }
+  if (openPct !== null && openPct !== undefined && openRatio !== null && openRatio !== undefined) {
+    if (Number(openPct) > maxOpenPct + 1e-9 && Number(openRatio) < 1.0 - 1e-9) {
+      reasons.push(`高开${(Number(openPct) * 100).toFixed(1)}%后高开低走(假阴线)`);
+    } else if (Number(openRatio) < minOpenRatio - 1e-9) {
+      reasons.push("早盘走低收阴(低于开盘价)");
+    }
+  }
+  return reasons;
+}
+
+function computeStockTechnicalsFromBars(bars, { targetDate, livePrice, estTurnoverYuan }) {
+  const clean = (Array.isArray(bars) ? bars : []).filter(b => b && Number(b.close) > 0);
+  let prior = targetDate ? clean.filter(b => String(b.date || "") < targetDate) : clean.slice();
+  if (prior.length < 20 && clean.length >= 21) {
+    prior = clean.slice(0, -1);
+  }
+  if (prior.length < 20) return null;
+
+  const prev5 = prior.slice(-5);
+  const prev5AvgTurnover = prev5.reduce((s, b) => s + Number(b.amount_yuan || 0), 0) / prev5.length;
+  const high10Close = Math.max(...prior.slice(-10).map(b => Number(b.close)));
+  const closes = [...prior.map(b => Number(b.close)), Number(livePrice)];
+  const ma5 = roundHalfUp(closes.slice(-5).reduce((a, b) => a + b, 0) / 5.0, 2);
+  const ma10 = roundHalfUp(closes.slice(-10).reduce((a, b) => a + b, 0) / 10.0, 2);
+  const ma20 = roundHalfUp(closes.slice(-20).reduce((a, b) => a + b, 0) / 20.0, 2);
+  const volRatio5d = prev5AvgTurnover > 0 ? roundHalfUp(estTurnoverYuan / prev5AvgTurnover, 2) : 0.0;
+
+  // 14-day ATR% (informational rhythm hint)
+  const atrBars = clean.slice(-15);
+  let atrSum = 0;
+  let atrCnt = 0;
+  for (let i = 1; i < atrBars.length; i += 1) {
+    const cur = atrBars[i];
+    const prevC = Number(atrBars[i - 1].close || cur.open || 0);
+    const hi = Number(cur.high || cur.close);
+    const lo = Number(cur.low || cur.close);
+    const tr = Math.max(hi - lo, Math.abs(hi - prevC), Math.abs(lo - prevC));
+    if (Number.isFinite(tr) && tr >= 0) {
+      atrSum += tr;
+      atrCnt += 1;
+    }
+  }
+  const atr14 = atrCnt > 0 ? atrSum / atrCnt : 0;
+  const atr14Pct = livePrice > 0 && atr14 > 0 ? roundHalfUp((atr14 / livePrice) * 100, 2) : null;
+  const bias5Pct = ma5 > 0 ? roundHalfUp(((livePrice - ma5) / ma5) * 100, 2) : null;
+  const bias10Pct = ma10 > 0 ? roundHalfUp(((livePrice - ma10) / ma10) * 100, 2) : null;
+
+  return {
+    ma5,
+    ma10,
+    ma20,
+    high10: roundHalfUp(high10Close, 2),
+    prev5AvgTurnoverYuan: roundHalfUp(prev5AvgTurnover, 2),
+    volRatio5d,
+    barCount: clean.length,
+    atr14Pct,
+    bias5Pct,
+    bias10Pct,
+  };
+}
+
+/**
+ * Run exact live-model quant diagnosis on any single A-share stock.
+ * 100% shares scoring, risk rules, regime gates, stop/trailing levels, and position sizing with live trading.
+ * Implements fail-closed data integrity (missing risk/kline data blocks buy verdict).
+ */
+export function diagnoseSingleStock({
+  stockData,
+  mode = "close",
+  marketContext = {},
+  localAccount = null,
+  userSettings = {},
+  accountDefaults = DEFAULT_ACCOUNT_CFG,
+  strategyDefaults = DEFAULT_STRATEGY_CFG,
+}) {
+  const isMidday = mode === "midday";
+  const accountCfg = buildEffectiveAccountCfg(userSettings, accountDefaults);
+  const strat = { ...DEFAULT_STRATEGY_CFG, ...(strategyDefaults || {}) };
+  const code = String(stockData?.code || "").trim().slice(-6);
+  const name = String(stockData?.name || code);
+  const price = roundHalfUp(Number(stockData?.price || 0), 2);
+  const prevClose = roundHalfUp(Number(stockData?.prev_close || price), 2);
+  const openP = roundHalfUp(Number(stockData?.open || price), 2);
+  const highP = roundHalfUp(Number(stockData?.high || price), 2);
+  const lowP = roundHalfUp(Number(stockData?.low || price), 2);
+  const pctChg =
+    stockData?.pct_chg !== null && stockData?.pct_chg !== undefined
+      ? roundHalfUp(Number(stockData.pct_chg), 2)
+      : prevClose > 0
+      ? roundHalfUp(((price - prevClose) / prevClose) * 100, 2)
+      : 0;
+  const amountYuan = Number(stockData?.amount_yuan || 0);
+  const trRaw = Number(stockData?.turnover_rate_pct || 0);
+  const isClosed = Boolean(stockData?.is_closed);
+  const quoteTime = String(stockData?.quote_time_bj || "");
+  const targetDate = String(marketContext?.targetTradeDate || quoteTime.slice(0, 10) || "");
+  const estTurnoverYuan = estimateFullDayValue(amountYuan, quoteTime, isClosed);
+  const estTurnoverRate = roundHalfUp(estimateFullDayValue(trRaw, quoteTime, isClosed), 2);
+
+  const ds = stockData?.dataStatus || {};
+  const missingDataLabels = [];
+  const checkSource = (key, label) => {
+    if (ds[key] && ds[key].ok === false) missingDataLabels.push(label);
+  };
+  checkSource("quote", "实时行情");
+  checkSource("kline", "日K线");
+  checkSource("riskAnn", "近30天公告排雷");
+  checkSource("riskUnlock", "解禁排雷");
+  checkSource("riskPreloss", "业绩预亏排雷");
+
+  const tech = computeStockTechnicalsFromBars(stockData?.bars || [], {
+    targetDate,
+    livePrice: price,
+    estTurnoverYuan,
+  });
+
+  // 1. Hard Red-Line Checks (一票否决)
+  const mainBoardOk = isMainBoardStock(code);
+  const stFlag = isStName(name);
+  const suspended = Boolean(stockData?.suspended) || price <= 0;
+  let listedOk = false;
+  let listedDetail = "";
+  const barCnt = tech?.barCount ?? (Array.isArray(stockData?.bars) ? stockData.bars.length : 0);
+  const listDateStr = String(stockData?.list_date || "");
+  if (barCnt >= 60) {
+    listedOk = true;
+    listedDetail = `历史K线 ${barCnt} 根（满60交易日）`;
+  } else if (listDateStr.length >= 10 && targetDate.length >= 10) {
+    const calDiff = Math.floor((Date.parse(`${targetDate}T00:00:00Z`) - Date.parse(`${listDateStr.slice(0, 10)}T00:00:00Z`)) / (24 * 3600 * 1000));
+    listedOk = calDiff >= 100;
+    listedDetail = listedOk ? `上市日 ${listDateStr.slice(0, 10)}（满60交易日）` : `上市日 ${listDateStr.slice(0, 10)}，疑似不足60交易日`;
+  } else {
+    listedOk = false;
+    listedDetail = `有效K线仅 ${barCnt} 根，不足60交易日`;
+  }
+
+  const avg5dYuan = tech?.prev5AvgTurnoverYuan ?? 0;
+  const liqOk = tech !== null && avg5dYuan >= 1e8;
+  const trOk = estTurnoverRate >= 1.5;
+
+  const riskMissing =
+    (ds.riskAnn && ds.riskAnn.ok === false) ||
+    (ds.riskUnlock && ds.riskUnlock.ok === false) ||
+    (ds.riskPreloss && ds.riskPreloss.ok === false);
+  const riskObj = stockData?.risk || { passed: false, reasons: ["排雷数据缺失"] };
+  const riskPassed = !riskMissing && Boolean(riskObj.passed);
+
+  const hardChecks = [
+    {
+      label: "沪深主板校验",
+      status: mainBoardOk ? "pass" : "fail",
+      detail: mainBoardOk ? "60/00 沪深主板合规" : `非沪深主板（${code.slice(0, 2)}开头），本模型红线禁止买入`,
+    },
+    {
+      label: "ST 与停牌校验",
+      status: !stFlag && !suspended ? "pass" : "fail",
+      detail: stFlag ? "ST / 退市警示标的，直接剔除" : suspended ? "停牌或无有效成交价" : "正常交易，非ST",
+    },
+    {
+      label: "上市满 60 交易日",
+      status: ds.kline?.ok === false ? "missing" : listedOk ? "pass" : "fail",
+      detail: ds.kline?.ok === false ? "日K线拉取失败，无法核验上市天数" : listedDetail,
+    },
+    {
+      label: "流动性（近5日均额≥1亿）",
+      status: ds.kline?.ok === false || tech === null ? "missing" : liqOk ? "pass" : "fail",
+      detail:
+        ds.kline?.ok === false || tech === null
+          ? "日K线不足20日，无法计算近5日均额"
+          : `近5日均额 ${(avg5dYuan / 1e8).toFixed(2)} 亿元`,
+    },
+    {
+      label: "换手率（折算≥1.5%）",
+      status: trOk ? "pass" : "fail",
+      detail: `折算全天换手 ${estTurnoverRate.toFixed(2)}%`,
+    },
+    {
+      label: "三合一排雷（公告/解禁/预亏）",
+      status: riskMissing ? "missing" : riskPassed ? "pass" : "fail",
+      detail: riskMissing
+        ? `排雷接口部分失败（${missingDataLabels.filter(x => x.includes("排雷")).join("、")}），按 fail-closed 拦截`
+        : riskPassed
+        ? "近30天无减持/立案/退市公告，未来30天无大额解禁，最新业绩无预亏"
+        : (riskObj.reasons || ["触发排雷规则"]).join("；"),
+    },
+  ];
+
+  // 2. Microstructure & Scoring (exact parity with Python 5-dim / midday 6-dim)
+  const micro = computeIntradayMicrostructure({
+    price,
+    prev_close: prevClose,
+    open: openP,
+    high: highP,
+    low: lowP,
+    volume_lots: stockData?.volume_lots,
+    amount_yuan: amountYuan,
+  });
+  const board = stockData?.board || {
+    board_code: "",
+    board_name: stockData?.industry_name || "未知板块",
+    stage: "非当前主线前排",
+    in_live_pool: false,
+    main_rank: 99,
+  };
+  const lhbNetYi =
+    stockData?.lhb && stockData.lhb.net_buy_yi !== null && stockData.lhb.net_buy_yi !== undefined
+      ? Number(stockData.lhb.net_buy_yi)
+      : null;
+  const mainFlowYuan =
+    stockData?.main_net_inflow_yuan !== null && stockData?.main_net_inflow_yuan !== undefined
+      ? Number(stockData.main_net_inflow_yuan)
+      : null;
+
+  let scoreRes = { score: 0, components: {}, tags: { ma_tag: "样本不足", pattern_tag: "样本不足", micro_tag: "" } };
+  if (tech !== null && price > 0) {
+    const commonInp = {
+      close: price,
+      ma5: tech.ma5,
+      ma10: tech.ma10,
+      ma20: tech.ma20,
+      high10_close: tech.high10,
+      vol_ratio_5d: tech.volRatio5d,
+      est_turnover_rate_pct: estTurnoverRate,
+      amount_yuan: amountYuan > 0 ? amountYuan : estTurnoverYuan,
+      main_net_inflow_yuan: mainFlowYuan,
+      board_main_rank: Number(board.main_rank || 99),
+      lhb_net_buy_yi: lhbNetYi,
+    };
+    scoreRes = isMidday ? scoreStockMidday6Dim({ ...commonInp, microstructure: micro }) : scoreStock5Dim(commonInp);
+  }
+  const scoreThreshold = isMidday ? 76 : 72;
+  const scoreBreakdown = isMidday
+    ? [
+        { label: "早盘分时防骗炮", value: scoreRes.components.micro_25 ?? 0, max: 25, note: scoreRes.tags.micro_tag || "--" },
+        { label: "趋势与量能形态", value: scoreRes.components.trend_vol_20 ?? 0, max: 20, note: `${scoreRes.tags.ma_tag}/${scoreRes.tags.pattern_tag}` },
+        { label: "折算换手健康度", value: scoreRes.components.turnover_15 ?? 0, max: 15, note: `${estTurnoverRate.toFixed(1)}%` },
+        { label: "主力净流入占比", value: scoreRes.components.fundflow_15 ?? 0, max: 15, note: mainFlowYuan !== null ? `${mainFlowYuan >= 0 ? "+" : ""}${(mainFlowYuan / 1e8).toFixed(2)}亿` : "中性计分" },
+        { label: "板块内主板地位", value: scoreRes.components.board_rank_15 ?? 0, max: 15, note: board.main_rank < 99 ? `第${board.main_rank}名` : "未进前排" },
+        { label: "近5日龙虎榜", value: scoreRes.components.lhb_10 ?? 0, max: 10, note: lhbNetYi !== null ? `${lhbNetYi >= 0 ? "+" : ""}${lhbNetYi.toFixed(2)}亿` : "未上榜(中性)" },
+      ]
+    : [
+        { label: "趋势与量能形态", value: scoreRes.components.trend_vol_30 ?? 0, max: 30, note: `${scoreRes.tags.ma_tag}/${scoreRes.tags.pattern_tag}` },
+        { label: "折算换手健康度", value: scoreRes.components.turnover_20 ?? 0, max: 20, note: `${estTurnoverRate.toFixed(1)}%` },
+        { label: "主力净流入占比", value: scoreRes.components.fundflow_20 ?? 0, max: 20, note: mainFlowYuan !== null ? `${mainFlowYuan >= 0 ? "+" : ""}${(mainFlowYuan / 1e8).toFixed(2)}亿` : "中性计分" },
+        { label: "板块内主板地位", value: scoreRes.components.board_rank_20 ?? 0, max: 20, note: board.main_rank < 99 ? `第${board.main_rank}名` : "未进前排" },
+        { label: "近5日龙虎榜", value: scoreRes.components.lhb_10 ?? 0, max: 10, note: lhbNetYi !== null ? `${lhbNetYi >= 0 ? "+" : ""}${lhbNetYi.toFixed(2)}亿` : "未上榜(中性)" },
+      ];
+
+  // 3. Trade Levels & Stop/Trailing Rules
+  const rawLevels = calcTradeLevels({
+    refPrice: price,
+    prevClose,
+    code,
+    ma5: tech?.ma5 || 0,
+    strategyCfg: strat,
+    tradeDate: targetDate,
+  });
+  const headroom =
+    prevClose > 0 && rawLevels.limitUp > 0 ? roundHalfUp((rawLevels.limitUp - price) / prevClose, 4) : 0;
+  const abandonRule = isMidday
+    ? `13:00午后开盘突破追高上限(${rawLevels.maxBuyPrice.toFixed(2)}) / 封死涨停(${rawLevels.limitUp.toFixed(2)})则放弃`
+    : `14:50前突破追高上限(${rawLevels.maxBuyPrice.toFixed(2)}) / 封死涨停(${rawLevels.limitUp.toFixed(2)}) / 尾盘收盘跌破5日线(${(tech?.ma5 || 0).toFixed(2)})则放弃`;
+  const levels = {
+    ref_price: price,
+    limit_down: rawLevels.limitDown,
+    limit_up: rawLevels.limitUp,
+    headroom_to_limit: headroom,
+    max_buy_price: rawLevels.maxBuyPrice,
+    stop_loss: rawLevels.stopLoss,
+    take_profit: rawLevels.takeProfit,
+    breakeven_trigger_price: rawLevels.breakevenTriggerPrice,
+    abandon_rule: abandonRule,
+  };
+
+  // 4. Live Model Gate Checks (大盘 + 板块 + 打分 + 涨停空间/午盘微结构)
+  const regime = marketContext?.marketRegime || null;
+  const hasRegime = Boolean(regime && regime.regime);
+  const regimeOk = hasRegime && regime.regime === "attack";
+  const reqAbove = Number(regime?.required_above || 2);
+  const deepBear = Boolean(regime?.deep_bear_active);
+  const regimeDetail = !hasRegime
+    ? "暂无大盘指数20/60日线状态"
+    : regimeOk
+    ? `${regime.above_count}/${regime.total_count} 核心指数站上20日线（进攻期）`
+    : deepBear
+    ? `深熊强化（全线低于60日线）：仅 ${regime.above_count}/${regime.total_count} 站上20日线，需满 ${reqAbove}/4 才开仓`
+    : `${regime.above_count}/${regime.total_count} 核心指数站上20日线（${regime.label || "观望"}），不开新仓`;
+
+  const sent = marketContext?.sentiment || null;
+  const sentScore = sent && sent.score !== null && sent.score !== undefined ? Number(sent.score) : null;
+  const sentMetrics = sent?.metrics || {};
+  const sentMin = isMidday ? (sentMetrics.zb_rate_pct == null ? 65 : 58) : 45;
+  const sentMax = 82;
+  let sentOk = sentScore !== null && sentScore >= sentMin && sentScore <= sentMax;
+  const sentIssues = [];
+  if (sentScore === null) {
+    sentOk = false;
+    sentIssues.push("暂无今日大盘情绪分");
+  } else if (sentScore < sentMin || sentScore > sentMax) {
+    sentIssues.push(`大盘情绪 ${Math.round(sentScore)} 不在 [${sentMin}, ${sentMax}] 开仓区间`);
+  }
+  if (isMidday) {
+    if (sentMetrics.zb_rate_pct != null && Number(sentMetrics.zb_rate_pct) > 35) {
+      sentOk = false;
+      sentIssues.push(`炸板率 ${Number(sentMetrics.zb_rate_pct).toFixed(1)}% 超 35% 红线`);
+    }
+    if (sentMetrics.vol_ratio_20d != null && Number(sentMetrics.vol_ratio_20d) < 0.9) {
+      sentOk = false;
+      sentIssues.push(`量能 ${Number(sentMetrics.vol_ratio_20d).toFixed(2)} 倍低于 0.90 倍`);
+    }
+  }
+
+  const boardAttackOk = Boolean(board.in_live_pool) && ATTACK_STAGES.has(String(board.stage || ""));
+  const scoreOk = tech !== null && scoreRes.score >= scoreThreshold;
+  const headroomOk = levels.headroom_to_limit >= 0.02 - 1e-9;
+  const middayVetoes = isMidday ? checkMiddayMicrostructureVetoes({ pct_chg: pctChg }, micro, strat) : [];
+  const microOk = headroomOk && middayVetoes.length === 0;
+
+  const gateChecks = [
+    { label: "大盘趋势大门（20/60日线）", status: regimeOk ? "pass" : "fail", detail: regimeDetail },
+    {
+      label: isMidday ? "午盘情绪与生态大门" : "大盘情绪大门（45–82）",
+      status: sentOk ? "pass" : "fail",
+      detail: sentOk ? `大盘情绪 ${Math.round(sentScore)} 分，满足开仓环境` : sentIssues.join("；"),
+    },
+    {
+      label: "所属板块主线阶段",
+      status: boardAttackOk ? "pass" : "fail",
+      detail: boardAttackOk
+        ? `${board.board_name}（${board.stage}）· 主板第${board.main_rank}名`
+        : `${board.board_name}（${board.stage || "非当前主线前排"}），不在今日前排主线进攻池，按实盘策略不开仓`,
+    },
+    {
+      label: `量化打分（≥${scoreThreshold}分）`,
+      status: scoreOk ? "pass" : "fail",
+      detail: `当前 ${scoreRes.score.toFixed(1)} 分（${scoreRes.tags.ma_tag} / ${scoreRes.tags.pattern_tag}${scoreRes.tags.micro_tag ? ` / ${scoreRes.tags.micro_tag}` : ""}）`,
+    },
+    {
+      label: isMidday ? "涨停空间与早盘防骗炮" : "距涨停安全空间（≥2%）",
+      status: microOk ? "pass" : "fail",
+      detail: microOk
+        ? `距涨停空间 ${(levels.headroom_to_limit * 100).toFixed(1)}%${isMidday ? "，早盘微结构无骗炮信号" : ""}`
+        : [
+            !headroomOk ? `距涨停空间仅 ${(levels.headroom_to_limit * 100).toFixed(1)}% 不足 2%` : "",
+            ...middayVetoes,
+          ]
+            .filter(Boolean)
+            .join("；"),
+    },
+  ];
+
+  // 5. Short-Term Rhythm Warning Hints (daily_stock_analysis style ⚠️ — informational only, NEVER overrides model)
+  const warningHints = [];
+  if (tech?.bias5Pct !== null && tech?.bias5Pct !== undefined && tech.bias5Pct > 8.0) {
+    warningHints.push({
+      label: "5日乖离偏高",
+      status: "warn",
+      detail: `BIAS5 +${tech.bias5Pct.toFixed(1)}% 偏离5日线较远，盘中严守追高上限 ${levels.max_buy_price.toFixed(2)}`,
+    });
+  }
+  if (tech?.bias10Pct !== null && tech?.bias10Pct !== undefined && tech.bias10Pct > 15.0) {
+    warningHints.push({
+      label: "10日乖离偏高",
+      status: "warn",
+      detail: `BIAS10 +${tech.bias10Pct.toFixed(1)}%，短线获利盘较厚，切勿情绪化追单`,
+    });
+  }
+  const upperShadowPct = prevClose > 0 ? roundHalfUp((Math.max(0, highP - Math.max(openP, price)) / prevClose) * 100, 2) : 0;
+  if (upperShadowPct > 2.5) {
+    warningHints.push({
+      label: "当日上影偏长",
+      status: "warn",
+      detail: `上影线 ${upperShadowPct.toFixed(1)}%，上方存在一定抛压`,
+    });
+  }
+  if (tech?.atr14Pct !== null && tech?.atr14Pct !== undefined && tech.atr14Pct >= 4.5) {
+    warningHints.push({
+      label: "股性波动较宽",
+      status: "warn",
+      detail: `近14日日均波幅(ATR) ${tech.atr14Pct.toFixed(1)}%，盘中振幅较大请设好条件单`,
+    });
+  }
+
+  // 6. Personal Account Sizing & Existing Holding Exit Checkup
+  const hasAccount = Boolean(localAccount && localAccount.initialCapital > 0);
+  let sizing = { hasAccount: false, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: "在顶部填写你的本金后自动计算可买几百股" };
+  let holdingCheck = null;
+
+  if (hasAccount) {
+    const positions = localAccount.positions || [];
+    const heldPos = positions.find(p => p.code === code) || null;
+    if (heldPos) {
+      const shares = Number(heldPos.shares || 0);
+      const avgCost = Number(heldPos.avgCost || 0);
+      const mv = roundHalfUp(shares * price, 2);
+      const costBasis = avgCost * shares;
+      const entryDenom = Number(heldPos.entryCostTotal) > 0 ? Number(heldPos.entryCostTotal) : costBasis;
+      const unrealizedPnl = roundHalfUp(mv - costBasis, 2);
+      const retPct = entryDenom > 0 ? roundHalfUp((unrealizedPnl / entryDenom) * 100, 2) : 0;
+      const sellTriggers = [];
+      const sl = Number(heldPos.stopLoss || 0);
+      const tp = Number(heldPos.takeProfit || 0);
+      const stage = String(heldPos.trailingStage || "initial");
+      if (sl > 0 && price <= sl) {
+        const cls = classifyStopExit(stage, { isGapOpen: false });
+        sellTriggers.push(`${cls.reason}（现价 ${price.toFixed(2)} <= 触发线 ${sl.toFixed(2)}）`);
+      }
+      if (tp > 0 && price >= tp) {
+        sellTriggers.push(`达到止盈价（${price.toFixed(2)} >= ${tp.toFixed(2)}）`);
+      }
+      if (tech && tech.ma10 > 0 && price < tech.ma10) {
+        sellTriggers.push(`现价 ${price.toFixed(2)} 低于 10 日线 ${tech.ma10.toFixed(2)}（若收盘未收回将触发趋势离场）`);
+      }
+      if (board.stage === "退潮") {
+        sellTriggers.push(`所属板块 ${board.board_name} 转入退潮`);
+      }
+      holdingCheck = {
+        shares,
+        avgCost: roundHalfUp(avgCost, 3),
+        stopLoss: sl,
+        trailingStage: stage,
+        unrealizedPnl,
+        returnPct: retPct,
+        sellTriggers,
+        actionAdvice: sellTriggers.length > 0 ? "已触及卖出提醒条件，请结合盘口按纪律离场" : "暂未触及止损/移动止盈/破10日线，继续按条件单持有",
+      };
+    }
+
+    const totalMv = positions.reduce((s, p) => s + Number(p.shares) * (p.code === code ? price : Number(p.lastClose || p.avgCost)), 0);
+    const liveEquity = roundHalfUp(Number(localAccount.cash || 0) + totalMv, 2);
+    const liveNav = Number(localAccount.totalSharesUnits) > 0 ? liveEquity / Number(localAccount.totalSharesUnits) : 1.0;
+    const effPeak = Math.max(Number(localAccount.peakUnitNav || 1.0), liveNav);
+    const liveDd = effPeak > 0 ? Math.max(0, (effPeak - liveNav) / effPeak) : 0;
+    const regEff = resolveEffectiveMaxPositions({
+      baseMaxPositions: accountCfg.max_positions,
+      regime: hasRegime ? regime.regime : "attack",
+      liveCycleDd: liveDd,
+      buyPaused: Boolean(localAccount.buyPaused),
+      drawdownMode: "cooldown",
+      riskCfg: accountCfg.risk,
+    });
+    const slotsLeft = Math.max(regEff.effective_max_positions - positions.length, 0);
+    const sameBoard = Boolean(board.board_code) && positions.some(p => p.boardCode && p.boardCode === board.board_code);
+
+    if (heldPos) {
+      sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: "你当前已持有该股，不重复开新仓" };
+    } else if (sameBoard) {
+      sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: `同板块（${board.board_name}）已有持仓，防单一主线过度集中` };
+    } else if (localAccount.buyPaused) {
+      sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: "个人账本处于15%回撤熔断冷静期，暂停新开仓" };
+    } else if (slotsLeft <= 0) {
+      sizing = {
+        hasAccount: true,
+        eligible: false,
+        shares: 0,
+        cash_needed: 0,
+        rt_fee_pct: 0,
+        reason: regEff.blocked_reason || `当前已满仓（${positions.length}/${Math.max(1, regEff.effective_max_positions)}只）`,
+      };
+    } else {
+      const sz = calcSingleOrderSize(price, {
+        remainingCash: Number(localAccount.cash || 0),
+        remainingSlots: slotsLeft,
+        totalEquity: liveEquity,
+        accountCfg,
+      });
+      sizing = { hasAccount: true, ...sz };
+    }
+  }
+
+  // 7. Final Fail-Closed Verdict
+  const hardFailed = hardChecks.filter(c => c.status === "fail");
+  const stockGatesPass = boardAttackOk && scoreOk && microOk;
+  const marketGatesPass = regimeOk && sentOk;
+
+  let verdictCode = "WATCH_ONLY";
+  let verdictLabel = "暂不满足开仓 · 仅观察";
+  let verdictTone = "warn";
+  let verdictSummary = "";
+  let canBuy = false;
+
+  if (hardFailed.length > 0) {
+    verdictCode = "BLOCKED_REDLINE";
+    verdictLabel = "硬红线否决 · 禁止买入";
+    verdictTone = "down";
+    verdictSummary = `触发 ${hardFailed.length} 项硬红线：${hardFailed.map(x => x.detail).join("；")}。以下打分与点位仅作看盘参考。`;
+  } else if (missingDataLabels.length > 0 || tech === null) {
+    verdictCode = "INCOMPLETE_DATA";
+    verdictLabel = "关键数据缺失 · 禁止下单";
+    verdictTone = "warn";
+    verdictSummary = `缺少 ${missingDataLabels.join("、") || "足够日K线样本"}，按 fail-closed 原则不给买入建议。`;
+  } else if (!stockGatesPass) {
+    verdictCode = "WATCH_ONLY";
+    verdictLabel = "暂不满足开仓 · 先观望";
+    verdictTone = "warn";
+    const unmet = gateChecks.slice(2).filter(c => c.status !== "pass").map(c => c.label);
+    verdictSummary = `个股通过硬红线与排雷，但尚未满足：${unmet.join("、")}。`;
+  } else if (!marketGatesPass) {
+    verdictCode = "MARKET_BLOCKED";
+    verdictLabel = "个股达标 · 但大盘未开门";
+    verdictTone = "warn";
+    verdictSummary = `个股得分 ${scoreRes.score.toFixed(1)} 且属主线进攻板块，但当前大盘环境不支持开仓，管住手先放观察池。`;
+  } else if (hasAccount && !sizing.eligible) {
+    verdictCode = "ACCOUNT_LIMITED";
+    verdictLabel = "标的达标 · 当前账本受限";
+    verdictTone = "warn";
+    verdictSummary = `标的与大盘均符合实盘模型条件，但受个人账本限制：${sizing.reason}。`;
+  } else {
+    verdictCode = "BUY_QUALIFIED";
+    verdictLabel = "符合实盘开仓条件";
+    verdictTone = "up";
+    verdictSummary = `主板硬红线与排雷全通过，${isMidday ? "午盘6维" : "尾盘5维"}得分 ${scoreRes.score.toFixed(1)} 达标，大盘与板块同处进攻期。`;
+    canBuy = true;
+  }
+
+  return {
+    code,
+    name,
+    mode,
+    price,
+    prevClose,
+    pctChg,
+    quoteTime,
+    verdictCode,
+    verdictLabel,
+    verdictTone,
+    verdictSummary,
+    canBuy,
+    score: scoreRes.score,
+    scoreThreshold,
+    scoreBreakdown,
+    board,
+    hardChecks,
+    gateChecks,
+    warningHints,
+    levels,
+    sizing,
+    holdingCheck,
+    missingDataLabels,
+    technicals: {
+      ma5: tech?.ma5 ?? null,
+      ma10: tech?.ma10 ?? null,
+      ma20: tech?.ma20 ?? null,
+      high10: tech?.high10 ?? null,
+      volRatio5d: tech?.volRatio5d ?? null,
+      estTurnoverRate,
+      estTurnoverYi: roundHalfUp(estTurnoverYuan / 1e8, 2),
+      mainNetInflowYi: mainFlowYuan !== null ? roundHalfUp(mainFlowYuan / 1e8, 2) : null,
+      lhbNetBuyYi: lhbNetYi !== null ? roundHalfUp(lhbNetYi, 2) : null,
+      atr14Pct: tech?.atr14Pct ?? null,
+      bias5Pct: tech?.bias5Pct ?? null,
+      bias10Pct: tech?.bias10Pct ?? null,
+      upperShadowPct,
+      vwap: micro.vwap,
+      closeLocPct: micro.close_loc !== null ? roundHalfUp(micro.close_loc * 100, 0) : null,
+    },
+  };
 }
