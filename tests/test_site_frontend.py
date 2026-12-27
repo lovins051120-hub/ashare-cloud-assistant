@@ -1127,7 +1127,21 @@ def test_etf_diagnose_view_3dec_and_suggest_badge() -> None:
       result: etfRes, history: [], indexCount: 7419, stockCount: 5579, etfCount: 1840,
     }});
 
-    console.log(JSON.stringify({{ suggestHtml, etfHtml }}));
+    const nonEquityHtml = renderDiagnoseTabHtml({{
+      codeInput: "科创债ETF博时", mode: "close", loading: false, error: "",
+      result: {{
+        ...etfRes,
+        code: "551000", name: "科创债ETF博时", price: 102.080, pctChg: -0.15, limitPct: 10,
+        verdictCode: "ETF_NON_EQUITY", verdictLabel: "现金/固收 ETF · 不套波段模型", verdictTone: "warn",
+        verdictSummary: "该标的属货币/债券类 ETF，不套用短线波段打分与买点判断。",
+        canBuy: false, score: 0, scoreBreakdown: [], gateChecks: [],
+        sizing: {{ hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: "货币/债券类 ETF 属现金或固收工具" }},
+        technicals: {{ ...etfRes.technicals, prev5AvgTurnoverYi: 0.48 }},
+      }},
+      history: [], indexCount: 7419, stockCount: 5579, etfCount: 1840,
+    }});
+
+    console.log(JSON.stringify({{ suggestHtml, etfHtml, nonEquityHtml }}));
     """
     proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
     out = json.loads(proc.stdout)
@@ -1140,9 +1154,17 @@ def test_etf_diagnose_view_3dec_and_suggest_badge() -> None:
     assert "1.210 / 1.180" in eh and "1.120 / 1.225" in eh
     assert "ETF 尾盘打分明细" in eh
     assert "免印花税" in eh
-    assert "近5日均额 / 涨跌停" in eh and "3.2亿 / ±10%" in eh
+    assert "近5日均额 / 涨跌停" in eh and "3.20亿 / ±10%" in eh
     assert "近5日龙虎榜" not in eh
     assert ".diag-suggest-board.is-etf" in css
+
+    # Review Important #2 & Minor #3: ETF_NON_EQUITY hides swing score ring, score breakdown, and stop-loss levels card; prev5 shows 2 decimals
+    neh = out["nonEquityHtml"]
+    assert "现金/固收 ETF · 不套波段模型" in neh
+    assert "diag-ring-svg" not in neh
+    assert "ETF 尾盘打分明细" not in neh
+    assert "条件单参考点位" not in neh
+    assert "0.48亿 / ±10%" in neh
 
 
 def test_today_boards_seamless_bottom_toggle_and_sw_v17() -> None:

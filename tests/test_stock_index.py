@@ -77,8 +77,14 @@ def test_is_etf_code_accepts_on_exchange_and_rejects_otc_and_stocks() -> None:
     ):
         assert is_etf_code(ok_code) is True, ok_code
 
-    for bad_code in ("519001", "501018", "580001", "161005", "600519", "000001", "300750", "688981", "920001", ""):
+    for bad_code in ("519001", "501018", "580001", "161005", "600519", "000001", "300750", "688981", "920001", "1510300", ""):
         assert is_etf_code(bad_code) is False, bad_code
+
+
+def test_parse_em_fundcode_search_js_handles_trailing_brackets() -> None:
+    raw = 'var r = [["510300","HS300","沪深300ETF华泰柏瑞","指数型-股票","HUSHEN300"]]; var extra = [1, 2, 3];'
+    rows = parse_em_fundcode_search_js(raw)
+    assert len(rows) == 1 and rows[0]["SECURITY_CODE"] == "510300"
 
 
 def test_parse_em_fundcode_search_js_filters_only_listed_etfs() -> None:

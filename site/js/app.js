@@ -1291,7 +1291,10 @@ async function runStockDiagnosis(rawQuery, { mode = null, displayLabel = "" } = 
     state.diagnoseLoading = false;
     state.diagnoseRawData = null;
     state.diagnoseResult = null;
-    state.diagnoseError = `未找到「${trimmed}」对应的股票或 ETF，可试试输入简称、拼音首字母或 6 位代码`;
+    const indexMissing = !Array.isArray(state.stocksIndex) || state.stocksIndex.length === 0;
+    state.diagnoseError = indexMissing
+      ? `本地全市场股票/ETF 索引暂未载入，暂无法按名称匹配「${trimmed}」，请稍后重试或直接输入 6 位代码（如 510300）`
+      : `未找到「${trimmed}」对应的股票或 ETF，可试试输入简称、拼音首字母或 6 位代码`;
     renderAll();
     return;
   }

@@ -252,7 +252,7 @@ export function renderDiagnoseTabHtml({
   if (loading && !result) {
     return `${searchCard}
       <section class="card diag-loading-card">
-        <div class="diag-loading-title">正在直连行情、日 K 线、公告排雷与龙虎榜…</div>
+        <div class="diag-loading-title">正在直连实时行情与量化体检数据…</div>
         <div class="diag-loading-sub">按实盘同一套量化公式在浏览器本地实时体检，不经过中转服务器。</div>
       </section>`;
   }
@@ -281,6 +281,7 @@ export function renderDiagnoseTabHtml({
   // 2. Unified Verdict + Score Ring Hero Card
   const r = result;
   const isEtf = r.assetType === "etf";
+  const isNonEquityEtf = r.verdictCode === "ETF_NON_EQUITY";
   const pxDec = Number.isInteger(r.priceDecimals) && r.priceDecimals >= 2 && r.priceDecimals <= 4 ? r.priceDecimals : isEtf ? 3 : 2;
   const px = toFiniteNum(r.price);
   const pct = toFiniteNum(r.pctChg);
@@ -314,7 +315,7 @@ export function renderDiagnoseTabHtml({
           <span class="diag-price-pct ${pctClass(pct)}">${fmtPct(pct)}</span>
         </div>
       </div>
-      ${renderScoreRingSvg(scoreVal, thresh)}
+      ${isNonEquityEtf ? "" : renderScoreRingSvg(scoreVal, thresh)}
     </div>
     <div class="diag-verdict-box tone-${verdictTone}">
       <div class="diag-verdict-label">${esc(r.verdictLabel)}</div>
@@ -401,7 +402,10 @@ export function renderDiagnoseTabHtml({
     ? "午盘防骗炮得分明细"
     : "尾盘标准得分明细";
 
-  const scoreCard = `<section class="card diag-score-card">
+  const scoreCard =
+    isNonEquityEtf || !Array.isArray(r.scoreBreakdown) || r.scoreBreakdown.length === 0
+      ? ""
+      : `<section class="card diag-score-card">
     <div class="diag-card-head">
       <h3 class="diag-section-title">${esc(scoreTitle)}</h3>
       <span class="diag-sub-meta num">总分 <strong>${scoreVal.toFixed(1)}</strong> · 门槛 ${thresh}</span>
@@ -488,7 +492,9 @@ export function renderDiagnoseTabHtml({
       </div>`
     : `<div class="diag-sizing-strip is-neutral">仓位测算：${esc(sz.reason || (r.canBuy ? "可按本金开仓" : "当前未触发买入，不建议下单"))}</div>`;
 
-  const levelsCard = `<section class="card diag-levels-card">
+  const levelsCard = isNonEquityEtf
+    ? ""
+    : `<section class="card diag-levels-card">
     <div class="diag-card-head">
       <h3 class="diag-section-title">条件单参考点位</h3>
       <span class="diag-status-text ${r.canBuy ? "up" : "muted"}">${r.canBuy ? "可设条件单" : "仅参考点位"}</span>
@@ -536,7 +542,7 @@ export function renderDiagnoseTabHtml({
   const lastTechCell = isEtf
     ? `<div class="diag-tech-cell">
         <span class="diag-cell-k">近5日均额 / 涨跌停</span>
-        <strong class="diag-tech-v">${prev5Yi !== null ? `${prev5Yi.toFixed(1)}亿` : "--"} / ±${Number(r.limitPct || 10)}%</strong>
+        <strong class="diag-tech-v">${prev5Yi !== null ? `${prev5Yi.toFixed(2)}亿` : "--"} / ±${Number(r.limitPct || 10)}%</strong>
       </div>`
     : `<div class="diag-tech-cell">
         <span class="diag-cell-k">近5日龙虎榜</span>

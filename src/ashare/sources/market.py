@@ -62,18 +62,24 @@ _VALID_ETF_CODE_RE = re.compile(r"^(?:15[89]|51[0-35-8]|52\d|53\d|55\d|56\d|58[1
 _CASH_BOND_ETF_NAME_RE = re.compile(
     r"(?:货币|保证金|快线|添益|日利|国债|政金债|可转债|城投债|信用债|短融|地方债|基准做市债|科创债|公司债|国开债|农发债|债ETF|存单)"
 )
-_ETF_20PCT_NAME_RE = re.compile(r"(?:科创|创业板|双创|创50|创成长|创大盘|创科技|创医药|创精选)")
+_ETF_20PCT_NAME_RE = re.compile(
+    r"(?:科创|创业板|创业综指|创业大盘|双创|创50|创100|创成长|创大盘|创科技|创医药|创精选)"
+)
+_ETF_10PCT_EXCLUDE_RE = re.compile(r"(?:央企科创)")
+
+
+def _clean_market_code(code: Any) -> str:
+    return re.sub(r"^(?:SH|SZ|BJ|\.)+", "", str(code or "").strip().upper())
 
 
 def is_etf_code(code: Any) -> bool:
     """Return True for Shanghai/Shenzhen listed on-exchange ETF 6-digit codes."""
-    c = str(code or "").strip()[-6:]
-    return bool(_VALID_ETF_CODE_RE.match(c))
+    return bool(_VALID_ETF_CODE_RE.fullmatch(_clean_market_code(code)))
 
 
 def is_cash_or_bond_etf(code: Any, name: str = "") -> bool:
     """Return True for money-market / bond ETFs that should not use short-term equity trend scoring."""
-    c = str(code or "").strip()[-6:]
+    c = _clean_market_code(code)
     if not is_etf_code(c):
         return False
     if c.startswith("511") or c in ("159001", "159003", "159005"):
@@ -82,13 +88,16 @@ def is_cash_or_bond_etf(code: Any, name: str = "") -> bool:
 
 
 def is_etf_20pct(code: Any, name: str = "") -> bool:
-    """Return True for STAR / ChiNext on-exchange ETFs with +/-20% daily price limits."""
-    c = str(code or "").strip()[-6:]
-    if not is_etf_code(c):
+    """Return True for STAR / ChiNext equity on-exchange ETFs with +/-20% daily price limits."""
+    c = _clean_market_code(code)
+    n = str(name or "").strip()
+    if not is_etf_code(c) or is_cash_or_bond_etf(c, n):
+        return False
+    if _ETF_10PCT_EXCLUDE_RE.search(n):
         return False
     if c.startswith(("588", "589")):
         return True
-    return bool(_ETF_20PCT_NAME_RE.search(str(name or "").strip()))
+    return bool(_ETF_20PCT_NAME_RE.search(n))
 
 
 def calc_limit_prices(

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from ashare.sources.http_client import create_session, fetch_json, fetch_text
+from ashare.sources.market import is_etf_code
 
 DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 EM_FUND_SEARCH_URL = "https://fund.eastmoney.com/js/fundcode_search.js"
@@ -421,8 +422,7 @@ _CHAR_OVERRIDES: dict[str, str] = {
 }
 
 _VALID_A_CODE_RE = re.compile(r"^(?:60\d{4}|00\d{4}|30\d{4}|68\d{4}|8\d{5}|4\d{5}|92\d{4})$")
-_VALID_ETF_CODE_RE = re.compile(r"^(?:15[89]|51[0-35-8]|52\d|53\d|55\d|56\d|58[189])\d{3}$")
-_FUNDCODE_SEARCH_RE = re.compile(r"var\s+r\s*=\s*(\[.*\])\s*;?", re.DOTALL)
+_FUNDCODE_SEARCH_START_RE = re.compile(r"var\s+r\s*=\s*")
 
 
 def normalize_stock_name(raw: Any) -> str:
@@ -480,22 +480,19 @@ def is_valid_a_share_code(code: Any) -> bool:
     return bool(_VALID_A_CODE_RE.match(str(code or "").strip()))
 
 
-def is_etf_code(code: Any) -> bool:
-    """Return True for Shanghai/Shenzhen listed on-exchange ETF 6-digit codes (excludes 519 OTC & 50/16 LOF)."""
-    return bool(_VALID_ETF_CODE_RE.match(str(code or "").strip()))
-
-
 def is_valid_market_code(code: Any) -> bool:
     """Return True for either an A-share stock code or an on-exchange ETF code."""
-    return is_valid_a_share_code(code) or is_etf_code(code)
+    s = str(code or "").strip()
+    return is_valid_a_share_code(s) or (len(s) == 6 and is_etf_code(s))
 
 
 def parse_em_fundcode_search_js(raw_text: str) -> list[dict[str, str]]:
-    """Parse Eastmoney fundcode_search.js and keep only listed on-exchange ETFs (excluding OTC/feeder funds)."""
-    m = _FUNDCODE_SEARCH_RE.search(str(raw_text or ""))
+    """Parse Eastmoney fundcode_search.js safely via raw_decode and keep only listed on-exchange ETFs."""
+    text = str(raw_text or "")
+    m = _FUNDCODE_SEARCH_START_RE.search(text)
     if not m:
         raise ValueError("fundcode_search.js format unrecognized")
-    parsed = json.loads(m.group(1))
+    parsed, _ = json.JSONDecoder().raw_decode(text, m.end())
     if not isinstance(parsed, list):
         raise ValueError("fundcode_search.js payload is not a list")
     out: list[dict[str, str]] = []
@@ -503,7 +500,7 @@ def parse_em_fundcode_search_js(raw_text: str) -> list[dict[str, str]]:
         if not isinstance(row, list) or len(row) < 3:
             continue
         code = str(row[0] or "").strip()
-        if not is_etf_code(code):
+        if len(code) != 6 or not is_etf_code(code):
             continue
         name = normalize_stock_name(row[2] or "")
         if not name or "ETF" not in name.upper() or "联接" in name:

@@ -1829,30 +1829,36 @@ function clampVal(v, lo = 0.0, hi = 1.0) {
 
 const VALID_ETF_CODE_RE = /^(?:15[89]|51[0-35-8]|52\d|53\d|55\d|56\d|58[189])\d{3}$/;
 const CASH_BOND_ETF_NAME_RE = /(?:货币|保证金|快线|添益|日利|国债|政金债|可转债|城投债|信用债|短融|地方债|基准做市债|科创债|公司债|国开债|农发债|债ETF|存单)/;
-const ETF_20PCT_NAME_RE = /(?:科创|创业板|双创|创50|创成长|创大盘|创科技|创医药|创精选)/;
+const ETF_20PCT_NAME_RE = /(?:科创|创业板|创业综指|创业大盘|双创|创50|创100|创成长|创大盘|创科技|创医药|创精选)/;
+const ETF_10PCT_EXCLUDE_RE = /(?:央企科创)/;
+
+function cleanMarketCode(code) {
+  return String(code || "").trim().toUpperCase().replace(/^(?:SH|SZ|BJ|\.)+/, "");
+}
 
 export function isMainBoardStock(code) {
-  const c = String(code || "").trim().slice(-6);
+  const c = cleanMarketCode(code);
   return c.length === 6 && /^\d{6}$/.test(c) && (c.startsWith("60") || c.startsWith("00"));
 }
 
 export function isEtfCode(code) {
-  const c = String(code || "").trim().slice(-6);
-  return VALID_ETF_CODE_RE.test(c);
+  return VALID_ETF_CODE_RE.test(cleanMarketCode(code));
 }
 
 export function isCashOrBondEtf(code, name = "") {
-  const c = String(code || "").trim().slice(-6);
+  const c = cleanMarketCode(code);
   if (!isEtfCode(c)) return false;
   if (c.startsWith("511") || c === "159001" || c === "159003" || c === "159005") return true;
   return CASH_BOND_ETF_NAME_RE.test(String(name || "").trim());
 }
 
 export function isEtf20Pct(code, name = "") {
-  const c = String(code || "").trim().slice(-6);
-  if (!isEtfCode(c)) return false;
+  const c = cleanMarketCode(code);
+  const n = String(name || "").trim();
+  if (!isEtfCode(c) || isCashOrBondEtf(c, n)) return false;
+  if (ETF_10PCT_EXCLUDE_RE.test(n)) return false;
   if (c.startsWith("588") || c.startsWith("589")) return true;
-  return ETF_20PCT_NAME_RE.test(String(name || "").trim());
+  return ETF_20PCT_NAME_RE.test(n);
 }
 
 export function isStName(name) {
@@ -2727,7 +2733,9 @@ export function diagnoseSingleStock({
       : null;
 
   let scoreRes = { score: 0, components: {}, tags: { ma_tag: "样本不足", pattern_tag: "样本不足", micro_tag: "", vol_tag: "" } };
-  if (tech !== null && price > 0) {
+  if (cashOrBondEtf) {
+    scoreRes = { score: 0, components: {}, tags: { ma_tag: "固收/现金工具", pattern_tag: "不套波段模型", micro_tag: "", vol_tag: "" } };
+  } else if (tech !== null && price > 0) {
     if (isEtf) {
       const etfInp = {
         close: price,
@@ -2759,7 +2767,9 @@ export function diagnoseSingleStock({
     }
   }
   const scoreThreshold = isMidday ? 76 : 72;
-  const scoreBreakdown = isEtf
+  const scoreBreakdown = cashOrBondEtf
+    ? []
+    : isEtf
     ? isMidday
       ? [
           { label: "早盘分时防骗炮", value: scoreRes.components.micro_25 ?? 0, max: 25, note: scoreRes.tags.micro_tag || "--" },
@@ -2880,7 +2890,9 @@ export function diagnoseSingleStock({
   const middayVetoes = isMidday ? checkMiddayMicrostructureVetoes({ pct_chg: pctChg }, micro, strat) : [];
   const microOk = headroomOk && middayVetoes.length === 0;
 
-  const gateChecks = [
+  const gateChecks = cashOrBondEtf
+    ? []
+    : [
     { label: "大盘趋势大门（20/60日线）", status: regimeOk ? "pass" : "fail", detail: regimeDetail },
     {
       label: isMidday ? "午盘情绪与生态大门" : "大盘情绪大门（45–82）",
@@ -3070,7 +3082,9 @@ export function diagnoseSingleStock({
     const sameBoard = !isEtf && Boolean(board.board_code) && occupiedBoards.has(board.board_code);
     const remainingCash = roundHalfUp(Math.max(0, Number(localAccount.cash || 0) - reservedCash), 2);
 
-    if (heldPos) {
+    if (cashOrBondEtf) {
+      sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: "货币/债券类 ETF 属现金或固收工具，不按短线波段模型计算买单" };
+    } else if (heldPos) {
       sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: `你当前已持有该${isEtf ? " ETF" : "股"}，不重复开新仓` };
     } else if (pendingBuyCodes.has(code)) {
       sizing = { hasAccount: true, eligible: false, shares: 0, cash_needed: 0, rt_fee_pct: 0, reason: `今日已挂单该${isEtf ? " ETF" : "股"}，不重复开新仓` };

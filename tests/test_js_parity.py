@@ -1818,12 +1818,18 @@ def test_etf_quant_model_parity_and_diagnose() -> None:
         ("511010", "国债ETF国泰"),
         ("551000", "科创债ETF博时"),
         ("159001", "货币ETF"),
+        ("159335", "央企科创ETF融通"),
+        ("159295", "创业综指ETF西部利得"),
+        ("159808", "创100ETF融通"),
+        ("159814", "创业大盘ETF西部利得"),
         ("510300", "沪深300ETF华泰柏瑞"),
         ("588000", "科创50ETF华夏"),
         ("159915", "创业板ETF易方达"),
     ]
     py_is_cash = [is_cash_or_bond_etf(c, n) for c, n in cash_checks]
     py_is_20 = [is_etf_20pct(c, n) for c, n in cash_checks]
+    # Explicit domain assertions (Review Important #1)
+    assert py_is_20 == [False, False, False, False, False, True, True, True, False, True, True]
 
     limit_cases = [
         (4.006, "510300", "沪深300ETF华泰柏瑞"),
@@ -2007,8 +2013,14 @@ def test_etf_quant_model_parity_and_diagnose() -> None:
     assert js_out["diagMiniIlliquid"]["canBuy"] is False
     assert js_out["diagMoneyEtf"]["verdictCode"] == "ETF_NON_EQUITY"
     assert js_out["diagMoneyEtf"]["canBuy"] is False
+    assert js_out["diagMoneyEtf"]["score"] == 0
+    assert js_out["diagMoneyEtf"]["scoreBreakdown"] == []
+    assert js_out["diagMoneyEtf"]["sizing"]["eligible"] is False
     assert js_out["diagBondEtf"]["verdictCode"] == "ETF_NON_EQUITY"
     assert js_out["diagBondEtf"]["canBuy"] is False
+    assert js_out["diagBondEtf"]["limitPct"] == 10
+    assert js_out["diagBondEtf"]["score"] == 0
+    assert js_out["diagBondEtf"]["sizing"]["eligible"] is False
 
 
 def test_etf_search_autocomplete_and_3dec_quote_parsers_js() -> None:
@@ -2080,8 +2092,8 @@ def test_etf_search_autocomplete_and_3dec_quote_parsers_js() -> None:
     assert js_out["etfTags"]["cyb159"] == {"label": "深ETF", "allowed": True, "assetType": "etf"}
     assert js_out["etfTags"]["sz158"] == {"label": "深ETF", "allowed": True, "assetType": "etf"}
 
-    assert any(x["code"] == "510300" and x["assetType"] == "etf" for x in js_out["searchHs300"])
-    assert any(x["code"] == "512480" and x["assetType"] == "etf" for x in js_out["searchSemi"])
+    assert js_out["searchHs300"][0]["code"] == "510300" and js_out["searchHs300"][0]["assetType"] == "etf"
+    assert js_out["searchSemi"][0]["code"] == "512480" and js_out["searchSemi"][0]["assetType"] == "etf"
     assert any(x["code"] == "588000" and x["assetType"] == "etf" for x in js_out["searchKc50"])
     assert any(x["code"] == "520500" and x["assetType"] == "etf" for x in js_out["search520"])
     assert js_out["resolvedHs300"]["code"] == "510300"

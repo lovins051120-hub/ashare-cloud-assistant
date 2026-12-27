@@ -57,13 +57,25 @@ export function getStockBoardTag(code) {
   return { label: "其他", allowed: false, assetType: "stock" };
 }
 
-const FLAGSHIP_ETF_CODES = new Set([
+const FLAGSHIP_ETF_LIST = [
   "510300", "510310", "510330", "159919", "510050", "510500", "512100", "563300",
   "588000", "588080", "159915", "159949", "512480", "512760", "159995", "588170",
   "512880", "512000", "512010", "512170", "512690", "512660", "512800", "512980",
   "515030", "515790", "515880", "516160", "510880", "515180", "518880", "513100",
   "513050", "513180", "513330", "513310", "520500", "511880", "511990", "511010",
-]);
+];
+const FLAGSHIP_ETF_RANK = new Map(FLAGSHIP_ETF_LIST.map((code, idx) => [code, idx]));
+
+function getEtfCategoryLabel(code, name) {
+  const c = String(code || "").trim();
+  const n = String(name || "").trim();
+  if (isCashOrBondEtf(c, n)) return "现金/固收ETF";
+  if (c.startsWith("518") || /(?:黄金|商品|豆粕|能源化工|有色金属期货)/.test(n)) return "商品ETF";
+  if (c.startsWith("513") || c.startsWith("520") || /(?:纳指|标普|恒生|港股|日经|德国|法国|沙特|中概|海外|东南亚|中韩)/.test(n)) {
+    return "跨境/港股ETF";
+  }
+  return c.startsWith("15") ? "深市场内ETF" : "沪市场内ETF";
+}
 
 function getMatchCoreLength(nameUpper, assetType) {
   if (assetType === "etf") {
@@ -116,6 +128,7 @@ export function searchStockIndex(rawQuery, indexItems = [], { extraItems = [], l
     if (score <= 0) continue;
 
     const tag = getStockBoardTag(item.code);
+    const flagRank = tag.assetType === "etf" && FLAGSHIP_ETF_RANK.has(item.code) ? FLAGSHIP_ETF_RANK.get(item.code) : 9999;
     hits.push({
       code: item.code,
       name: item.name,
@@ -125,7 +138,7 @@ export function searchStockIndex(rawQuery, indexItems = [], { extraItems = [], l
       assetType: tag.assetType,
       _score: score,
       _coreLen: getMatchCoreLength(item.nameUpper, tag.assetType),
-      _flagship: tag.assetType === "etf" && FLAGSHIP_ETF_CODES.has(item.code) ? 1 : 0,
+      _flagRank: flagRank,
     });
   }
 
@@ -134,11 +147,11 @@ export function searchStockIndex(rawQuery, indexItems = [], { extraItems = [], l
       b._score - a._score ||
       Number(b.allowed) - Number(a.allowed) ||
       a._coreLen - b._coreLen ||
-      b._flagship - a._flagship ||
+      a._flagRank - b._flagRank ||
       a.name.length - b.name.length ||
       a.code.localeCompare(b.code)
   );
-  return hits.slice(0, Math.max(1, limit)).map(({ _score, _coreLen, _flagship, ...rest }) => rest);
+  return hits.slice(0, Math.max(1, limit)).map(({ _score, _coreLen, _flagRank, ...rest }) => rest);
 }
 
 export async function searchStockByNameRemote(rawQuery, signal = null) {
@@ -667,13 +680,12 @@ export async function fetchStockDiagnosisData(rawCode, { latestCard = null, targ
     dataStatus.lhb = { ok: true, source: "etf_na", error: "" };
     dataStatus.board = { ok: true, source: "etf_na", error: "" };
 
-    const cashBond = isCashOrBondEtf(code, quote.name);
     return {
       ...quote,
       bars,
       board: {
         board_code: "",
-        board_name: cashBond ? "现金/固收ETF" : code.startsWith("15") ? "深市股票/主题ETF" : "沪市股票/主题ETF",
+        board_name: getEtfCategoryLabel(code, quote.name),
         stage: "ETF专属口径",
         in_live_pool: true,
         main_rank: 99,
