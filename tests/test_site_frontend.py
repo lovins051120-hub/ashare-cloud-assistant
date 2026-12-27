@@ -168,7 +168,7 @@ def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
     assert "enableMiddayTrading" in app_js
     assert "午盘买入建议" in app_js
     assert "micro_tag" in app_js or "microstructure" in app_js
-    assert "ashare-pwa-shell-v11" in sw_js
+    assert "ashare-pwa-shell-v12" in sw_js
     assert "./js/diagnose.js" in sw_js and "./js/diagnose_view.js" in sw_js
     assert "url.origin !== self.location.origin" in sw_js
 
@@ -216,7 +216,7 @@ def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
 
     # Verify sw.js v9 + independent BACKTEST_CACHE v2 + route priority before generic /data/ + old ?v= cleanup
     sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
-    assert "ashare-pwa-shell-v11" in sw_js
+    assert "ashare-pwa-shell-v12" in sw_js
     assert "ashare-backtest-pack-v2" in sw_js
     assert sw_js.index("/data/backtest/") < sw_js.index('url.pathname.includes("/data/")')
     assert "./js/backtest.js" in sw_js and "./js/backtest_view.js" in sw_js
@@ -274,7 +274,7 @@ def test_task6_expandable_params_pill_drawdown_mode_badges_and_live_views() -> N
     assert ".bt-advanced[open]" in css
 
     # 2. SW cache v9 / v2 synced with app.js cache eviction
-    assert 'SHELL_CACHE = "ashare-pwa-shell-v11"' in sw_js
+    assert 'SHELL_CACHE = "ashare-pwa-shell-v12"' in sw_js
     assert 'BACKTEST_CACHE = "ashare-backtest-pack-v2"' in sw_js
     assert '"ashare-backtest-pack-v2"' in app_js
     assert '"ashare-backtest-pack-v1"' not in app_js
@@ -881,6 +881,7 @@ def test_today_tab_redesign_cleanup_and_diagnose_view() -> None:
     # Critical #2 & Important #4 guards in app.js
     assert "diagnoseReqSeq" in app_js
     assert "market_regime?.regime" in app_js
+    assert 'referrerPolicy: "no-referrer"' in d_path.read_text(encoding="utf-8")
 
     # Diagnose UI assertions:
     assert "开始诊股" in out["diagEmptyHtml"] and "600584" in out["diagEmptyHtml"]

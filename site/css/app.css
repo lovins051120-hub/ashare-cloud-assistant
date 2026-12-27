@@ -547,6 +547,9 @@ html, body {
   border-color: var(--accent);
   color: #FFFFFF;
 }
+.bt-chip.active .muted {
+  color: rgba(255, 255, 255, 0.86);
+}
 
 .bt-date-row {
   display: flex;

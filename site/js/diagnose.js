@@ -90,7 +90,11 @@ async function fetchWithTimeout(url, { asJson = true, encoding = "utf-8", timeou
   }
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
-    const res = await fetch(url, { signal: ctrl?.signal, cache: "no-store" });
+    const res = await fetch(url, {
+      signal: ctrl?.signal,
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     if (asJson) return await res.json();
     if (encoding.toLowerCase() === "gbk" && typeof TextDecoder !== "undefined") {
