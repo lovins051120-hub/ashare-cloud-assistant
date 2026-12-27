@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+import re
 from typing import Any, Iterable
 
 from ashare.config import BEIJING_TZ, now_beijing
@@ -578,56 +579,78 @@ def _fetch_em_fast_column(fast_column: str, *, page_size: int) -> list[dict[str,
     return items
 
 
+_NEWS_DEDUP_RE = re.compile(r"[\s【】\[\]（）()《》“”\"'：:，,。.;；!！?？\-—·]+")
+
+
+def _news_title_key(title: str) -> str:
+    return _NEWS_DEDUP_RE.sub("", str(title or "").strip()).lower()[:40]
+
+
+def _fetch_wscn_fast_news(*, limit: int) -> list[dict[str, Any]]:
+    payload, _ = fetch_json(
+        "https://api-one-wscn.awtmt.com/apiv1/content/lives",
+        params={"channel": "a-stock-channel", "limit": limit},
+    )
+    raw_items = (payload.get("data") or {}).get("items") or []
+    items: list[dict[str, Any]] = []
+    for it in raw_items:
+        text = str(it.get("content_text") or "").strip()
+        title = str(it.get("title") or "").strip() or text[:80]
+        if not title:
+            continue
+        ts = _safe_int(it.get("display_time"), 0)
+        time_bj = (
+            datetime.fromtimestamp(ts, tz=BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            if ts > 0
+            else ""
+        )
+        items.append(
+            {
+                "title": title,
+                "summary": text[:260],
+                "time_bj": time_bj,
+                "is_major": _is_major_news(title + text),
+                "source": "wscn",
+            }
+        )
+    return items
+
+
 def fetch_fast_news(*, limit: int = 50) -> dict[str, Any]:
-    """Fetch 7x24 A-share financial news (Eastmoney 102+103 primary, WallstreetCN backup)."""
+    """Fetch 7x24 A-share financial news (Eastmoney 102+103 primary, WallstreetCN backup/supplement)."""
     errors: list[str] = []
-    em_items: list[dict[str, Any]] = []
+    combined: list[dict[str, Any]] = []
     col_size = max(15, int(limit))
     for col in ("102", "103"):
         try:
-            em_items.extend(_fetch_em_fast_column(col, page_size=col_size))
+            combined.extend(_fetch_em_fast_column(col, page_size=col_size))
         except Exception as exc:  # noqa: BLE001
             errors.append(f"eastmoney({col}):{exc}")
 
-    if em_items:
+    source_name = "eastmoney" if combined else "wscn"
+    # Supplement with WallstreetCN when Eastmoney failed or returned too few items
+    if len(combined) < 6:
+        try:
+            wscn_items = _fetch_wscn_fast_news(limit=limit)
+            if wscn_items:
+                if combined:
+                    source_name = "eastmoney+wscn"
+                else:
+                    source_name = "wscn"
+                combined.extend(wscn_items)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"wscn:{exc}")
+
+    if combined:
         dedup: dict[str, dict[str, Any]] = {}
-        for it in em_items:
-            key = str(it["title"]).strip()
+        for it in combined:
+            key = _news_title_key(it["title"])
+            if not key:
+                continue
             prev = dedup.get(key)
             if prev is None or str(it.get("time_bj") or "") > str(prev.get("time_bj") or ""):
                 dedup[key] = it
         merged = sorted(dedup.values(), key=lambda x: str(x.get("time_bj") or ""), reverse=True)[: max(1, int(limit))]
-        return {"ok": True, "source": "eastmoney", "items": merged}
-
-    try:
-        payload, _ = fetch_json(
-            "https://api-one-wscn.awtmt.com/apiv1/content/lives",
-            params={"channel": "a-stock-channel", "limit": limit},
-        )
-        raw_items = (payload.get("data") or {}).get("items") or []
-        if raw_items:
-            items = []
-            for it in raw_items:
-                text = str(it.get("content_text") or "").strip()
-                title = str(it.get("title") or "").strip() or text[:80]
-                ts = _safe_int(it.get("display_time"), 0)
-                time_bj = (
-                    datetime.fromtimestamp(ts, tz=BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
-                    if ts > 0
-                    else ""
-                )
-                items.append(
-                    {
-                        "title": title,
-                        "summary": text[:260],
-                        "time_bj": time_bj,
-                        "is_major": _is_major_news(title + text),
-                        "source": "wscn",
-                    }
-                )
-            items.sort(key=lambda x: str(x.get("time_bj") or ""), reverse=True)
-            return {"ok": True, "source": "wscn", "items": items[: max(1, int(limit))]}
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"wscn:{exc}")
+        return {"ok": True, "source": source_name, "items": merged}
 
     raise HttpFetchError(f"财经快讯主备均失败: {'; '.join(errors)}")

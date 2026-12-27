@@ -251,7 +251,7 @@ export function renderSentimentDashboardHtml(card, options = {}) {
   const rz5d = toFiniteNum(m.rz_5d_pct);
   const rzyeYi = toFiniteNum(card?.margin_info?.ok ? card.margin_info.rzye_yi : null);
 
-  const ztSub = maxLbc > 0 ? `最高 ${maxLbc} 连板${lb2Plus > 0 ? ` · ${lb2Plus}连板` : ""}` : "暂无连板高度";
+  const ztSub = maxLbc > 0 ? `最高 ${maxLbc} 连板${lb2Plus > 0 ? ` · ${lb2Plus}只连板` : ""}` : "暂无连板高度";
   const dtSub = dtCnt > 0 ? `涨跌停比 ${(ztCnt / dtCnt).toFixed(2)}` : "全市场无跌停";
   const zbSub = zbRate !== null ? `炸板率 ${zbRate.toFixed(1)}%` : "炸板数据暂缺";
   const zbWarnHot = zbRate !== null && zbRate >= 35;
@@ -299,7 +299,7 @@ export function renderSentimentDashboardHtml(card, options = {}) {
         <strong>${turnoverYi !== null ? `${Math.round(turnoverYi).toLocaleString("zh-CN")}亿` : "--"}${volRatio !== null ? ` · ${volRatio.toFixed(2)}倍${volTag}` : ""}</strong>
       </div>
       <div class="eco-cell">
-        <span class="eco-k">${rzyeYi !== null ? `两融 ${(rzyeYi / 10000).toFixed(2)}万亿` : "两融5日变动"}</span>
+        <span class="eco-k">${rzyeYi !== null ? `两融 ${(rzyeYi / 10000).toFixed(2)}万亿 · 5日` : "两融5日变动"}</span>
         <strong class="${pctClass(rz5d)}">${fmtPct(rz5d)}</strong>
       </div>
     </div>`;
@@ -395,7 +395,7 @@ function selectFreshestNewsSource(card, newsFeed) {
   };
 }
 
-export function renderNewsCardHtml({ card, newsFeed = null, filter = "all", now = new Date() }) {
+export function renderNewsCardHtml({ card, newsFeed = null, filter = "all", expandedIds = {}, now = new Date() }) {
   const src = selectFreshestNewsSource(card, newsFeed);
   const shortUpd = src.updatedAtBj ? src.updatedAtBj.slice(5, 16) : "";
 
@@ -490,6 +490,8 @@ export function renderNewsCardHtml({ card, newsFeed = null, filter = "all", now 
             const timeTxt = formatNewsTimeLabel(n.time_bj, now);
             const sigs = Array.isArray(n.matched_signals) ? n.matched_signals : [];
             const hasMore = Boolean(n.summary && String(n.summary).trim() !== String(n.title).trim()) || sigs.length > 0;
+            const newsKey = `${String(n.time_bj || "")}|${String(n.title || "").slice(0, 24)}`;
+            const isOpen = Boolean(expandedIds && expandedIds[newsKey]);
 
             return `<div class="news-item news-item-${esc(dir)}">
               <div class="news-item-meta">
@@ -500,7 +502,7 @@ export function renderNewsCardHtml({ card, newsFeed = null, filter = "all", now 
               ${n.analysis_note ? `<div class="news-item-note">${esc(n.analysis_note)}</div>` : ""}
               ${
                 hasMore
-                  ? `<details class="news-raw-details">
+                  ? `<details class="news-raw-details" data-news-key="${esc(newsKey)}" ${isOpen ? "open" : ""}>
                       <summary class="news-raw-summary">查看原文摘要与量化依据 ▾</summary>
                       <div class="news-raw-body">
                         ${sigs.length > 0 ? `<div class="news-sigs">量化命中：${esc(sigs.join(" · "))}</div>` : ""}
@@ -648,16 +650,19 @@ function renderAfterhoursBoardsAndLhbHtml(card) {
     lhb.length > 0
       ? `<div class="ah-subblock">
           <div class="ah-subhead">
-            <span>龙虎榜主板主力动向</span>
+            <span>龙虎榜主板近5日主力净额</span>
             <span class="muted">仅60/00主板</span>
           </div>
           ${lhb
             .map(row => {
               const netYi = toFiniteNum(row.net_buy_yi);
+              const daysCnt = Math.max(1, Math.round(toFiniteNum(row.days_on_list) ?? 1));
+              const dtShort = String(row.latest_date || "").slice(5, 10);
+              const metaParts = [`${daysCnt}日上榜`, dtShort, row.latest_reason].filter(Boolean);
               return `<div class="lhb-row num">
                 <div class="lhb-left">
                   <div><strong>${esc(row.name)}</strong> <span class="muted">${esc(row.code)}</span></div>
-                  ${row.latest_reason ? `<div class="muted lhb-reason">${esc(row.latest_reason)}</div>` : ""}
+                  <div class="muted lhb-reason">${esc(metaParts.join(" · "))}</div>
                 </div>
                 <strong class="${pctClass(netYi)}">${fmtYiSigned(netYi)}</strong>
               </div>`;
@@ -716,6 +721,29 @@ function renderAfterhoursSettlementHtml({ card, evalRes, publicTrack, manifest, 
     <div class="settle-sub num">今日成交 ${tradesToday.length}笔 · 回撤 ${ptDd !== null ? ptDd.toFixed(1) : "0.0"}%</div>
   </div>`;
 
+  const targetDate = String(card?.target_trade_date || "");
+  const userTradesToday =
+    evalRes?.hasAccount && account && Array.isArray(account.trades) && targetDate
+      ? account.trades.filter(t => String(t.trade_date || "") === targetDate && (t.side === "BUY" || t.side === "SELL"))
+      : [];
+
+  const userTradesHtml =
+    userTradesToday.length > 0
+      ? `<div class="ah-subblock">
+          <div class="ah-subhead"><span>我的模拟账今日成交</span></div>
+          ${userTradesToday
+            .map(tr => {
+              const isBuy = tr.side === "BUY";
+              const px = toFiniteNum(tr.exec_price);
+              return `<div class="list-row num">
+                <div><span class="badge ${isBuy ? "badge-red" : "badge-green"}">${isBuy ? "买入" : "卖出"}</span> <strong>${esc(tr.name)}</strong> <span class="muted">${esc(tr.code)}</span></div>
+                <div>${px !== null ? `${px.toFixed(2)}元` : "--"} · ${Number(tr.shares || 0)}股</div>
+              </div>`;
+            })
+            .join("")}
+        </div>`
+      : "";
+
   const tradesListHtml =
     tradesToday.length > 0
       ? `<div class="ah-subblock">
@@ -742,6 +770,7 @@ function renderAfterhoursSettlementHtml({ card, evalRes, publicTrack, manifest, 
       </div>
     </div>
     <div class="settle-grid">${userBoxHtml}${ptBoxHtml}</div>
+    ${userTradesHtml}
     ${tradesListHtml}
   </div>`;
 }
@@ -807,19 +836,29 @@ function renderAfterhoursNextDayPlanHtml({ card, evalRes, account }) {
             }</div>`
           : watchList
               .map(
-                (c, idx) => `<div class="signal-item">
-                  <div class="signal-top">
-                    <strong>${idx + 1}. ${esc(c.name)} ${esc(c.code)} · ${esc(c.board_name)}</strong>
-                    <span class="badge ${c.qualifies_public_rules ? "badge-red" : "badge-warn"}">得分 ${Number(c.score || 0).toFixed(0)}</span>
-                  </div>
-                  <div class="signal-grid num">
-                    <div>参考价：<strong>${Number(c.ref_price || c.price || 0).toFixed(2)}</strong></div>
-                    <div>追高上限：${Number(c.max_buy_price || 0).toFixed(2)}</div>
-                    <div>参考止损：<span class="down">${Number(c.stop_loss || 0).toFixed(2)}</span></div>
-                    <div>移动止盈：<span class="up">涨6%保本·10日线</span></div>
-                  </div>
-                  ${c.reason ? `<div class="signal-foot">${esc(c.reason)}</div>` : ""}
-                </div>`
+                (c, idx) => {
+                  const tp = toFiniteNum(c.take_profit);
+                  const be = toFiniteNum(c.breakeven_trigger_price);
+                  const profitRule =
+                    tp !== null && tp > 0
+                      ? `参考止盈：<span class="up">${tp.toFixed(2)}</span>`
+                      : `参考移动止盈：<span class="up">${be !== null && be > 0 ? `${be.toFixed(2)}保本` : "涨6%保本·10日线"}</span>`;
+                  const isPending = Array.isArray(evalRes?.pendingBuyCodes) && evalRes.pendingBuyCodes.includes(c.code);
+                  return `<div class="signal-item">
+                    <div class="signal-top">
+                      <strong>${idx + 1}. ${esc(c.name)} ${esc(c.code)} · ${esc(c.board_name)}</strong>
+                      <span class="badge ${c.qualifies_public_rules ? "badge-red" : "badge-warn"}">${isPending ? "已挂单 · " : ""}得分 ${Number(c.score || 0).toFixed(0)}</span>
+                    </div>
+                    <div class="signal-grid num">
+                      <div>参考价：<strong>${Number(c.ref_price || c.price || 0).toFixed(2)}</strong></div>
+                      <div>追高上限：${Number(c.max_buy_price || 0).toFixed(2)}</div>
+                      <div>参考止损：<span class="down">${Number(c.stop_loss || 0).toFixed(2)}</span></div>
+                      <div>${profitRule}</div>
+                    </div>
+                    ${Array.isArray(c.missing_conditions) && c.missing_conditions.length > 0 ? `<div class="signal-foot down">未买原因：${esc(c.missing_conditions.join("；"))}</div>` : ""}
+                    ${c.reason ? `<div class="signal-foot">${esc(c.reason)}</div>` : ""}
+                  </div>`;
+                }
               )
               .join("")
       }
@@ -837,6 +876,7 @@ export function renderAfterhoursSummaryHtml({
   settings = {},
   newsFeed = null,
   newsFilter = "all",
+  expandedNewsIds = {},
   guideHtml = "",
   now = new Date(),
 }) {
@@ -882,7 +922,7 @@ export function renderAfterhoursSummaryHtml({
   const settleHtml = renderAfterhoursSettlementHtml({ card, evalRes, publicTrack, manifest, account, settings });
   const planHtml = renderAfterhoursNextDayPlanHtml({ card, evalRes, account });
   const etfHtml = renderStarEtfCardHtml(card, settings);
-  const newsHtml = renderNewsCardHtml({ card, newsFeed, filter: newsFilter, now });
+  const newsHtml = renderNewsCardHtml({ card, newsFeed, filter: newsFilter, expandedIds: expandedNewsIds, now });
 
   return `
     ${guideHtml}

@@ -397,7 +397,23 @@ def publish_slot_success(
     )
     written["today_feed"] = site_data_dir / "today_feed.json"
     news_items_full = list(slot_payload.get("news_feed_items") or slot_payload.get("top_news") or [])[:10]
-    if news_items_full or slot_payload.get("news_summary"):
+    explicit_news_ok = slot_payload.get("news_ok")
+    news_status_out: str | None = None
+    if explicit_news_ok is False:
+        written["news_feed"] = _write_json(
+            site_data_dir / "news_feed.json",
+            {
+                "schema_version": SCHEMA_VERSION,
+                "status": "error",
+                "updated_at_bj": run_time_bj,
+                "source": "none",
+                "error": str(slot_payload.get("news_error") or "本时段快讯源暂不可用"),
+                "summary": {},
+                "items": [],
+            },
+        )
+        news_status_out = "error"
+    elif (explicit_news_ok is True and news_items_full) or (explicit_news_ok is None and news_items_full):
         written["news_feed"] = _write_json(
             site_data_dir / "news_feed.json",
             {
@@ -410,6 +426,7 @@ def publish_slot_success(
                 "items": news_items_full,
             },
         )
+        news_status_out = "ok"
     written["public_track"] = publish_public_track_only(
         site_data_dir=site_data_dir,
         public_track_state=public_track_state,
@@ -461,8 +478,8 @@ def publish_slot_success(
         available_dates=available_dates,
         settled_dates=settled_dates,
         settings_cfg=settings_cfg,
-        news_updated_at_bj=run_time_bj if "news_feed" in written else str(prev_manifest.get("news_updated_at_bj") or run_time_bj),
-        news_status="ok" if "news_feed" in written else str(prev_manifest.get("news_status") or "ok"),
+        news_updated_at_bj=run_time_bj if news_status_out is not None else str(prev_manifest.get("news_updated_at_bj") or run_time_bj),
+        news_status=news_status_out if news_status_out is not None else str(prev_manifest.get("news_status") or "ok"),
     )
     written["manifest"] = _write_json(site_data_dir / "manifest.json", manifest_obj)
     return written

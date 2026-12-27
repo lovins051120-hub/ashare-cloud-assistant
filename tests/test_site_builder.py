@@ -446,4 +446,34 @@ def test_publish_news_feed_updates_manifest_without_touching_latest_or_today_fee
     assert manifest["latest_trade_date"] == "2026-12-25"
     assert manifest["latest_slot"] == "afterhours"
 
+    # Important #2: degraded news fetch (news_ok=False) during a trading slot MUST NOT overwrite news_feed.json as ok
+    bad_payload = _sample_slot_payload("midday", "2026-12-28")
+    bad_payload["top_news"] = []
+    bad_payload["news_feed_items"] = []
+    bad_payload["news_summary"] = {"overall_score": 0, "overall_label": "暂无催化"}
+    bad_payload["news_ok"] = False
+    bad_payload["news_error"] = "快讯源超时"
+    publish_slot_success(
+        site_data_dir=site_data,
+        snapshots_dir=snaps,
+        slot="midday",
+        target_trade_date="2026-12-28",
+        run_time_bj="2026-12-28 11:35:00",
+        slot_payload=bad_payload,
+        public_track_state=pt_state,
+        public_track_nav_rows=[],
+        public_track_trades=[],
+        tracked_quotes=None,
+        eod_settlement=None,
+        verification_status={"verified": False, "tag": "【未验证】", "span_days": 0, "snapshot_days": 1},
+        calendar_renewal_warning="",
+        settings_cfg=settings,
+    )
+    nf_after_fail = json.loads((site_data / "news_feed.json").read_text(encoding="utf-8"))
+    assert nf_after_fail["status"] == "error"
+    assert nf_after_fail["items"] == []
+    m_after_fail = json.loads((site_data / "manifest.json").read_text(encoding="utf-8"))
+    assert m_after_fail["news_status"] == "error"
+
+
 

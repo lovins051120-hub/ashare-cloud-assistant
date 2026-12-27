@@ -1049,15 +1049,18 @@ html, body {
 .eco-cell {
   background: var(--surface-alt);
   border-radius: 9px;
-  padding: 6px 9px;
+  padding: 7px 9px;
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 4px;
-  font-size: 11.5px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  font-size: 12px;
 }
 
-.eco-k { color: var(--text-muted); }
+.eco-k {
+  color: var(--text-muted);
+  font-size: 11px;
+}
 
 /* STAR ETF 4-column headered table */
 .etf-table {
@@ -1068,9 +1071,9 @@ html, body {
 .etf-head,
 .etf-row {
   display: grid;
-  grid-template-columns: minmax(112px, 1.45fr) 58px 66px 64px;
+  grid-template-columns: minmax(96px, 1.4fr) 52px 60px 58px;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 
 .etf-head {
@@ -1287,16 +1290,21 @@ html, body {
 
 .index-strip {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   gap: 6px;
   margin-top: 11px;
 }
 
 .index-cell {
+  grid-column: span 2;
   background: var(--surface-alt);
   border-radius: 10px;
   padding: 7px 6px;
   text-align: center;
+}
+.index-cell:nth-child(1),
+.index-cell:nth-child(2) {
+  grid-column: span 3;
 }
 
 .idx-name {

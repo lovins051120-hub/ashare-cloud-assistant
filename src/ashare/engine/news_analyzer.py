@@ -159,7 +159,13 @@ POLARITY_LEXICON: tuple[tuple[str, float, str], ...] = (
     ("提前终止减持", 28.0, "终止减持"),
     ("终止减持", 26.0, "终止减持"),
     ("承诺不减持", 28.0, "承诺不减持"),
+    ("不再减持", 26.0, "不再减持"),
     ("不减持", 22.0, "不减持"),
+    ("不低于预期", 18.0, "符合预期"),
+    ("未低于预期", 18.0, "符合预期"),
+    ("不加息", 24.0, "暂不加息"),
+    ("扩产整体放缓", 0.0, ""),
+    ("扩产放缓", 0.0, ""),
     ("暂停IPO", 35.0, "放缓IPO"),
     ("阶段性收紧IPO", 32.0, "放缓IPO"),
     ("出口管制", -44.0, "出口管制"),
@@ -266,7 +272,8 @@ _SORTED_LEXICON: tuple[tuple[str, float, str], ...] = tuple(
     sorted(POLARITY_LEXICON, key=lambda x: len(x[0]), reverse=True)
 )
 
-# Negation / reversal cues searched within 10 chars before a matched lexicon phrase (same clause)
+# Negation / reversal cues searched within 10 chars before a matched lexicon phrase (same clause).
+# Avoid bare single-char "不" so idioms like "不排除减持" or "不断上涨" are not falsely inverted.
 NEGATION_PREFIXES: tuple[str, ...] = (
     "否认",
     "否定",
@@ -287,7 +294,10 @@ NEGATION_PREFIXES: tuple[str, ...] = (
     "无意",
     "不再",
     "不予",
-    "不",
+    "不实施",
+    "不进行",
+    "不考虑",
+    "不计划",
 )
 
 AMPLIFIER_PREFIXES: tuple[str, ...] = ("大幅", "全面", "重磅", "强烈", "显著", "加速", "紧急", "超预期", "历史性")
@@ -295,6 +305,7 @@ AMPLIFIER_PREFIXES: tuple[str, ...] = ("大幅", "全面", "重磅", "强烈", "
 CLAUSE_BREAK_RE = re.compile(r"[，。；：、！？,.;:!?\n]")
 PCT_CHANGE_RE = re.compile(r"(同比增长|同比大增|大增|上涨|涨幅|同比下降|同比减少|大跌|下滑)\s*([0-9]+(?:\.[0-9]+)?)\s*%")
 NORM_TITLE_RE = re.compile(r"[\s【】\[\]（）()《》“”\"'：:，,。.;；!！?？\-—·]+")
+LEADING_BRACKET_TITLE_RE = re.compile(r"^\s*【([^】]{4,140})】\s*")
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -384,11 +395,33 @@ def _has_clause_amplifier(text: str, match_start: int) -> bool:
     return any(amp in local_prefix for amp in AMPLIFIER_PREFIXES)
 
 
-def _score_polarity_text(text: str) -> tuple[float, list[tuple[str, float]]]:
+def _strip_duplicate_title_prefix(title: str, summary: str) -> str:
+    """Strip repeated Eastmoney 【title】 prefix from summary so title phrases are not double-scored."""
+    s = str(summary or "").strip()
+    if not s:
+        return ""
+    m = LEADING_BRACKET_TITLE_RE.match(s)
+    if m:
+        t_key = _normalize_title_key(title)
+        b_key = _normalize_title_key(m.group(1))
+        if t_key and b_key and (b_key in t_key or t_key in b_key):
+            return s[m.end() :].strip()
+    if title and s.startswith(title):
+        return s[len(title) :].lstrip("：:，,。 \t")
+    return s
+
+
+def _score_polarity_text(
+    text: str,
+    *,
+    exclude_phrases: set[str] | None = None,
+) -> tuple[float, list[tuple[str, float]], set[str]]:
     occupied: list[tuple[int, int]] = []
     raw_score = 0.0
     signals: list[tuple[str, float]] = []
     seen_tags: set[str] = set()
+    matched_phrases: set[str] = set()
+    excluded = exclude_phrases or set()
 
     def _overlaps(s: int, e: int) -> bool:
         return any(not (e <= os or s >= oe) for os, oe in occupied)
@@ -404,11 +437,17 @@ def _score_polarity_text(text: str) -> tuple[float, list[tuple[str, float]]]:
             if _overlaps(idx, end):
                 continue
             occupied.append((idx, end))
+            matched_phrases.add(phrase)
+            if phrase in excluded or base_w == 0.0:
+                break
 
             weight = base_w
             negated = False
             # Compound phrases that already include negation (e.g. "取消关税", "终止减持", "不减持") should not double-negate
-            already_negated_phrase = any(phrase.startswith(p) for p in ("取消", "停止", "终止", "提前终止", "承诺不", "不减持", "豁免", "不及", "低于"))
+            already_negated_phrase = any(
+                phrase.startswith(p)
+                for p in ("取消", "停止", "终止", "提前终止", "承诺不", "不再", "不减持", "不低于", "未低于", "不加息", "豁免", "不及", "低于")
+            )
             if not already_negated_phrase and _has_clause_negation(text, idx):
                 weight = -base_w * 0.85
                 negated = True
@@ -418,24 +457,26 @@ def _score_polarity_text(text: str) -> tuple[float, list[tuple[str, float]]]:
 
             raw_score += weight
             display = f"反转:{tag}" if negated else tag
-            if display not in seen_tags:
+            if tag and display not in seen_tags:
                 seen_tags.add(display)
                 signals.append((display, weight))
             break  # count each distinct phrase once per article
 
-    # Numeric percent magnitude adjustment (e.g., 同比大增120% or 同比下降50%)
-    for verb, num_str in PCT_CHANGE_RE.findall(text):
+    # Numeric percent magnitude adjustment (e.g., 同比大增120% or 同比下降50%), guarded by clause negation
+    for match in PCT_CHANGE_RE.finditer(text):
+        verb, num_str = match.group(1), match.group(2)
         try:
             pct_val = float(num_str)
         except ValueError:
             continue
         is_up = verb in ("同比增长", "同比大增", "大增", "上涨", "涨幅")
-        if pct_val >= 80:
-            raw_score += 14.0 if is_up else -14.0
-        elif pct_val >= 30:
-            raw_score += 8.0 if is_up else -8.0
+        neg = _has_clause_negation(text, match.start())
+        delta = 14.0 if pct_val >= 80 else (8.0 if pct_val >= 30 else 0.0)
+        if delta > 0:
+            signed = delta if is_up else -delta
+            raw_score += (-signed * 0.85) if neg else signed
 
-    return raw_score, signals[:6]
+    return raw_score, signals[:6], matched_phrases
 
 
 def _is_noise_news(text: str, sectors: list[str], is_macro: bool) -> bool:
@@ -522,11 +563,16 @@ def analyze_news_item(
         signals: list[str] = []
         note_signals: list[str] = []
     else:
-        # Title gets slightly higher emphasis than body summary
-        title_raw, title_sigs = _score_polarity_text(title)
-        body_raw, body_sigs = _score_polarity_text(summary)
-        # Avoid double counting same tags across title & summary
-        combined_raw = title_raw + 0.45 * body_raw
+        # Title gets primary emphasis; strip repeated 【title】 prefix and exclude title-matched phrases in summary
+        clean_summary = _strip_duplicate_title_prefix(title, summary)
+        title_raw, title_sigs, title_phrases = _score_polarity_text(title)
+        body_raw, body_sigs, _ = _score_polarity_text(clean_summary, exclude_phrases=title_phrases)
+        adj_body = 0.45 * body_raw
+        # Prevent unrelated multi-industry comparison text in summary from erasing a clear directional headline
+        if abs(title_raw) >= 18.0 and title_raw * body_raw < 0:
+            max_opp = abs(title_raw) * 0.20
+            adj_body = _clamp(adj_body, -max_opp, max_opp)
+        combined_raw = title_raw + adj_body
         if title_raw == 0.0 and body_raw != 0.0:
             combined_raw = body_raw * 0.85
         score = int(round(_clamp(combined_raw * authority_weight, -100.0, 100.0)))

@@ -347,3 +347,89 @@ def test_real_world_news_precision_title_sector_priority_nbs_macro_and_noise() -
     assert "半导体" in chip_pc["affected_sectors"]
     assert "大消费" not in chip_pc["affected_sectors"]
 
+
+def test_review_fixes_negation_idioms_double_count_pct_negation_and_wscn_supplement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 12, 27, 13, 20, 0, tzinfo=BEIJING_TZ)
+
+    # Important #3: "不排除减持" MUST stay bearish, "不低于预期" MUST NOT be bearish
+    maybe_reduce = analyze_news_item(
+        {
+            "title": "某半导体公司大股东称不排除减持公司股份",
+            "summary": "大股东公告未来六个月不排除减持可能。",
+            "time_bj": "2026-12-27 12:00:00",
+            "source": "eastmoney",
+        },
+        now_bj=now,
+    )
+    assert maybe_reduce["direction"] == "bearish"
+    assert maybe_reduce["score"] <= -20
+
+    not_below = analyze_news_item(
+        {
+            "title": "半导体龙头称全年业绩不低于预期",
+            "summary": "公司表示整体经营稳健，业绩表现不低于预期。",
+            "time_bj": "2026-12-27 12:00:00",
+            "source": "eastmoney",
+        },
+        now_bj=now,
+    )
+    assert not_below["direction"] != "bearish"
+    assert not_below["score"] >= 0
+
+    # Important #4: Eastmoney 【title】 prefix in summary MUST NOT inflate score by 1.45x
+    with_dup_prefix = analyze_news_item(
+        {
+            "title": "今年前10个月全国上线微短剧近55万部 同比增幅约1600%",
+            "summary": "【今年前10个月全国上线微短剧近55万部 同比增幅约1600%】其中AI剧超过94%。",
+            "time_bj": "2026-12-27 09:20:33",
+            "source": "eastmoney",
+        },
+        now_bj=now,
+    )
+    without_dup_prefix = analyze_news_item(
+        {
+            "title": "今年前10个月全国上线微短剧近55万部 同比增幅约1600%",
+            "summary": "其中AI剧超过94%。",
+            "time_bj": "2026-12-27 09:20:33",
+            "source": "eastmoney",
+        },
+        now_bj=now,
+    )
+    assert with_dup_prefix["score"] == without_dup_prefix["score"]
+    assert with_dup_prefix["score"] < 20  # single weak "上线" must not cross >=20 bullish threshold
+
+    # Minor: negated percentage "未能同比增长50%" must not add bullish pct bonus
+    neg_pct = analyze_news_item(
+        {
+            "title": "某半导体企业未能同比增长50%，增速回落",
+            "summary": "业绩未能同比增长50%。",
+            "time_bj": "2026-12-27 12:00:00",
+            "source": "eastmoney",
+        },
+        now_bj=now,
+    )
+    assert neg_pct["score"] <= 0
+
+    # Minor: Eastmoney returning <6 items supplements with WallstreetCN backup
+    def fake_fetch(url: str, *, params=None, headers=None, **kwargs):
+        if "eastmoney" in url:
+            col = str((params or {}).get("fastColumn") or "")
+            if col == "102":
+                return {"data": {"fastNewsList": [{"title": "东财单条快讯", "summary": "内容", "showTime": "2026-12-27 12:00:00"}]}}, {}
+            return {"data": {"fastNewsList": []}}, {}
+        return {
+            "data": {
+                "items": [
+                    {"title": "华尔街见闻补充快讯", "content_text": "芯片突破", "display_time": 1798344000},
+                ]
+            }
+        }, {}
+
+    monkeypatch.setattr(risk_news, "fetch_json", fake_fetch)
+    merged = risk_news.fetch_fast_news(limit=20)
+    titles = [x["title"] for x in merged["items"]]
+    assert "东财单条快讯" in titles and "华尔街见闻补充快讯" in titles
+
+

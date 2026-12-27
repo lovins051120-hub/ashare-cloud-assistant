@@ -981,6 +981,8 @@ def run_slot(
         news_feed_items: list[dict[str, Any]] = []
         news_summary: dict[str, Any] = {}
         news_source = "eastmoney"
+        news_ok: bool | None = None
+        news_error = ""
         lhb_highlights: list[dict[str, Any]] = []
         margin_info: dict[str, Any] = {}
         next_day_plan: dict[str, Any] = {}
@@ -999,11 +1001,15 @@ def run_slot(
         # ==================== SLOT DISPATCH ====================
         if slot == "premarket":
             news_res = risk_src.fetch_fast_news(limit=50)
+            raw_news = list(news_res.get("items") or [])
+            if not raw_news:
+                raise ValueError("快讯接口返回空列表")
             news_source = str(news_res.get("source") or "eastmoney")
-            news_bundle = analyze_news_batch(list(news_res.get("items") or []), now_bj=now_dt, max_items=10)
+            news_bundle = analyze_news_batch(raw_news, now_bj=now_dt, max_items=10)
             news_feed_items = list(news_bundle["items"])
             top_news = news_feed_items[:6]
             news_summary = dict(news_bundle["summary"])
+            news_ok = True
             indices = market_src.fetch_benchmark_indices(expected_trade_date=target_date, allow_previous_trading_day=True, cal=cal)
             data_time = max((q.get("data_time", "") for q in indices.values()), default=data_time) or data_time
             margin_res = _safe_degradable(risk_src.fetch_margin_balance, {"ok": False}, "两融数据", degraded_notes)
@@ -1031,12 +1037,18 @@ def run_slot(
                 key=lambda q: (-float(q.get("bid1_amount_yuan") or 0.0), -float(q.get("pct_chg") or 0.0)),
             )[:8]
             data_time = max([q.get("data_time", "") for q in indices.values()] + [q.get("data_time", "") for q in auction_quotes], default=data_time) or data_time
-            news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=30), {"items": []}, "快讯", degraded_notes)
-            news_source = str((news_res or {}).get("source") or "eastmoney")
-            news_bundle = analyze_news_batch(list((news_res or {}).get("items") or []), now_bj=now_dt, max_items=10)
-            news_feed_items = list(news_bundle["items"])
-            top_news = news_feed_items[:6]
-            news_summary = dict(news_bundle["summary"])
+            news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=30), {"ok": False, "items": []}, "快讯", degraded_notes)
+            raw_news = list((news_res or {}).get("items") or [])
+            if (news_res or {}).get("ok") is not False and raw_news:
+                news_source = str((news_res or {}).get("source") or "eastmoney")
+                news_bundle = analyze_news_batch(raw_news, now_bj=now_dt, max_items=10)
+                news_feed_items = list(news_bundle["items"])
+                top_news = news_feed_items[:6]
+                news_summary = dict(news_bundle["summary"])
+                news_ok = True
+            else:
+                news_ok = False
+                news_error = "本时段快讯拉取降级或返回为空"
             etf_panel = _safe_degradable(lambda: etf_src.fetch_star_etf_panel(expected_trade_date=target_date, cal=cal), {"ok": False, "items": []}, "科创ETF", degraded_notes)
 
         elif slot in ("midday", "close_decision"):
@@ -1086,12 +1098,18 @@ def run_slot(
             margin_info = _compact_margin_info(margin)
             lhb_by_code = _safe_degradable(lambda: risk_src.fetch_lhb_recent(as_of_date=target_date), {}, "龙虎榜", degraded_notes)
             lhb_highlights = _extract_lhb_highlights(lhb_by_code)
-            news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=50), {"items": []}, "快讯", degraded_notes)
-            news_source = str((news_res or {}).get("source") or "eastmoney")
-            news_bundle = analyze_news_batch(list((news_res or {}).get("items") or []), now_bj=now_dt, max_items=10)
-            news_feed_items = list(news_bundle["items"])
-            top_news = news_feed_items[:6]
-            news_summary = dict(news_bundle["summary"])
+            news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=50), {"ok": False, "items": []}, "快讯", degraded_notes)
+            raw_news = list((news_res or {}).get("items") or [])
+            if (news_res or {}).get("ok") is not False and raw_news:
+                news_source = str((news_res or {}).get("source") or "eastmoney")
+                news_bundle = analyze_news_batch(raw_news, now_bj=now_dt, max_items=10)
+                news_feed_items = list(news_bundle["items"])
+                top_news = news_feed_items[:6]
+                news_summary = dict(news_bundle["summary"])
+                news_ok = True
+            else:
+                news_ok = False
+                news_error = "本时段快讯拉取降级或返回为空"
             etf_panel = _safe_degradable(lambda: etf_src.fetch_star_etf_panel(expected_trade_date=target_date, cal=cal), {"ok": False, "items": []}, "科创ETF", degraded_notes)
 
             data_time = breadth.get("data_time") or (indices.get(default_bench) or {}).get("data_time") or now_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -1376,12 +1394,18 @@ def run_slot(
             margin_info = _compact_margin_info(margin)
             lhb_by_code = _safe_degradable(lambda: risk_src.fetch_lhb_recent(as_of_date=target_date), {}, "龙虎榜", degraded_notes)
             lhb_highlights = _extract_lhb_highlights(lhb_by_code)
-            news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=50), {"items": []}, "快讯", degraded_notes)
-            news_source = str((news_res or {}).get("source") or "eastmoney")
-            news_bundle = analyze_news_batch(list((news_res or {}).get("items") or []), now_bj=now_dt, max_items=10)
-            news_feed_items = list(news_bundle["items"])
-            top_news = news_feed_items[:6]
-            news_summary = dict(news_bundle["summary"])
+            news_res = _safe_degradable(lambda: risk_src.fetch_fast_news(limit=50), {"ok": False, "items": []}, "快讯", degraded_notes)
+            raw_news = list((news_res or {}).get("items") or [])
+            if (news_res or {}).get("ok") is not False and raw_news:
+                news_source = str((news_res or {}).get("source") or "eastmoney")
+                news_bundle = analyze_news_batch(raw_news, now_bj=now_dt, max_items=10)
+                news_feed_items = list(news_bundle["items"])
+                top_news = news_feed_items[:6]
+                news_summary = dict(news_bundle["summary"])
+                news_ok = True
+            else:
+                news_ok = False
+                news_error = "本时段快讯拉取降级或返回为空"
             etf_panel = _safe_degradable(lambda: etf_src.fetch_star_etf_panel(expected_trade_date=target_date, cal=cal), {"ok": False, "items": []}, "科创ETF", degraded_notes)
 
             data_time = breadth.get("data_time") or (indices.get(default_bench) or {}).get("data_time") or f"{target_date} 15:00:00"
@@ -1531,11 +1555,15 @@ def run_slot(
 
         elif slot == "weekend":
             news_res = risk_src.fetch_fast_news(limit=50)
+            raw_news = list(news_res.get("items") or [])
+            if not raw_news:
+                raise ValueError("快讯接口返回空列表")
             news_source = str(news_res.get("source") or "eastmoney")
-            news_bundle = analyze_news_batch(list(news_res.get("items") or []), now_bj=now_dt, max_items=10)
+            news_bundle = analyze_news_batch(raw_news, now_bj=now_dt, max_items=10)
             news_feed_items = list(news_bundle["items"])
             top_news = news_feed_items[:6]
             news_summary = dict(news_bundle["summary"])
+            news_ok = True
             data_time = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
     except (CalendarExpiredError, Exception) as exc:  # noqa: BLE001
@@ -1601,6 +1629,8 @@ def run_slot(
         "news_feed_items": news_feed_items[:10],
         "news_summary": news_summary,
         "news_source": news_source,
+        "news_ok": news_ok,
+        "news_error": news_error,
         "lhb_highlights": lhb_highlights,
         "margin_info": margin_info,
         "next_day_plan": next_day_plan,

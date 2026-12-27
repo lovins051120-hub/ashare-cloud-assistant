@@ -30,6 +30,8 @@ const state = {
   todayFeed: null,
   newsFeed: null,
   newsFilter: "all",
+  expandedNewsIds: {},
+  pendingRefreshKind: "slot",
   publicTrack: null,
   trackedQuotes: null,
   selectedHistoryDate: "",
@@ -123,6 +125,12 @@ function formatRelativeAge(updatedAtBj, now = new Date()) {
   return `${Math.floor(diffHr / 24)}天前`;
 }
 
+function getLatestManifestTs(manifest) {
+  const slotTs = String(manifest?.updated_at_bj || "");
+  const newsTs = String(manifest?.news_updated_at_bj || "");
+  return newsTs > slotTs ? newsTs : slotTs;
+}
+
 function updateTopbarMetaText() {
   const metaEl = document.getElementById("topbar-meta");
   if (!metaEl || !state.manifest) return;
@@ -133,10 +141,13 @@ function updateTopbarMetaText() {
   const shortTs = rawTs ? rawTs.slice(5, 16) : "--";
   const age = formatRelativeAge(rawTs);
   if (state.manifest.latest_status === "error") {
-    metaEl.textContent = `数据异常 · ${slotTs.slice(5, 16) || "--"}${formatRelativeAge(slotTs) ? `(${formatRelativeAge(slotTs)})` : ""}`;
+    const slotAge = formatRelativeAge(slotTs);
+    metaEl.textContent = `数据异常 · ${slotTs.slice(5, 16) || "--"}${slotAge ? `(${slotAge})` : ""}`;
     return;
   }
-  const label = newsNewer ? "快讯更新" : "节点更新";
+  const label = newsNewer
+    ? (state.manifest.news_status === "error" ? "快讯异常" : "快讯更新")
+    : "节点更新";
   metaEl.textContent = `${label} ${shortTs}${age ? `(${age})` : ""} · 下次 ${getNextScheduledSlotText()}`;
 }
 
@@ -536,9 +547,7 @@ async function loadAllData({ markSeen = false } = {}) {
   state.trackedQuotes = trackedQuotes;
   state.backtestIndex = null;
 
-  const latestTs = String(manifest.news_updated_at_bj || "") > String(manifest.updated_at_bj || "")
-    ? String(manifest.news_updated_at_bj)
-    : String(manifest.updated_at_bj || "");
+  const latestTs = getLatestManifestTs(manifest);
   if (markSeen || !prevSeen) {
     state.hasUnreadUpdate = false;
     state.pendingRefreshBanner = false;
@@ -572,6 +581,7 @@ async function pollForUpdates() {
     const changedSlot = fresh.updated_at_bj && fresh.updated_at_bj !== state.manifest.updated_at_bj;
     const changedNews = fresh.news_updated_at_bj && fresh.news_updated_at_bj !== state.manifest.news_updated_at_bj;
     if (changedSlot || changedNews) {
+      state.pendingRefreshKind = changedSlot ? "slot" : "news";
       state.pendingRefreshBanner = true;
       state.hasUnreadUpdate = true;
       renderTopBars();
@@ -619,8 +629,9 @@ function renderTopBars() {
 
   let toastHtml = "";
   if (state.pendingRefreshBanner) {
+    const refreshMsg = state.pendingRefreshKind === "news" ? "发现最新量化快讯更新" : "发现新交易节点推送";
     toastHtml = `<div class="update-toast">
-         <span>发现新交易节点推送</span>
+         <span>${refreshMsg}</span>
          <button class="btn btn-accent btn-sm" id="btn-apply-refresh" type="button">立即刷新</button>
        </div>`;
   } else if (state.refreshNotice) {
@@ -765,6 +776,7 @@ function renderTodayTab() {
       settings: state.settings,
       newsFeed: state.newsFeed,
       newsFilter: state.newsFilter,
+      expandedNewsIds: state.expandedNewsIds,
       guideHtml,
     });
   }
@@ -921,20 +933,14 @@ function renderTodayTab() {
     </div>`;
   }
 
-  // Watchlist preview on midday (when disabled or no buy signals) & afterhours right on Today tab
+  // Watchlist preview on midday (when disabled or no buy signals) right on Today tab
   let watchPreviewHtml = "";
-  if (card.slot === "afterhours" || (isMiddayCard && (!isTradingCard || (evalRes.hasAccount && evalRes.buySignals.length === 0)))) {
-    const list = isMiddayCard && evalRes.watchlist.length > 0 ? evalRes.watchlist.slice(0, 5) : (evalRes.affordableTop5 || []);
-    const titleLabel =
-      card.slot === "midday"
-        ? (isTradingCard ? "午盘主板观察股（差什么条件）" : "午间主板前排观察池（已关闭午盘操作）")
-        : "收盘复盘·次日重点观察主板股";
-    const tipLabel =
-      card.slot === "midday"
-        ? (isTradingCard
-            ? "以上标的暂未同时满足午盘严门槛（或今日仓位已占满），留到 14:30 尾盘再看。"
-            : "你在右上角“设置”关闭了午盘操作，本节点仅做观察，14:30 尾盘再确认出手。")
-        : "按今日收盘价筛出的下个交易日重点观察池（非盘中买单），明早看竞价、14:30 尾盘再确认是否出手。";
+  if (isMiddayCard && (!isTradingCard || (evalRes.hasAccount && evalRes.buySignals.length === 0))) {
+    const list = evalRes.watchlist.length > 0 ? evalRes.watchlist.slice(0, 5) : (evalRes.affordableTop5 || []);
+    const titleLabel = isTradingCard ? "午盘主板观察股（差什么条件）" : "午间主板前排观察池（已关闭午盘操作）";
+    const tipLabel = isTradingCard
+      ? "以上标的暂未同时满足午盘严门槛（或今日仓位已占满），留到 14:30 尾盘再看。"
+      : "你在右上角“设置”关闭了午盘操作，本节点仅做观察，14:30 尾盘再确认出手。";
     watchPreviewHtml = `<div class="card">
       <div class="card-header">
         <span class="card-title">${titleLabel}</span>
@@ -980,6 +986,7 @@ function renderTodayTab() {
     card,
     newsFeed: state.newsFeed,
     filter: state.newsFilter,
+    expandedIds: state.expandedNewsIds,
   });
 
   const regimeBadgeHtml = formatRegimeBadge(card.market_regime);
@@ -1487,10 +1494,7 @@ function wireEvents() {
     if (btn) btn.textContent = "同步中";
     try {
       await loadAllData({ markSeen: true });
-      const slotTs = String(state.manifest?.updated_at_bj || "");
-      const newsTs = String(state.manifest?.news_updated_at_bj || "");
-      const latestAny = newsTs > slotTs ? newsTs : slotTs;
-      const ts = latestAny.slice(5, 16) || "--";
+      const ts = getLatestManifestTs(state.manifest).slice(5, 16) || "--";
       state.refreshNotice = `已同步最新云端数据（${ts}）`;
       renderTopBars();
       setTimeout(() => {
@@ -1547,6 +1551,12 @@ function wireEvents() {
     e => {
       if (e.target && e.target.id === "backtest-advanced") {
         state.backtestAdvancedOpen = Boolean(e.target.open);
+      } else if (e.target && e.target.classList?.contains("news-raw-details")) {
+        const key = e.target.dataset?.newsKey;
+        if (key) {
+          if (e.target.open) state.expandedNewsIds[key] = true;
+          else delete state.expandedNewsIds[key];
+        }
       }
     },
     true
@@ -1694,8 +1704,9 @@ function wireEvents() {
     if (pill && pill.dataset.slot) {
       state.selectedSlot = pill.dataset.slot;
       state.hasUnreadUpdate = false;
-      if (state.manifest?.updated_at_bj) {
-        state.lastSeenUpdatedAt = state.manifest.updated_at_bj;
+      const latestTs = getLatestManifestTs(state.manifest);
+      if (latestTs) {
+        state.lastSeenUpdatedAt = latestTs;
         st.setLastSeenUpdatedAt(null, state.lastSeenUpdatedAt);
       }
       renderAll();

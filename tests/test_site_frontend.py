@@ -874,6 +874,22 @@ def test_today_tab_redesign_dashboard_etf_table_quant_news_and_afterhours() -> N
         assert "NaN" not in out[key] and "undefined" not in out[key]
         assert "@" not in out[key]
 
+    # Review fixes assertions (Important #1, #5, #6 + Minors)
+    # Important #1: 最高 4 连板 · 7只连板 (not 7连板)
+    assert "最高 4 连板 · 7只连板" in out["dashHtml"]
+    assert "7连板" not in out["dashHtml"]
+
+    # Important #5: LHB explicitly labeled 近5日 + days_on_list + latest_date
+    assert "龙虎榜主板近5日主力净额" in out["afterHtml"]
+    assert "1日上榜" in out["afterHtml"] and "12-25" in out["afterHtml"]
+
+    # Important #6: app.js uses shared getLatestManifestTs helper (including .pill click) and handles news_status === "error"
+    assert "function getLatestManifestTs(" in app_js
+    assert 'manifest.news_status === "error"' in app_js or 'state.manifest.news_status === "error"' in app_js
+    # Minor: 5日 explicitly kept on margin label even when margin_info.ok is true
+    assert "两融 1.82万亿 · 5日" in out["dashHtml"]
+
+
 
 
 
