@@ -1697,6 +1697,27 @@ def run_slot(
             unverified_tag=str(val_cfg.get("unverified_tag", "【未验证】")),
         )
 
+        # Best-effort daily refresh of compact A-share name/pinyin index before publishing afterhours payload
+        if slot == "afterhours":
+            try:
+                from ashare.sources.stock_index import (
+                    fetch_all_a_stock_index,
+                    validate_stocks_index_payload,
+                    write_stocks_index_file,
+                )
+
+                idx_path = site_data_dir / "stocks_index.json"
+                idx_payload = fetch_all_a_stock_index(updated_at_bj=run_time_bj)
+                ok_idx, reason_idx = validate_stocks_index_payload(idx_payload, existing_path=idx_path)
+                if ok_idx:
+                    write_stocks_index_file(idx_path, idx_payload)
+                else:
+                    degraded_notes.append(f"全A股检索索引未覆盖：{reason_idx}")
+                    slot_payload["degraded_notes"] = list(degraded_notes)
+            except Exception as exc:  # noqa: BLE001
+                degraded_notes.append(f"全A股检索索引刷新跳过：{exc}")
+                slot_payload["degraded_notes"] = list(degraded_notes)
+
         publish_slot_success(
             site_data_dir=site_data_dir,
             snapshots_dir=snapshots_dir,
@@ -1713,17 +1734,6 @@ def run_slot(
             calendar_renewal_warning=renewal_warn,
             settings_cfg=settings,
         )
-
-        # Best-effort daily refresh of compact A-share name/pinyin index for browser Diagnose autocomplete
-        if slot == "afterhours":
-            try:
-                from ashare.sources.stock_index import fetch_all_a_stock_index, write_stocks_index_file
-
-                idx_payload = fetch_all_a_stock_index(updated_at_bj=run_time_bj)
-                if idx_payload.get("count", 0) >= 3000:
-                    write_stocks_index_file(site_data_dir / "stocks_index.json", idx_payload)
-            except Exception as exc:  # noqa: BLE001
-                degraded_notes.append(f"全A股检索索引刷新跳过：{exc}")
 
     git_result: dict[str, Any] | None = None
     if git_push and not dry_run:

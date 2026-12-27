@@ -48,11 +48,13 @@ _GB2312_L1_BOUNDARIES: tuple[tuple[int, str], ...] = (
 # Common multi-char A-share stock phrases where polyphones follow standard market reading
 _PHRASE_OVERRIDES: tuple[tuple[str, str], ...] = (
     ("银行", "yh"),
+    ("商行", "sh"),
+    ("港行", "gh"),
+    ("酒行", "jh"),
+    ("世联行", "slh"),
     ("重庆", "cq"),
+    ("重百", "cb"),
     ("重药", "zy"),
-    ("重工", "zg"),
-    ("重机", "zj"),
-    ("重科", "zk"),
     ("厦门", "xm"),
     ("厦工", "xg"),
     ("厦钨", "xw"),
@@ -75,7 +77,7 @@ _PHRASE_OVERRIDES: tuple[tuple[str, str], ...] = (
 # Curated GB2312 Level-2 / polyphone characters frequent in A-share stock short names
 _CHAR_OVERRIDES: dict[str, str] = {
     "长": "c",
-    "重": "c",
+    "重": "z",
     "厦": "x",
     "芯": "x",
     "锂": "l",
@@ -282,7 +284,6 @@ _CHAR_OVERRIDES: dict[str, str] = {
     "都": "d",
     "奇": "q",
     "劲": "j",
-    "盛": "s",
     "和": "h",
     "华": "h",
     "兴": "x",
@@ -503,9 +504,38 @@ def build_stocks_index_payload(
     }
 
 
+def validate_stocks_index_payload(
+    payload: Mapping[str, Any],
+    *,
+    existing_path: Path | None = None,
+    min_shsz: int = 4500,
+    min_bse: int = 250,
+    max_shrink_ratio: float = 0.10,
+) -> tuple[bool, str]:
+    """Validate per-market coverage and anti-shrinkage guard before overwriting stocks_index.json."""
+    items = payload.get("items") or []
+    total = len(items)
+    shsz = sum(1 for row in items if isinstance(row, list) and row and str(row[0]).startswith(("60", "00", "30", "68")))
+    bse = sum(1 for row in items if isinstance(row, list) and row and str(row[0]).startswith(("4", "8", "92")))
+    if shsz < min_shsz:
+        return False, f"沪深A股数量偏少（{shsz} < {min_shsz}）"
+    if bse < min_bse:
+        return False, f"北交所A股数量偏少（{bse} < {min_bse}）"
+    if existing_path is not None and existing_path.exists():
+        try:
+            prev = json.loads(existing_path.read_text(encoding="utf-8"))
+            prev_cnt = int(prev.get("count") or len(prev.get("items") or []))
+            if prev_cnt >= 3000 and total < int(prev_cnt * (1.0 - max_shrink_ratio)):
+                return False, f"新索引数量异常缩水（{total} < 旧索引 {prev_cnt} 的 90%）"
+        except Exception:  # noqa: BLE001
+            pass
+    return True, ""
+
+
 def fetch_all_a_stock_index(updated_at_bj: str = "") -> dict[str, Any]:
     """Fetch active SH/SZ/BJ A-share stock directory from Eastmoney datacenter-web."""
     all_rows: list[dict[str, Any]] = []
+    shsz_names: set[str] = set()
     with create_session() as sess:
         # 1. Active SH/SZ A-shares (Main Board + ChiNext + STAR)
         page = 1
@@ -529,13 +559,17 @@ def fetch_all_a_stock_index(updated_at_bj: str = "") -> dict[str, Any]:
             data = res.get("data") or []
             if not data:
                 break
-            all_rows.extend(data)
+            for row in data:
+                norm_n = normalize_stock_name(row.get("SECURITY_NAME_ABBR") or "")
+                if norm_n:
+                    shsz_names.add(norm_n)
+                all_rows.append(row)
             total_pages = int(res.get("pages") or 1)
             if page >= total_pages:
                 break
             page += 1
 
-        # 2. Active BSE A-shares (92xxxx / 8xxxxx / 4xxxxx)
+        # 2. Active BSE A-shares (92xxxx / 8xxxxx / 4xxxxx), skipping legacy migrated duplicates already on SH/SZ
         bse_page = 1
         while bse_page <= 5:
             payload, _ = fetch_json(
@@ -557,7 +591,11 @@ def fetch_all_a_stock_index(updated_at_bj: str = "") -> dict[str, Any]:
             data = res.get("data") or []
             if not data:
                 break
-            all_rows.extend(data)
+            for row in data:
+                norm_n = normalize_stock_name(row.get("SECURITY_NAME_ABBR") or "")
+                if norm_n and norm_n in shsz_names:
+                    continue
+                all_rows.append(row)
             total_pages = int(res.get("pages") or 1)
             if bse_page >= total_pages:
                 break

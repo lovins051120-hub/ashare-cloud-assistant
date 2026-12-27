@@ -1436,12 +1436,12 @@ html, body {
 .diag-search-wrap input {
   width: 100%;
   min-width: 0;
-  padding: 10px 32px 10px 34px;
+  padding: 9px 32px 9px 34px;
   border-radius: 11px;
   border: 1px solid var(--border);
   background: var(--surface-alt);
   color: var(--text);
-  font-size: 14px;
+  font-size: 16px;
   line-height: 1.35;
   transition: border-color 160ms ease-out, background-color 160ms ease-out;
 }
@@ -1570,12 +1570,15 @@ html, body {
 }
 
 .diag-seg-btn {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   border: none;
   background: transparent;
   color: var(--text-muted);
   border-radius: 8px;
-  padding: 7px 8px;
-  font-size: 12.5px;
+  padding: 7px 6px;
+  font-size: 12px;
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
@@ -1610,6 +1613,8 @@ html, body {
 }
 
 .diag-quick-strip {
+  min-width: 0;
+  flex: 1;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1841,7 +1846,7 @@ html, body {
   padding: 9px 11px;
   border-radius: 10px;
   background: var(--up-soft);
-  border: 1px solid rgba(229, 57, 53, 0.35);
+  border-left: 3.5px solid var(--up);
   color: var(--up);
   font-size: 12.5px;
   font-weight: 700;

@@ -11,7 +11,11 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from ashare.sources.stock_index import fetch_all_a_stock_index, write_stocks_index_file
+from ashare.sources.stock_index import (
+    fetch_all_a_stock_index,
+    validate_stocks_index_payload,
+    write_stocks_index_file,
+)
 
 
 def main() -> int:
@@ -24,8 +28,9 @@ def main() -> int:
     )
     args = parser.parse_args()
     payload = fetch_all_a_stock_index()
-    if payload["count"] < 3000:
-        print(f"ERROR: fetched stock count too low ({payload['count']})", file=sys.stderr)
+    ok, reason = validate_stocks_index_payload(payload, existing_path=args.output)
+    if not ok:
+        print(f"ERROR: stock index validation failed: {reason}", file=sys.stderr)
         return 2
     out_path = write_stocks_index_file(args.output, payload)
     size_kb = out_path.stat().st_size / 1024.0

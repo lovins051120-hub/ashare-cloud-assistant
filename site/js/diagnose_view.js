@@ -105,6 +105,7 @@ function renderScoreRingSvg(scoreVal, threshold) {
       <circle class="diag-ring-arc" cx="${cx}" cy="${cy}" r="${r}"
         stroke-dasharray="${circ.toFixed(2)}"
         stroke-dashoffset="${dashOffset.toFixed(2)}"
+        stroke-opacity="${safeScore > 0 ? "1" : "0"}"
         transform="rotate(-90 ${cx} ${cy})" />
       <line class="diag-ring-tick" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" />
       <text class="diag-ring-val num" x="${cx}" y="${cy + 2}" text-anchor="middle">${safeScore.toFixed(1)}</text>
@@ -114,17 +115,24 @@ function renderScoreRingSvg(scoreVal, threshold) {
   </div>`;
 }
 
-export function renderDiagnoseSuggestHtml(matches = [], activeIdx = -1, query = "") {
+export function renderDiagnoseSuggestHtml(matches = [], activeIdx = -1, query = "", { loadingIndex = false } = {}) {
+  const q = String(query || "").trim();
   if (!Array.isArray(matches) || matches.length === 0) {
-    if (!String(query || "").trim()) return "";
-    return `<div class="diag-suggest-empty">未匹配到股票，按回车将尝试实时查询「${esc(query)}」</div>`;
+    if (!q) return "";
+    if (loadingIndex) {
+      return `<div class="diag-suggest-empty">正在载入全 A 股索引…</div>`;
+    }
+    if (/[\u4e00-\u9fff]/.test(q)) {
+      return `<div class="diag-suggest-empty">未在本地索引匹配到「${esc(q)}」，按回车将尝试实时查询</div>`;
+    }
+    return `<div class="diag-suggest-empty">未匹配到「${esc(q)}」，请检查股票简称、拼音首字母或 6 位代码</div>`;
   }
   return matches
     .map((item, idx) => {
       const active = idx === activeIdx ? " is-active" : "";
       const boardText = item.allowed ? item.boardLabel : `${item.boardLabel} · 禁买`;
       const boardCls = item.allowed ? "is-main" : "is-blocked";
-      return `<button type="button" role="option" aria-selected="${idx === activeIdx}" class="diag-suggest-item${active}" data-suggest-code="${esc(item.code)}" data-suggest-name="${esc(item.name)}">
+      return `<button type="button" id="diag-opt-${idx}" role="option" aria-selected="${idx === activeIdx}" class="diag-suggest-item${active}" data-suggest-code="${esc(item.code)}" data-suggest-name="${esc(item.name)}">
         <span class="diag-suggest-main">
           <strong class="diag-suggest-name">${esc(item.name)}</strong>
           <span class="diag-suggest-code num">${esc(item.code)}</span>
@@ -208,8 +216,10 @@ export function renderDiagnoseTabHtml({
           autocapitalize="off"
           spellcheck="false"
           maxlength="24"
-          placeholder="搜股票名称、拼音或代码，如 长电 / cdkj / 600584"
+          placeholder="搜股票名称、拼音或代码"
           value="${esc(codeInput)}"
+          role="combobox"
+          aria-expanded="false"
           aria-autocomplete="list"
           aria-controls="diag-suggest-box"
         />
@@ -221,8 +231,8 @@ export function renderDiagnoseTabHtml({
       </button>
     </form>
     <div class="diag-segmented" role="tablist" aria-label="诊股模型口径">
-      <button type="button" role="tab" aria-selected="${!isMidday}" class="diag-seg-btn${!isMidday ? " is-active" : ""}" data-diag-mode="close">尾盘 5 维 · 门槛 72</button>
-      <button type="button" role="tab" aria-selected="${isMidday}" class="diag-seg-btn${isMidday ? " is-active" : ""}" data-diag-mode="midday">午盘 6 维 · 门槛 76</button>
+      <button type="button" role="tab" aria-selected="${!isMidday}" class="diag-seg-btn${!isMidday ? " is-active" : ""}" data-diag-mode="close">尾盘5维 · 72分</button>
+      <button type="button" role="tab" aria-selected="${isMidday}" class="diag-seg-btn${isMidday ? " is-active" : ""}" data-diag-mode="midday">午盘6维 · 76分</button>
     </div>
     ${
       chipsList.length > 0
@@ -345,7 +355,7 @@ export function renderDiagnoseTabHtml({
       </div>
       ${
         hasSell
-          ? `<div class="diag-missing-banner" style="margin-top:10px;">${esc(hc.sellTriggers.join("；"))}</div>`
+          ? `<div class="diag-missing-banner">${esc(hc.sellTriggers.join("；"))}</div>`
           : `<div class="diag-foot-note">${esc(hc.actionAdvice)}</div>`
       }
     </section>`;
@@ -495,6 +505,18 @@ export function renderDiagnoseTabHtml({
 
   // 7. Key Technicals & Capital Data Card
   const t = r.technicals || {};
+  const ma5 = toFiniteNum(t.ma5);
+  const ma10 = toFiniteNum(t.ma10);
+  const ma20 = toFiniteNum(t.ma20);
+  const high10 = toFiniteNum(t.high10);
+  const volRatio5d = toFiniteNum(t.volRatio5d);
+  const estTr = toFiniteNum(t.estTurnoverRate);
+  const estYi = toFiniteNum(t.estTurnoverYi);
+  const mainFlow = toFiniteNum(t.mainNetInflowYi);
+  const bias5 = toFiniteNum(t.bias5Pct);
+  const atr14 = toFiniteNum(t.atr14Pct);
+  const lhbYi = toFiniteNum(t.lhbNetBuyYi);
+
   const techCard = `<section class="card diag-tech-card">
     <div class="diag-card-head">
       <h3 class="diag-section-title">均线与资金数据</h3>
@@ -502,27 +524,27 @@ export function renderDiagnoseTabHtml({
     <div class="diag-tech-grid num">
       <div class="diag-tech-cell">
         <span class="diag-cell-k">5日 / 10日线</span>
-        <strong class="diag-tech-v">${t.ma5 !== null ? t.ma5.toFixed(2) : "--"} / ${t.ma10 !== null ? t.ma10.toFixed(2) : "--"}</strong>
+        <strong class="diag-tech-v">${ma5 !== null ? ma5.toFixed(2) : "--"} / ${ma10 !== null ? ma10.toFixed(2) : "--"}</strong>
       </div>
       <div class="diag-tech-cell">
         <span class="diag-cell-k">20日线 / 10日高</span>
-        <strong class="diag-tech-v">${t.ma20 !== null ? t.ma20.toFixed(2) : "--"} / ${t.high10 !== null ? t.high10.toFixed(2) : "--"}</strong>
+        <strong class="diag-tech-v">${ma20 !== null ? ma20.toFixed(2) : "--"} / ${high10 !== null ? high10.toFixed(2) : "--"}</strong>
       </div>
       <div class="diag-tech-cell">
         <span class="diag-cell-k">5日量比 / 换手</span>
-        <strong class="diag-tech-v">${t.volRatio5d !== null ? `${t.volRatio5d.toFixed(2)}倍` : "--"} / ${t.estTurnoverRate !== null ? `${t.estTurnoverRate.toFixed(1)}%` : "--"}</strong>
+        <strong class="diag-tech-v">${volRatio5d !== null ? `${volRatio5d.toFixed(2)}倍` : "--"} / ${estTr !== null ? `${estTr.toFixed(1)}%` : "--"}</strong>
       </div>
       <div class="diag-tech-cell">
         <span class="diag-cell-k">折算成交 / 主力</span>
-        <strong class="diag-tech-v">${t.estTurnoverYi !== null ? `${t.estTurnoverYi.toFixed(1)}亿` : "--"} / <span class="${pctClass(t.mainNetInflowYi)}">${t.mainNetInflowYi !== null ? `${t.mainNetInflowYi >= 0 ? "+" : ""}${t.mainNetInflowYi.toFixed(2)}亿` : "--"}</span></strong>
+        <strong class="diag-tech-v">${estYi !== null ? `${estYi.toFixed(1)}亿` : "--"} / <span class="${pctClass(mainFlow)}">${mainFlow !== null ? `${mainFlow >= 0 ? "+" : ""}${mainFlow.toFixed(2)}亿` : "--"}</span></strong>
       </div>
       <div class="diag-tech-cell">
         <span class="diag-cell-k">5日乖离 / ATR14</span>
-        <strong class="diag-tech-v">${t.bias5Pct !== null ? `${t.bias5Pct >= 0 ? "+" : ""}${t.bias5Pct.toFixed(1)}%` : "--"} / ${t.atr14Pct !== null ? `${t.atr14Pct.toFixed(1)}%` : "--"}</strong>
+        <strong class="diag-tech-v">${bias5 !== null ? `${bias5 >= 0 ? "+" : ""}${bias5.toFixed(1)}%` : "--"} / ${atr14 !== null ? `${atr14.toFixed(1)}%` : "--"}</strong>
       </div>
       <div class="diag-tech-cell">
         <span class="diag-cell-k">近5日龙虎榜</span>
-        <strong class="diag-tech-v ${pctClass(t.lhbNetBuyYi)}">${t.lhbNetBuyYi !== null ? `${t.lhbNetBuyYi >= 0 ? "+" : ""}${t.lhbNetBuyYi.toFixed(2)}亿` : "未上榜"}</strong>
+        <strong class="diag-tech-v ${pctClass(lhbYi)}">${lhbYi !== null ? `${lhbYi >= 0 ? "+" : ""}${lhbYi.toFixed(2)}亿` : "未上榜"}</strong>
       </div>
     </div>
     <div class="diag-disclaimer">诊股模型与实盘策略同源，仅供量化学习与复盘研究，不构成任何证券投资建议。</div>

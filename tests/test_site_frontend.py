@@ -910,6 +910,9 @@ def test_diagnose_ui_redesign_and_name_search_autocomplete() -> None:
       {{ code: "600584", name: "长电科技", py: "cdkj", boardLabel: "沪主板", allowed: true }},
       {{ code: "300750", name: "宁德时代", py: "ndsd", boardLabel: "创业板", allowed: false }},
     ], 0, "长电");
+    const suggestLoadingHtml = renderDiagnoseSuggestHtml([], -1, "长电", {{ loadingIndex: true }});
+    const suggestPinyinEmptyHtml = renderDiagnoseSuggestHtml([], -1, "zzzzz", {{ loadingIndex: false }});
+    const suggestCnEmptyHtml = renderDiagnoseSuggestHtml([], -1, "未知新股", {{ loadingIndex: false }});
 
     const baseRes = {{
       code: "600584", name: "长电科技", mode: "close",
@@ -966,22 +969,26 @@ def test_diagnose_ui_redesign_and_name_search_autocomplete() -> None:
       quickChips: [], history: [], indexCount: 5581,
     }});
 
-    console.log(JSON.stringify({{ suggestHtml, mixedHtml, allPassHtml, allFailHtml }}));
+    console.log(JSON.stringify({{ suggestHtml, suggestLoadingHtml, suggestPinyinEmptyHtml, suggestCnEmptyHtml, mixedHtml, allPassHtml, allFailHtml }}));
     """
     proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
     out = json.loads(proc.stdout)
 
-    # 1. Name/pinyin autocomplete dropdown
+    # 1. Name/pinyin autocomplete dropdown (including loading & accurate empty-state copy)
     assert "长电科技" in out["suggestHtml"] and "沪主板" in out["suggestHtml"]
     assert "宁德时代" in out["suggestHtml"] and "创业板" in out["suggestHtml"] and "禁买" in out["suggestHtml"]
-    assert "is-active" in out["suggestHtml"]
+    assert "is-active" in out["suggestHtml"] and 'id="diag-opt-0"' in out["suggestHtml"]
+    assert "正在载入" in out["suggestLoadingHtml"]
+    assert "按回车将尝试实时查询" not in out["suggestPinyinEmptyHtml"]
+    assert "按回车将尝试实时查询" in out["suggestCnEmptyHtml"]
 
-    # 2. Search input supports Chinese names/pinyin (NOT numeric-only), segmented control, single-row quick strip
+    # 2. Search input supports Chinese names/pinyin (NOT numeric-only), segmented control (compact 360px copy), single-row quick strip
     mh = out["mixedHtml"]
     assert 'inputmode="numeric"' not in mh
     assert 'id="diag-suggest-box"' in mh
     assert 'id="btn-diag-clear"' in mh
     assert "diag-segmented" in mh
+    assert "尾盘5维 · 72分" in mh and "午盘6维 · 76分" in mh
     assert "diag-quick-strip" in mh
 
     # 3. SVG circular score ring & 2-row dimension progress bars (zero broken sent-bar-wrap/sent-comp-bar)
@@ -1002,14 +1009,17 @@ def test_diagnose_ui_redesign_and_name_search_autocomplete() -> None:
     # 5. 2x2 price matrix + disclaimer + zero NaN/undefined
     assert "diag-price-grid" in mh
     assert "不构成任何证券投资建议" in mh
-    for k in ("suggestHtml", "mixedHtml", "allPassHtml", "allFailHtml"):
+    for k in ("suggestHtml", "suggestLoadingHtml", "suggestPinyinEmptyHtml", "suggestCnEmptyHtml", "mixedHtml", "allPassHtml", "allFailHtml"):
         assert "NaN" not in out[k] and "undefined" not in out[k]
 
-    # 6. CSS hygiene & app.js IME-safe integration
+    # 6. CSS hygiene & app.js retryable lazy loading + IME-safe Tab-out ARIA integration
     for cls in (".diag-ring-svg", ".diag-dim-item", ".diag-dim-track", ".diag-dim-fill", ".diag-segmented", ".diag-suggest-box", ".diag-passed-details", ".diag-price-grid"):
         assert cls in css, f"Missing CSS class {cls}"
     assert "prefers-reduced-motion" in css
     assert "ensureStocksIndexLoaded" in app_js
+    assert "stocksIndexFailedAt" in app_js
+    assert "aria-expanded" in app_js and "aria-activedescendant" in app_js
+    assert "keyCode !== 229" in app_js
     assert "updateDiagnoseSuggestDropdown" in app_js
     assert "resolveStockQuery" in app_js
 

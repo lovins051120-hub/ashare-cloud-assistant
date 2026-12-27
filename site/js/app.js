@@ -77,6 +77,7 @@ const state = {
   diagnoseAbortCtrl: null,
   stocksIndex: null,
   stocksIndexPromise: null,
+  stocksIndexFailedAt: 0,
   diagnoseSuggestMatches: [],
   diagnoseSuggestIdx: -1,
 };
@@ -1111,26 +1112,42 @@ function getDiagnoseExtraItems() {
   return out;
 }
 
-function ensureStocksIndexLoaded() {
-  if (Array.isArray(state.stocksIndex)) return Promise.resolve(state.stocksIndex);
+function ensureStocksIndexLoaded({ force = false } = {}) {
+  if (Array.isArray(state.stocksIndex) && state.stocksIndex.length > 0) {
+    return Promise.resolve(state.stocksIndex);
+  }
   if (state.stocksIndexPromise) return state.stocksIndexPromise;
-  state.stocksIndexPromise = fetchJson("./data/stocks_index.json")
+  if (!force && state.stocksIndexFailedAt && Date.now() - state.stocksIndexFailedAt < 5000) {
+    return Promise.resolve([]);
+  }
+  state.stocksIndexPromise = fetch("./data/stocks_index.json")
+    .then(res => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    })
     .then(doc => {
-      state.stocksIndex = Array.isArray(doc?.items) ? doc.items : [];
-      // Refresh live dropdown immediately if user is typing in Diagnose input
+      const items = Array.isArray(doc?.items) ? doc.items : [];
+      if (items.length === 0) throw new Error("empty stock index");
+      state.stocksIndex = items;
+      state.stocksIndexFailedAt = 0;
+      if (state.tab === "diagnose") {
+        const metaEl = document.querySelector(".diag-search-card .diag-sub-meta");
+        if (metaEl) metaEl.textContent = `已载入 ${items.length} 只 A 股`;
+        const inp = document.getElementById("diagnose-code-input");
+        if (inp && document.activeElement === inp && inp.value.trim()) {
+          updateDiagnoseSuggestDropdown(inp.value);
+        }
+      }
+      return items;
+    })
+    .catch(() => {
+      // Keep state.stocksIndex = null so transient failures recover cleanly on retry
+      state.stocksIndex = null;
+      state.stocksIndexFailedAt = Date.now();
       const inp = document.getElementById("diagnose-code-input");
       if (state.tab === "diagnose" && inp && document.activeElement === inp && inp.value.trim()) {
         updateDiagnoseSuggestDropdown(inp.value);
-      } else if (state.tab === "diagnose") {
-        const metaEl = document.querySelector(".diag-search-card .diag-sub-meta");
-        if (metaEl && state.stocksIndex.length > 0) {
-          metaEl.textContent = `已载入 ${state.stocksIndex.length} 只 A 股`;
-        }
       }
-      return state.stocksIndex;
-    })
-    .catch(() => {
-      state.stocksIndex = [];
       return [];
     })
     .finally(() => {
@@ -1147,14 +1164,20 @@ function closeDiagnoseSuggestDropdown() {
     box.hidden = true;
     box.innerHTML = "";
   }
+  const inp = document.getElementById("diagnose-code-input");
+  if (inp) {
+    inp.setAttribute("aria-expanded", "false");
+    inp.removeAttribute("aria-activedescendant");
+  }
 }
 
-function updateDiagnoseSuggestDropdown(rawValue, { keepIndex = false } = {}) {
+function updateDiagnoseSuggestDropdown(rawValue, { keepIndex = false, scrollActive = false } = {}) {
   const q = String(rawValue || "").trim();
   const clearBtn = document.getElementById("btn-diag-clear");
   if (clearBtn) clearBtn.hidden = !q;
 
   const box = document.getElementById("diag-suggest-box");
+  const inp = document.getElementById("diagnose-code-input");
   if (!box) return;
   if (!q) {
     closeDiagnoseSuggestDropdown();
@@ -1163,6 +1186,7 @@ function updateDiagnoseSuggestDropdown(rawValue, { keepIndex = false } = {}) {
   if (!Array.isArray(state.stocksIndex)) {
     ensureStocksIndexLoaded();
   }
+  const loadingIndex = !Array.isArray(state.stocksIndex) && Boolean(state.stocksIndexPromise);
   const matches = searchStockIndex(q, state.stocksIndex || [], {
     extraItems: getDiagnoseExtraItems(),
     limit: 8,
@@ -1171,8 +1195,22 @@ function updateDiagnoseSuggestDropdown(rawValue, { keepIndex = false } = {}) {
   if (!keepIndex || state.diagnoseSuggestIdx >= matches.length) {
     state.diagnoseSuggestIdx = matches.length > 0 ? 0 : -1;
   }
-  box.innerHTML = renderDiagnoseSuggestHtml(matches, state.diagnoseSuggestIdx, q);
+  box.innerHTML = renderDiagnoseSuggestHtml(matches, state.diagnoseSuggestIdx, q, { loadingIndex });
   box.hidden = false;
+  if (inp) {
+    inp.setAttribute("aria-expanded", "true");
+    if (state.diagnoseSuggestIdx >= 0 && matches[state.diagnoseSuggestIdx]) {
+      inp.setAttribute("aria-activedescendant", `diag-opt-${state.diagnoseSuggestIdx}`);
+    } else {
+      inp.removeAttribute("aria-activedescendant");
+    }
+  }
+  if (scrollActive && state.diagnoseSuggestIdx >= 0) {
+    const activeEl = document.getElementById(`diag-opt-${state.diagnoseSuggestIdx}`);
+    if (activeEl && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }
 }
 
 async function runStockDiagnosis(rawQuery, { mode = null, displayLabel = "" } = {}) {
@@ -1205,7 +1243,7 @@ async function runStockDiagnosis(rawQuery, { mode = null, displayLabel = "" } = 
   let cleanCode = normalizeStockCodeInput(trimmed);
   if (!cleanCode && !Array.isArray(state.stocksIndex)) {
     renderAll();
-    await ensureStocksIndexLoaded();
+    await ensureStocksIndexLoaded({ force: true });
     if (reqSeq !== state.diagnoseReqSeq) return;
   }
 
@@ -1779,10 +1817,14 @@ function wireEvents() {
 
   document.body.addEventListener("focusin", e => {
     if (e.target && e.target.id === "diagnose-code-input") {
-      ensureStocksIndexLoaded();
+      ensureStocksIndexLoaded({ force: true });
       if (String(e.target.value || "").trim()) {
         updateDiagnoseSuggestDropdown(e.target.value);
       }
+      return;
+    }
+    if (state.tab === "diagnose" && !e.target?.closest?.(".diag-search-wrap")) {
+      closeDiagnoseSuggestDropdown();
     }
   });
 
@@ -1799,12 +1841,12 @@ function wireEvents() {
     if (e.key === "ArrowDown") {
       e.preventDefault();
       state.diagnoseSuggestIdx = (state.diagnoseSuggestIdx + 1) % matches.length;
-      updateDiagnoseSuggestDropdown(e.target.value, { keepIndex: true });
+      updateDiagnoseSuggestDropdown(e.target.value, { keepIndex: true, scrollActive: true });
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       state.diagnoseSuggestIdx = (state.diagnoseSuggestIdx - 1 + matches.length) % matches.length;
-      updateDiagnoseSuggestDropdown(e.target.value, { keepIndex: true });
-    } else if (e.key === "Enter" && !e.isComposing && state.diagnoseSuggestIdx >= 0 && matches[state.diagnoseSuggestIdx]) {
+      updateDiagnoseSuggestDropdown(e.target.value, { keepIndex: true, scrollActive: true });
+    } else if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229 && state.diagnoseSuggestIdx >= 0 && matches[state.diagnoseSuggestIdx]) {
       e.preventDefault();
       const picked = matches[state.diagnoseSuggestIdx];
       runStockDiagnosis(picked.code, { displayLabel: picked.name });
@@ -2398,13 +2440,8 @@ if ("serviceWorker" in navigator) {
 
 applyTheme();
 wireEvents();
-loadAllData({ markSeen: true })
-  .then(() => {
-    // Background warm-load of compact A-share stock index for instant Diagnose autocomplete
-    ensureStocksIndexLoaded();
-  })
-  .catch(err => {
-    document.getElementById("main-content").innerHTML = `<div class="card"><div class="card-title up">数据加载失败</div><div class="signal-foot">${esc(err.message)}</div></div>`;
-  });
+loadAllData({ markSeen: true }).catch(err => {
+  document.getElementById("main-content").innerHTML = `<div class="card"><div class="card-title up">数据加载失败</div><div class="signal-foot">${esc(err.message)}</div></div>`;
+});
 setInterval(pollForUpdates, 90000);
 setInterval(updateTopbarMetaText, 30000);
