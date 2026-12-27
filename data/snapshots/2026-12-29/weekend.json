@@ -1,0 +1,178 @@
+{
+  "meta": {
+    "slot": "weekend",
+    "target_trade_date": "2026-12-29",
+    "run_time_bj": "2026-12-28 01:36:36",
+    "data_time": "2026-12-28 01:36:36",
+    "delayed": false,
+    "degraded_notes": [],
+    "verification_status": {
+      "verified": false,
+      "tag": "【未验证】",
+      "earliest_date": "2026-12-25",
+      "span_days": 4,
+      "snapshot_days": 1
+    }
+  },
+  "market_summary": {
+    "indices": {},
+    "breadth": {},
+    "avg_20d_turnover_yuan": 0.0,
+    "zt_count": null,
+    "dt_count": null,
+    "zb_count": null,
+    "zt_codes": []
+  },
+  "sentiment": {},
+  "market_regime": {},
+  "top_boards": [],
+  "candidates": [],
+  "decision_gates": {},
+  "etf_panel": {
+    "ok": false,
+    "items": []
+  },
+  "top_news": [
+    {
+      "title": "下周资本市场大事提醒",
+      "summary": "【下周资本市场大事提醒】1、国家统计局将于12月31日公布12月制造业PMI。2、商务部、海关总署公告2026年第63号，公布对部分腿式机器人相关物项实施出口管制的决定。公告自2026年12月29日起正式实施。3、财政部、海关总署、税务总局联合发布的《关于调整消费税征收环节等有关事项的公告》自2027年1月1日起正式实施。",
+      "time_bj": "2026-12-27 21:25:21",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": -56,
+      "direction": "bearish",
+      "direction_label": "利空",
+      "impact_level": "强",
+      "scope": "大盘宏观",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "出口管制"
+      ],
+      "analysis_note": "命中出口管制风险，压制市场风险偏好，重点施压大金融，早盘防低开分歧，先管住手。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 4.2,
+      "rank_score": 82.4
+    },
+    {
+      "title": "前11个月全国规模以上工业企业利润同比增长14.8%",
+      "summary": "【前11个月全国规模以上工业企业利润同比增长14.8%】12月27日，国家统计局发布数据显示，前11个月，全国工业生产平稳，新动能加快成长壮大，规模以上工业企业利润同比增长14.8%。11月份，全国规模以上工业企业利润同比增长4.9%。",
+      "time_bj": "2026-12-28 01:23:20",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 47,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [
+        "利润增长",
+        "同比增长"
+      ],
+      "analysis_note": "命中利润增长、同比增长信号，偏暖提振大盘风险偏好，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.2,
+      "rank_score": 72.05
+    },
+    {
+      "title": "有色金属2027年投资展望：紧缩尾声渐近 供给端重掌定价权",
+      "summary": "【有色金属2027年投资展望：紧缩尾声渐近 供给端重掌定价权】2026年的有色金属，是“过山车”的一年。黄金先涨后跌，铜在供应扰动与关税预期中冲高回落，铝在中东冲突与印尼扩产之间反复摇摆。多家机构在2027年展望：当加息周期走向尾声，被压制的定价权正回到供给端——黄金靠央行，铜靠矿山，铝靠低库存。",
+      "time_bj": "2026-12-28 00:49:20",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": -28,
+      "direction": "bearish",
+      "direction_label": "利空",
+      "impact_level": "强",
+      "scope": "大盘宏观",
+      "affected_sectors": [
+        "稀土有色"
+      ],
+      "matched_signals": [
+        "产业扩产",
+        "加息紧缩"
+      ],
+      "analysis_note": "命中加息紧缩风险，压制市场风险偏好，重点施压稀土有色，早盘防低开分歧，先管住手。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.8,
+      "rank_score": 50.2
+    },
+    {
+      "title": "两家A股公司 同日披露国家电网大单！",
+      "summary": "【两家A股公司 同日披露国家电网大单！】12月27日，平高电气、长高电气同日披露中标公告。平高电气及子公司等在国家电网相关招标中合计中标约9.84亿元，占2025年营收7.86%；长高电气四家全资子公司合计中标2.71亿元，占2025年营收16.26%。",
+      "time_bj": "2026-12-27 23:15:53",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 21,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大消费",
+        "电力能源"
+      ],
+      "matched_signals": [
+        "中标订单"
+      ],
+      "analysis_note": "触发中标订单催化，利多大消费、电力能源方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 2.3,
+      "rank_score": 42.15
+    },
+    {
+      "title": "规则收紧、整合加速、技术落地 2026年汽车产业进入规则与效率重建期",
+      "summary": "【规则收紧、整合加速、技术落地 2026年汽车产业进入规则与效率重建期】2026年，中国汽车产业在增长与调整交织中走到规则重建的节点。海南明确2030年禁售燃油车时间表、隐藏式门把手被写入强制国标、L3级自动驾驶进入限定路段试点、前11个月汽车出口首次突破千万辆……一系列标志性事件表明，行业正在告别以规模为单一尺度的扩张周期，进入以规则、效率和结构为关键的深度调整期。",
+      "time_bj": "2026-12-28 00:21:43",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": -22,
+      "direction": "bearish",
+      "direction_label": "利空",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "汽车智驾"
+      ],
+      "matched_signals": [
+        "监管/资金收紧",
+        "关键突破"
+      ],
+      "analysis_note": "出现监管/资金收紧扰动，利空汽车智驾方向，短期回避该板块弱势补跌股。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 1.2,
+      "rank_score": 35.3
+    },
+    {
+      "title": "比亚迪7.8亿港元追投地平线！承诺交易后一年内不出售认购股份",
+      "summary": "【比亚迪7.8亿港元追投地平线！承诺交易后一年内不出售认购股份】地平线公告称，地平线与比亚迪签署全方位战略合作协议。同时，比亚迪将进一步增持地平线股份。",
+      "time_bj": "2026-12-27 23:46:40",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 22,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "汽车智驾"
+      ],
+      "matched_signals": [
+        "资金增持"
+      ],
+      "analysis_note": "触发资金增持催化，利多汽车智驾方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 1.8,
+      "rank_score": 35.3
+    }
+  ],
+  "hot_list_hash": ""
+}
