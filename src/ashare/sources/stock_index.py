@@ -13,9 +13,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from ashare.sources.http_client import create_session, fetch_json
+from ashare.sources.http_client import create_session, fetch_json, fetch_text
 
 DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+EM_FUND_SEARCH_URL = "https://fund.eastmoney.com/js/fundcode_search.js"
 BJ_TZ = timezone(timedelta(hours=8))
 
 # Exact GB2312 Level-1 Chinese character pinyin initial start boundaries (0xB0A1 .. 0xD7F9)
@@ -420,6 +421,8 @@ _CHAR_OVERRIDES: dict[str, str] = {
 }
 
 _VALID_A_CODE_RE = re.compile(r"^(?:60\d{4}|00\d{4}|30\d{4}|68\d{4}|8\d{5}|4\d{5}|92\d{4})$")
+_VALID_ETF_CODE_RE = re.compile(r"^(?:15[89]|51[0-35-8]|52\d|53\d|55\d|56\d|58[189])\d{3}$")
+_FUNDCODE_SEARCH_RE = re.compile(r"var\s+r\s*=\s*(\[.*\])\s*;?", re.DOTALL)
 
 
 def normalize_stock_name(raw: Any) -> str:
@@ -477,17 +480,61 @@ def is_valid_a_share_code(code: Any) -> bool:
     return bool(_VALID_A_CODE_RE.match(str(code or "").strip()))
 
 
+def is_etf_code(code: Any) -> bool:
+    """Return True for Shanghai/Shenzhen listed on-exchange ETF 6-digit codes (excludes 519 OTC & 50/16 LOF)."""
+    return bool(_VALID_ETF_CODE_RE.match(str(code or "").strip()))
+
+
+def is_valid_market_code(code: Any) -> bool:
+    """Return True for either an A-share stock code or an on-exchange ETF code."""
+    return is_valid_a_share_code(code) or is_etf_code(code)
+
+
+def parse_em_fundcode_search_js(raw_text: str) -> list[dict[str, str]]:
+    """Parse Eastmoney fundcode_search.js and keep only listed on-exchange ETFs (excluding OTC/feeder funds)."""
+    m = _FUNDCODE_SEARCH_RE.search(str(raw_text or ""))
+    if not m:
+        raise ValueError("fundcode_search.js format unrecognized")
+    parsed = json.loads(m.group(1))
+    if not isinstance(parsed, list):
+        raise ValueError("fundcode_search.js payload is not a list")
+    out: list[dict[str, str]] = []
+    for row in parsed:
+        if not isinstance(row, list) or len(row) < 3:
+            continue
+        code = str(row[0] or "").strip()
+        if not is_etf_code(code):
+            continue
+        name = normalize_stock_name(row[2] or "")
+        if not name or "ETF" not in name.upper() or "联接" in name:
+            continue
+        out.append({"SECURITY_CODE": code, "SECURITY_NAME_ABBR": name})
+    return out
+
+
+def fetch_all_etf_index(session: Any | None = None) -> list[dict[str, str]]:
+    """Fetch full Shanghai/Shenzhen listed on-exchange ETF directory from Eastmoney."""
+    res = fetch_text(
+        EM_FUND_SEARCH_URL,
+        session=session,
+        timeout=15.0,
+        retries=2,
+        encoding="utf-8",
+    )
+    return parse_em_fundcode_search_js(res.text)
+
+
 def build_stocks_index_payload(
     rows: Iterable[Mapping[str, Any]],
     *,
     updated_at_bj: str = "",
 ) -> dict[str, Any]:
-    """Build compact deduplicated & sorted stock search index payload."""
+    """Build compact deduplicated & sorted stock + ETF search index payload."""
     ts = updated_at_bj or datetime.now(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S")
     by_code: dict[str, tuple[str, str]] = {}
     for row in rows:
         code = str(row.get("SECURITY_CODE") or row.get("code") or "").strip()
-        if not is_valid_a_share_code(code):
+        if not is_valid_market_code(code):
             continue
         name = normalize_stock_name(row.get("SECURITY_NAME_ABBR") or row.get("name") or "")
         if not name:
@@ -496,10 +543,14 @@ def build_stocks_index_payload(
             by_code[code] = (name, to_pinyin_initials(name))
 
     items = [[code, name, py] for code, (name, py) in sorted(by_code.items())]
+    etf_count = sum(1 for row in items if is_etf_code(row[0]))
+    stock_count = len(items) - etf_count
     return {
         "schema_version": 1,
         "updated_at_bj": ts,
         "count": len(items),
+        "stock_count": stock_count,
+        "etf_count": etf_count,
         "items": items,
     }
 
@@ -510,17 +561,21 @@ def validate_stocks_index_payload(
     existing_path: Path | None = None,
     min_shsz: int = 4500,
     min_bse: int = 250,
+    min_etf: int = 800,
     max_shrink_ratio: float = 0.10,
 ) -> tuple[bool, str]:
-    """Validate per-market coverage and anti-shrinkage guard before overwriting stocks_index.json."""
+    """Validate per-market stock & ETF coverage and anti-shrinkage guard before overwriting stocks_index.json."""
     items = payload.get("items") or []
     total = len(items)
     shsz = sum(1 for row in items if isinstance(row, list) and row and str(row[0]).startswith(("60", "00", "30", "68")))
     bse = sum(1 for row in items if isinstance(row, list) and row and str(row[0]).startswith(("4", "8", "92")))
+    etf = sum(1 for row in items if isinstance(row, list) and row and is_etf_code(row[0]))
     if shsz < min_shsz:
         return False, f"沪深A股数量偏少（{shsz} < {min_shsz}）"
     if bse < min_bse:
         return False, f"北交所A股数量偏少（{bse} < {min_bse}）"
+    if etf < min_etf:
+        return False, f"场内ETF数量偏少（{etf} < {min_etf}）"
     if existing_path is not None and existing_path.exists():
         try:
             prev = json.loads(existing_path.read_text(encoding="utf-8"))
@@ -533,7 +588,7 @@ def validate_stocks_index_payload(
 
 
 def fetch_all_a_stock_index(updated_at_bj: str = "") -> dict[str, Any]:
-    """Fetch active SH/SZ/BJ A-share stock directory from Eastmoney datacenter-web."""
+    """Fetch active SH/SZ/BJ A-share stocks + listed SH/SZ ETFs from Eastmoney."""
     all_rows: list[dict[str, Any]] = []
     shsz_names: set[str] = set()
     with create_session() as sess:
@@ -600,6 +655,10 @@ def fetch_all_a_stock_index(updated_at_bj: str = "") -> dict[str, Any]:
             if bse_page >= total_pages:
                 break
             bse_page += 1
+
+        # 3. Listed SH/SZ on-exchange ETFs (51/52/53/55/56/58/158/159)
+        etf_rows = fetch_all_etf_index(session=sess)
+        all_rows.extend(etf_rows)
 
     return build_stocks_index_payload(all_rows, updated_at_bj=updated_at_bj)
 

@@ -34,7 +34,10 @@ def main() -> int:
         return 2
     out_path = write_stocks_index_file(args.output, payload)
     size_kb = out_path.stat().st_size / 1024.0
-    print(f"OK: wrote {payload['count']} A-share stocks to {out_path} ({size_kb:.1f} KB)")
+    print(
+        f"OK: wrote {payload['count']} entries ({payload.get('stock_count', 0)} stocks + "
+        f"{payload.get('etf_count', 0)} ETFs) to {out_path} ({size_kb:.1f} KB)"
+    )
     return 0
 
 
