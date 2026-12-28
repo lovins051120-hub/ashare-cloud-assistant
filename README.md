@@ -35,7 +35,10 @@
 
 1. **确保仓库为公开（Public）**：在 GitHub 仓库 **Settings → General → Danger Zone → Change repository visibility** 设为 `Public`（免费账号开启 GitHub Pages 与无限 Actions 分钟数的必要条件）。
 2. **开启 GitHub Pages**：进入 **Settings → Pages → Build and deployment**，将 **Source** 选为 **`GitHub Actions`**。
-3. **首次触发**：进入 **Actions → A股开源看盘选股调度与手机端发布 → Run workflow**，点运行后约 1 分钟即可通过 `https://<你的用户名>.github.io/<仓库名>/` 打开手机页面。
+3. **首次触发**：进入 **Actions → A股开源看盘选股调度与手机端发布 → Run workflow**（默认 `slot: auto` 会按当前北京时间自动匹配最合适时段），点运行后约 1 分钟即可通过 `https://<你的用户名>.github.io/<仓库名>/` 打开手机页面。
+
+### 解决 GitHub Actions 自带 Cron 延迟（推荐 0 元精准定时）
+GitHub Actions 免费 `on: schedule` 队列在高负载时可能迟到数小时甚至漏单。仓库已内置零密钥的 **Cloudflare Workers 单 Cron 外部调度器**（[cloudflare/scheduler-worker/](cloudflare/scheduler-worker/)，仅占 1/5 条免费额度），并附 `cron-job.org` 备选配置，3 分钟即可实现北京时间秒级准点刷新，详见：[外部精准定时配置指南](docs/external_scheduler.md)。
 
 ### 国内手机免 VPN 稳定访问（可选免费加速）
 GitHub Pages 原生 `*.github.io` 在部分国内移动网络下偶有访问波动。如需更稳定的免 VPN 秒开体验，可接入免费 Cloudflare CDN：

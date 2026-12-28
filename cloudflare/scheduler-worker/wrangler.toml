@@ -1,0 +1,14 @@
+name = "ashare-cloud-scheduler"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[triggers]
+# 仅占 1 条 Cron 额度（Cloudflare Workers 免费版全账号上限 5 条；每天 288 次触发，远低于 10 万次/天免费额度）
+crons = ["*/5 * * * *"]
+
+[vars]
+# 公开非敏感仓库坐标（开源 Fork 用户可在此改为自己的 GitHub 用户名与仓库名）
+# 严禁把 GITHUB_TOKEN 写进本文件！请通过 `npx wrangler secret put GITHUB_TOKEN` 或 Cloudflare 网页端加密 Secret 注入
+GITHUB_OWNER = "lovins051120-hub"
+GITHUB_REPO = "ashare-cloud-assistant"
+GITHUB_REF = "main"
