@@ -18,6 +18,7 @@ venv/
 # Local logs, probe outputs & caches
 *.log
 data/backtest_cache/
+data/backtest_research/
 data/probe_last.json
 data/phase0_gate_report.json
 .DS_Store

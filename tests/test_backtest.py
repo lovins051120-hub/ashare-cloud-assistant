@@ -538,13 +538,14 @@ def test_monthly_shard_full_month_bars_carry_over_closed_ld_and_incremental(tmp_
     with pytest.raises(ValueError, match="max_hold_trading_days"):
         run_pack_backtest_simulation(bounded_pack, start_date=start_d, end_date=end_d, initial_capital=20000.0, max_hold_trading_days=15)
 
-    # Prune keep_months=2 deletes oldest 2026-06.json on disk & updates index.start_date
+    # Prune keep_months=2 omits oldest 2026-06 & writes immutable v/<build_id>/2026-07.json & 2026-08.json
     write_monthly_shards(tmp_path, index, shards, keep_months=2)
-    assert not (tmp_path / "2026-06.json").exists()
-    assert (tmp_path / "2026-07.json").exists()
-    assert (tmp_path / "2026-08.json").exists()
     pruned_idx = json.loads((tmp_path / "index.json").read_text(encoding="utf-8"))
     assert [m["ym"] for m in pruned_idx["months"]] == ["2026-07", "2026-08"]
+    bid = pruned_idx["build_id"]
+    assert not (tmp_path / "v" / bid / "2026-06.json").exists()
+    assert (tmp_path / "v" / bid / "2026-07.json").exists()
+    assert (tmp_path / "v" / bid / "2026-08.json").exists()
     assert pruned_idx["start_date"] == july_days[0]
 
     # Incremental update test: preserve frozen 2026-07 version when refreshing only 2026-08, and holiday no-op check

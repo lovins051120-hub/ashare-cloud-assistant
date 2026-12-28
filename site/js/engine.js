@@ -2742,8 +2742,8 @@ export function replayMissedEodDays(account, historyDays, options = {}) {
       };
     }
     const eodBatch = String(dayDoc.eod_settlement.batch_id || "");
-    const minBatch = String(dayDoc.minute_batch_id || "");
-    if (eodBatch && minBatch && eodBatch !== minBatch) {
+    const minBatch = dayDoc.minute_batch_id === undefined ? null : String(dayDoc.minute_batch_id);
+    if (eodBatch && minBatch !== null && eodBatch !== minBatch) {
       return {
         account: curr,
         settledDates,

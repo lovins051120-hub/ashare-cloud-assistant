@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "generated_at_bj": "2026-12-29 01:50:28",
+  "daily_scope": {
+    "label": "full_main_board_daily",
+    "description": "沪深主板全量日线、除权除息与风险警示底层",
+    "dates": [
+      "2026-12-25",
+      "2026-12-28"
+    ],
+    "dates_count": 2,
+    "total_codes": 8
+  },
+  "minute_scope": {
+    "label": "tracked_scope_only",
+    "description": "仅覆盖已归档追踪池(Stage-1前20/公开前15/持仓/挂单/近期追踪)，非全主板分钟完备",
+    "dates": [],
+    "tracked_codes_by_date": {},
+    "complete_pairs_count": 0
+  },
+  "entries": {
+    "2026-12-25": {},
+    "2026-12-28": {
+      "001309": {
+        "has_daily": true,
+        "has_m1": false,
+        "has_corporate_actions": false,
+        "has_risk_status": false
+      },
+      "002460": {
+        "has_daily": true,
+        "has_m1": false,
+        "has_corporate_actions": false,
+        "has_risk_status": false
+      },
+      "600176": {
+        "has_daily": true,
+        "has_m1": false,
+        "has_corporate_actions": false,
+        "has_risk_status": false
+      },
+      "600293": {
+        "has_daily": true,
+        "has_m1": false,
+        "has_corporate_actions": false,
+        "has_risk_status": false
+      },
+      "603026": {
+        "has_daily": true,
+        "has_m1": false,
+        "has_corporate_actions": false,
+        "has_risk_status": false
+      },
+      "603601": {
+        "has_daily": true,
+        "has_m1": false,
+        "has_corporate_actions": false,
+        "has_risk_status": false
+      },
+      "603906": {
+        "has_daily": true,
+        "has_m1": false,
+        "has_corporate_actions": false,
+        "has_risk_status": false
+      },
+      "605318": {
+        "has_daily": true,
+        "has_m1": false,
+        "has_corporate_actions": false,
+        "has_risk_status": false
+      }
+    }
+  }
+}

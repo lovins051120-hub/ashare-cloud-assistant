@@ -746,12 +746,15 @@ def test_weekly_backtest_pack_workflow_contract() -> None:
     checkout_step = next(s for s in pub_steps if str(s.get("uses", "")).startswith("actions/checkout@"))
     assert checkout_step["with"]["fetch-depth"] == 0
 
-    rm_idx = next(i for i, s in enumerate(pub_steps) if "rm -rf site/data/backtest" in str(s.get("run", "")))
+    # Must NOT blindly rm -rf site/data/backtest; instead download staged -> parent-version CAS swap -> git push -> Pages deploy!
+    assert "rm -rf site/data/backtest" not in text
+    assert "concurrency" in doc
     dl_idx = next(i for i, s in enumerate(pub_steps) if str(s.get("uses", "")).startswith("actions/download-artifact@"))
+    cas_idx = next(i for i, s in enumerate(pub_steps) if "EXPECTED_PARENT" in json.dumps(s, ensure_ascii=False))
     push_idx = next(i for i, s in enumerate(pub_steps) if "git_commit_and_push" in str(s.get("run", "")))
     up_idx = next(i for i, s in enumerate(pub_steps) if str(s.get("uses", "")).startswith("actions/upload-pages-artifact@"))
     dep_idx = next(i for i, s in enumerate(pub_steps) if str(s.get("uses", "")).startswith("actions/deploy-pages@"))
-    assert rm_idx < dl_idx < push_idx < up_idx < dep_idx
+    assert dl_idx < cas_idx < push_idx < up_idx < dep_idx
 
     for forbidden in ("MAIL_FROM", "MAIL_CODE", "MAIL_TO", "INITIAL_CAPITAL", "6400", "CRON_TZ", "@qq.com"):
         assert forbidden not in text

@@ -171,7 +171,7 @@ def test_midday_quant_ui_controls_microstructure_and_sw_v4() -> None:
     assert "enableMiddayTrading" in app_js
     assert "午盘买入建议" in app_js
     assert "micro_tag" in app_js or "microstructure" in app_js
-    assert "ashare-pwa-shell-v17" in sw_js
+    assert "ashare-pwa-shell-v18" in sw_js
     assert "./js/diagnose.js" in sw_js and "./js/diagnose_view.js" in sw_js
     assert "url.origin !== self.location.origin" in sw_js
 
@@ -219,8 +219,8 @@ def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
 
     # Verify sw.js v9 + independent BACKTEST_CACHE v2 + route priority before generic /data/ + old ?v= cleanup
     sw_js = (SITE_DIR / "sw.js").read_text(encoding="utf-8")
-    assert "ashare-pwa-shell-v17" in sw_js
-    assert "ashare-backtest-pack-v2" in sw_js
+    assert "ashare-pwa-shell-v18" in sw_js
+    assert "ashare-backtest-pack-v3" in sw_js
     assert sw_js.index("/data/backtest/") < sw_js.index('url.pathname.includes("/data/")')
     assert "./js/backtest.js" in sw_js and "./js/backtest_view.js" in sw_js
 
@@ -277,9 +277,9 @@ def test_task6_expandable_params_pill_drawdown_mode_badges_and_live_views() -> N
     assert ".bt-advanced[open]" in css
 
     # 2. SW cache v9 / v2 synced with app.js cache eviction
-    assert 'SHELL_CACHE = "ashare-pwa-shell-v17"' in sw_js
-    assert 'BACKTEST_CACHE = "ashare-backtest-pack-v2"' in sw_js
-    assert '"ashare-backtest-pack-v2"' in app_js
+    assert 'SHELL_CACHE = "ashare-pwa-shell-v18"' in sw_js
+    assert 'BACKTEST_CACHE = "ashare-backtest-pack-v3"' in sw_js
+    assert '"ashare-backtest-pack-v3"' in app_js
     assert '"ashare-backtest-pack-v1"' not in app_js
 
     # 3. Render backtest view with cooldown result + RISK_PAUSE / RISK_RESUME / breakeven / trailing badges
@@ -1241,7 +1241,7 @@ def test_today_boards_seamless_bottom_toggle_and_sw_v17() -> None:
     # Wiring & CSS cleanup & SW v17
     assert "todayShowAllBoards" in app_js and "btn-today-toggle-boards" in app_js
     assert ".boards-more-details" not in css and ".boards-more-summary" not in css
-    assert 'SHELL_CACHE = "ashare-pwa-shell-v17"' in sw_js
+    assert 'SHELL_CACHE = "ashare-pwa-shell-v18"' in sw_js
 
 
 

@@ -21,6 +21,11 @@ from typing import Any, Mapping
 from requests.adapters import HTTPAdapter
 
 from ashare.backtest.engine import DEFAULT_CACHE_DIR, BacktestDataset
+from ashare.backtest.risk_status import (
+    BUY_RISK_WARNING,
+    fetch_cninfo_risk_warning_events,
+    resolve_daily_risk_states,
+)
 from ashare.calendar import TradingCalendar
 from ashare.sources.http_client import HttpFetchError, create_session, fetch_json
 from ashare.sources.market import is_main_board_stock, round_half_up, stock_to_tx_code
@@ -652,6 +657,7 @@ class HttpBacktestDataLoader:
         max_stocks: int | None = None,
         extra_codes: set[str] | None = None,
         verify_with_sohu: bool = True,
+        fetch_cninfo_events: bool = True,
     ) -> BacktestDataset:
         """Fetch complete SH+SZ historical dataset over pure HTTP with 0% missing rate & Sohu verification gate."""
         fetch_start = (date.fromisoformat(start_date) - timedelta(days=130)).isoformat()
@@ -724,26 +730,62 @@ class HttpBacktestDataLoader:
                     f"拉取未复权日线存在缺失 ({len(failed_codes)}/{len(all_codes)}): {failed_codes[:8]}，按红线中止"
                 )
 
-            # 4. Reconstruct canonical raw_bars, exact multiplicative hfq_bars (Main Board), dividends & stock_names
+            # 3.5 Fetch market-wide CNINFO 3-flag risk-warning announcements (degrades cleanly to RISK_UNKNOWN on currently-ST stocks if unreachable)
+            cninfo_events_by_code: dict[str, list[dict[str, Any]]] = {}
+            if fetch_cninfo_events:
+                try:
+                    cninfo_cache = self.cache_dir / f"cninfo_risk_events_{start_date}_{end_date}.json"
+                    cninfo_events_by_code = fetch_cninfo_risk_warning_events(
+                        sess,
+                        start_date=start_date,
+                        end_date=end_date,
+                        cal=cal,
+                        cache_path=cninfo_cache,
+                    )
+                except Exception:  # noqa: BLE001 - non-fatal; resolve_daily_risk_states marks unknown instead of backfilling 5% ST!
+                    cninfo_events_by_code = {}
+
+            # 4. Reconstruct canonical raw_bars, 3-flag decoupled risk states, exact multiplicative hfq_bars (Main Board), dividends & stock_names
             raw_bars: dict[str, dict[str, dict[str, Any]]] = {}
             hfq_bars: dict[str, dict[str, dict[str, Any]]] = {}
             dividends: dict[str, list[dict[str, Any]]] = {}
             stock_names: dict[str, str] = {}
+            delist_dates: dict[str, str] = {}
 
             for c6 in all_codes:
                 meta = universe[c6]
                 name = str(meta.get("name") or c6)
                 stock_names[c6] = name
                 delist_d = str(meta.get("delist_date") or "")
-                is_st_now = ("ST" in name.upper()) or ("退" in name) or bool(delist_d)
+                if delist_d:
+                    delist_dates[c6] = delist_d
                 tx_raw = raw_rows_by_code.get(c6) or []
                 rmap, divs = reconstruct_raw_bars_and_dividends(
                     c6,
                     tx_raw,
                     trading_days=trading_days,
-                    is_currently_st_or_delisted=is_st_now,
+                    is_currently_st_or_delisted=False,  # Decoupled 3-flag state machine replaces blind 13-month backfill!
                     delist_date=delist_d,
                 )
+                if rmap:
+                    risk_states = resolve_daily_risk_states(
+                        c6,
+                        sorted(rmap.keys()),
+                        events=cninfo_events_by_code.get(c6) or [],
+                        current_name=name,
+                        delist_date=delist_d,
+                        daily_bars=rmap,
+                    )
+                    for rd, bar_d in rmap.items():
+                        rs = risk_states.get(rd)
+                        if rs is not None:
+                            bar_d["delist_risk_warning"] = rs["delist_risk_warning"]
+                            bar_d["other_risk_warning"] = rs["other_risk_warning"]
+                            bar_d["delisting_period"] = rs["delisting_period"]
+                            bar_d["buy_risk_flag"] = rs["buy_risk_flag"]
+                            bar_d["price_limit_flag"] = rs["price_limit_flag"]
+                            bar_d["bar_flags_mask"] = rs["bar_flags_mask"]
+                            bar_d["isST"] = 1 if rs["buy_risk_flag"] == BUY_RISK_WARNING else 0
                 raw_bars[c6] = rmap
                 if divs:
                     dividends[c6] = divs
@@ -778,4 +820,5 @@ class HttpBacktestDataLoader:
             dividends=dividends,
             benchmarks=benchmarks,
             stock_names=stock_names,
+            delist_dates=delist_dates,
         )

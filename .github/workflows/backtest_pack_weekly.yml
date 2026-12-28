@@ -8,20 +8,29 @@ on:
   workflow_dispatch:
     inputs:
       incremental:
-        description: "增量模式（true=仅重算活跃月份，false=重建近1年全部分片）"
+        description: "增量模式（true=仅重算活跃月份，false=全量13个月原子重建）"
         required: false
         default: true
         type: boolean
+      force_rebuild_end:
+        description: "强制重算末端活跃月份（即使目标交易日<=已发布截止日）"
+        required: false
+        default: false
+        type: boolean
       dry_run:
-        description: "演练模式（拉数并自检，不写盘、不提交、不部署 Pages）"
+        description: "演练模式（拉数并跑门禁，不写盘、不提交、不部署 Pages）"
         required: false
         default: false
         type: boolean
       date:
-        description: "可选：指定截止日期 YYYY-MM-DD（留空按最近交易日）"
+        description: "可选：指定截止日期 YYYY-MM-DD（不可绕过质量门禁）"
         required: false
         default: ""
         type: string
+
+concurrency:
+  group: ashare-backtest-pack-pipeline
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -30,12 +39,14 @@ permissions:
 
 jobs:
   build:
-    name: 无锁拉数、按月打包与精度自检
+    name: 拉数、三标志风控、不可变打包与全日期门禁
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
       changed: ${{ steps.build_shards.outputs.changed }}
       end_date: ${{ steps.build_shards.outputs.end_date }}
+      build_id: ${{ steps.build_shards.outputs.build_id }}
+      parent_build_id: ${{ steps.build_shards.outputs.parent_build_id }}
     steps:
       - name: 拉取仓库代码
         uses: actions/checkout@v4
@@ -49,7 +60,7 @@ jobs:
       - name: 安装纯 HTTP 最小运行依赖（零 baostock）
         run: python3 -m pip install --quiet -r requirements.txt
 
-      - name: 恢复近期历史日线缓存（按季度键滚动）
+      - name: 恢复近期历史日线缓存
         uses: actions/cache@v4
         with:
           path: data/backtest_cache/tx_newfqkline
@@ -57,18 +68,25 @@ jobs:
           restore-keys: |
             backtest-http-cache-
 
-      - name: 执行纯 HTTP 增量构建与搜狐30股对拍自检
+      - name: 执行纯 HTTP 不可变分片构建、全日期质量门禁与搜狐对拍
         id: build_shards
         env:
           INPUT_INCREMENTAL: ${{ inputs.incremental }}
+          INPUT_FORCE_END: ${{ inputs.force_rebuild_end }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_DATE: ${{ inputs.date }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          ARGS=(--out-dir site/data/backtest --loader http --keep-months 13)
-          if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$INPUT_INCREMENTAL" != "false" ]; then
+          PARENT_ID=$(python3 -c "import json, pathlib; p=pathlib.Path('site/data/backtest/index.json'); print(json.loads(p.read_text(encoding='utf-8')).get('build_id','') if p.exists() else '')")
+          ARGS=(--out-dir site/data/backtest --loader http --keep-months 13 --expected-parent-build-id "$PARENT_ID")
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_INCREMENTAL" = "false" ]; then
+            ARGS+=(--full-rebuild)
+          else
             ARGS+=(--incremental)
+          fi
+          if [ "$INPUT_FORCE_END" = "true" ]; then
+            ARGS+=(--force-rebuild-end)
           fi
           if [ "$INPUT_DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
@@ -82,18 +100,20 @@ jobs:
           if [ "$INPUT_DRY_RUN" = "true" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "end_date=" >> "$GITHUB_OUTPUT"
+            echo "build_id=" >> "$GITHUB_OUTPUT"
+            echo "parent_build_id=$PARENT_ID" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          if [ -n "$(git status --porcelain site/data/backtest)" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
+          CHANGED=$(python3 -c "import json; d=json.load(open('/tmp/build_pack_out.json',encoding='utf-8')); print('true' if d.get('changed') else 'false')")
+          BUILD_ID=$(python3 -c "import json; d=json.load(open('/tmp/build_pack_out.json',encoding='utf-8')); print(d.get('build_id',''))")
           END_D=$(python3 -c "import json; d=json.load(open('site/data/backtest/index.json',encoding='utf-8')); print(d.get('end_date',''))")
+          echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
           echo "end_date=$END_D" >> "$GITHUB_OUTPUT"
+          echo "build_id=$BUILD_ID" >> "$GITHUB_OUTPUT"
+          echo "parent_build_id=$PARENT_ID" >> "$GITHUB_OUTPUT"
 
-      - name: 上传已通过门禁校验的月度分片产物
+      - name: 上传已通过门禁校验的不可变版本分片产物
         if: steps.build_shards.outputs.changed == 'true'
         uses: actions/upload-artifact@v4
         with:
@@ -102,7 +122,7 @@ jobs:
           retention-days: 3
 
   publish:
-    name: 短时加锁推送分片并部署 Pages
+    name: 父版本 CAS 校验原子发布并部署 Pages
     needs: build
     if: inputs.dry_run != true && needs.build.outputs.changed == 'true'
     runs-on: ubuntu-latest
@@ -114,7 +134,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: 拉取完整 Git 历史以支持安全 rebase
+      - name: 拉取完整 Git 历史以支持安全 rebase 与 CAS 校验
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -129,20 +149,59 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: 清理旧分片目录以同步淘汰过期月份
-        run: |
-          rm -rf site/data/backtest
-          mkdir -p site/data/backtest
-
-      - name: 下载新构建的月度分片覆盖至工作区
+      - name: 下载新构建的不可变版本产物到暂存区
         uses: actions/download-artifact@v4
         with:
           name: backtest-shards
-          path: site/data/backtest
+          path: /tmp/staged_backtest
+
+      - name: 执行父版本 CAS 校验并原子切换 index.json（保留上一代版本目录）
+        env:
+          EXPECTED_PARENT: ${{ needs.build.outputs.parent_build_id }}
+          NEW_BUILD_ID: ${{ needs.build.outputs.build_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, shutil, sys
+          repo_bt = pathlib.Path("site/data/backtest")
+          staged_bt = pathlib.Path("/tmp/staged_backtest")
+          idx_path = repo_bt / "index.json"
+          cur_id = json.loads(idx_path.read_text(encoding="utf-8")).get("build_id", "") if idx_path.exists() else ""
+          exp_parent = os.environ.get("EXPECTED_PARENT", "")
+          if cur_id != exp_parent:
+              print(f"CAS 冲突中止：远端 index.json build_id={cur_id!r} != expected_parent={exp_parent!r}", file=sys.stderr)
+              sys.exit(2)
+          new_id = os.environ["NEW_BUILD_ID"]
+          src_ver = staged_bt / "v" / new_id
+          dst_ver = repo_bt / "v" / new_id
+          if src_ver.exists():
+              dst_ver.parent.mkdir(parents=True, exist_ok=True)
+              if dst_ver.exists():
+                  shutil.rmtree(dst_ver)
+              shutil.copytree(src_ver, dst_ver)
+          # Atomically swap index.json LAST
+          staged_idx = staged_bt / "index.json"
+          tmp_idx = repo_bt / "index.json.tmp"
+          tmp_idx.write_bytes(staged_idx.read_bytes())
+          os.replace(tmp_idx, idx_path)
+          # Prune unreferenced generations (>2) without touching active or previous generation
+          new_idx = json.loads(idx_path.read_text(encoding="utf-8"))
+          keep = set(new_idx.get("generation_history") or [])
+          for m in new_idx.get("months") or []:
+              f = str(m.get("file") or "")
+              if f.startswith("v/") and f.count("/") >= 2:
+                  keep.add(f.split("/")[1])
+          v_root = repo_bt / "v"
+          if v_root.exists():
+              for d in v_root.iterdir():
+                  if d.is_dir() and d.name not in keep:
+                      shutil.rmtree(d, ignore_errors=True)
+          print(f"CAS publish succeeded: {exp_parent!r} -> {new_id!r}")
+          PY
 
       - name: 使用共享 git_commit_and_push 原子提交并推送
         env:
           TARGET_END_DATE: ${{ needs.build.outputs.end_date }}
+          NEW_BUILD_ID: ${{ needs.build.outputs.build_id }}
         run: |
           python3 -c "
           import sys
@@ -150,10 +209,10 @@ jobs:
           from ashare.git_ops import git_commit_and_push
           res = git_commit_and_push(
               paths_to_add=['site/data/backtest'],
-              commit_msg=f'data(backtest): weekly roll shards through {sys.argv[1]}',
+              commit_msg=f'data(backtest): publish immutable shards {sys.argv[2]} through {sys.argv[1]}',
           )
           print(res)
-          " "$TARGET_END_DATE"
+          " "$TARGET_END_DATE" "$NEW_BUILD_ID"
 
       - name: 打包手机端静态站点（仅推送成功后执行）
         uses: actions/upload-pages-artifact@v3

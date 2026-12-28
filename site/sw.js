@@ -1,5 +1,5 @@
-const SHELL_CACHE = "ashare-pwa-shell-v17";
-const BACKTEST_CACHE = "ashare-backtest-pack-v2";
+const SHELL_CACHE = "ashare-pwa-shell-v18";
+const BACKTEST_CACHE = "ashare-backtest-pack-v3";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -22,7 +22,8 @@ const SHELL_ASSETS = [
   "./js/app.js",
 ];
 
-const BACKTEST_SHARD_RE = /\/data\/backtest\/\d{4}-\d{2}\.json$/;
+const BACKTEST_IMMUTABLE_SHARD_RE = /\/data\/backtest\/v\/[^/]+\/\d{4}-\d{2}\.json$/;
+const BACKTEST_LEGACY_SHARD_RE = /\/data\/backtest\/\d{4}-\d{2}\.json$/;
 
 self.addEventListener("install", event => {
   event.waitUntil(
@@ -67,8 +68,28 @@ self.addEventListener("fetch", event => {
     return;
   }
 
-  // 2. Backtest monthly shards (?v=<version>): Cache-first with automatic eviction of older ?v= versions for same month
-  if (BACKTEST_SHARD_RE.test(url.pathname)) {
+  // 2. Immutable versioned backtest shards (/data/backtest/v/<build_id>/<ym>.json): safe cache-first!
+  if (BACKTEST_IMMUTABLE_SHARD_RE.test(url.pathname)) {
+    const immutKey = new Request(url.origin + url.pathname);
+    event.respondWith(
+      caches.open(BACKTEST_CACHE).then(cache =>
+        cache.match(immutKey).then(cached => {
+          if (cached) return cached;
+          return fetch(req).then(res => {
+            if (res.ok) {
+              const clone = res.clone();
+              cache.put(immutKey, clone);
+            }
+            return res;
+          });
+        })
+      )
+    );
+    return;
+  }
+
+  // 2b. Legacy mutable backtest monthly shards (?v=<version>): cache-first keyed by full ?v=
+  if (BACKTEST_LEGACY_SHARD_RE.test(url.pathname)) {
     const versionedKey = new Request(url.origin + url.pathname + url.search);
     event.respondWith(
       caches.open(BACKTEST_CACHE).then(cache =>
@@ -93,6 +114,24 @@ self.addEventListener("fetch", event => {
           });
         })
       )
+    );
+    return;
+  }
+
+  // 2.5. Minute OHLCV archives bound to batch_id (?b=<batch_id>): never cross-serve stale same-path cache on revision
+  if (url.pathname.includes("/data/minute/") && url.pathname.endsWith(".json")) {
+    const bParam = url.searchParams.get("b") || "";
+    const batchKey = new Request(url.origin + url.pathname + (bParam ? `?b=${encodeURIComponent(bParam)}` : ""));
+    event.respondWith(
+      fetch(req)
+        .then(res => {
+          if (res.ok) {
+            const clone = res.clone();
+            caches.open(SHELL_CACHE).then(c => c.put(batchKey, clone));
+          }
+          return res;
+        })
+        .catch(() => caches.match(batchKey))
     );
     return;
   }

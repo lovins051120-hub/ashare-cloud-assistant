@@ -41,6 +41,13 @@ const PRESET_DAYS = Object.freeze({
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+// Canonical bar flags bitmask matching src/ashare/backtest/risk_status.py (backward compatible with bits 0 & 1!)
+export const BAR_FLAG_TRADABLE = 1;
+export const BAR_FLAG_LIMIT_ST_5PCT = 2;
+export const BAR_FLAG_BUY_RISK_WARNING = 4;
+export const BAR_FLAG_BUY_RISK_UNKNOWN = 8;
+export const BAR_FLAG_LIMIT_UNKNOWN = 16;
+
 function subtractUtcCalendarDays(ymd, daysDelta) {
   const [y, m, d] = String(ymd).split("-").map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d - daysDelta));
@@ -161,7 +168,9 @@ export function mergeBacktestShards(index, shardsInput) {
     throw new Error("待合并的月度分片列表不能为空");
   }
 
-  const idxMonths = Array.isArray(index?.months) ? index.months.map(m => String(m.ym)) : [];
+  const idxMonthsMeta = Array.isArray(index?.months) ? index.months : [];
+  const idxMonths = idxMonthsMeta.map(m => String(m.ym));
+  const idxMetaByYm = new Map(idxMonthsMeta.map(m => [String(m.ym), m]));
   const shardYms = shards.map(s => String(s?.ym || ""));
   if (idxMonths.length > 0) {
     const positions = shardYms.map(ym => idxMonths.indexOf(ym));
@@ -173,6 +182,22 @@ export function mergeBacktestShards(index, shardsInput) {
     const expected = idxMonths.slice(minP, maxP + 1);
     if (expected.length !== shardYms.length || expected.some((ym, i) => ym !== shardYms[i])) {
       throw new Error(`月度分片不连续: 期望 ${expected.join(",")}, 实际 ${shardYms.join(",")}`);
+    }
+    // Cross-version shard anti-mix guard: every shard's build_id/version MUST match index.months metadata!
+    for (const sh of shards) {
+      const ym = String(sh?.ym || "");
+      const meta = idxMetaByYm.get(ym);
+      if (!meta) continue;
+      const expBuild = String(meta.build_id || "");
+      const gotBuild = String(sh?.build_id || "");
+      if (expBuild && gotBuild !== expBuild) {
+        throw new Error(`SHARD_VERSION_MISMATCH: ${ym} 期望 build_id=${expBuild}，实际=${gotBuild || "缺失"}`);
+      }
+      const expVer = String(meta.version || "");
+      const gotVer = String(sh?.version || "");
+      if (expVer && gotVer && gotVer !== expVer) {
+        throw new Error(`SHARD_VERSION_MISMATCH: ${ym} 期望 version=${expVer}，实际=${gotVer}`);
+      }
     }
   }
 
@@ -435,6 +460,7 @@ export function runBacktestFromPack(
   let pendingT1Regime = "bear";
   const trades = [];
   const navHistory = [];
+  const pendingReviewEvents = [];
   let totalFeesPaid = 0.0;
   let openLimitBlockedCount = 0;
 
@@ -570,14 +596,26 @@ export function runBacktestFromPack(
         return fail(`回测数据包缺失持仓股行情: ${code} @ ${td}`);
       }
       const flags = Number(bar[7]);
-      if (!(flags & 1)) {
+      if (!(flags & BAR_FLAG_TRADABLE)) {
+        afterOpenPositions.push(pos);
+        continue;
+      }
+      if (Boolean(flags & BAR_FLAG_LIMIT_UNKNOWN)) {
+        pos.pending_review = true;
+        pendingReviewEvents.push({
+          trade_date: td,
+          code,
+          phase: "open",
+          reason: "涨跌停规则证据不足(LIMIT_UNKNOWN)，暂停退出判定待复核",
+        });
         afterOpenPositions.push(pos);
         continue;
       }
 
       const openP = Number(bar[1]);
       const pc = Number(bar[5]) || pos.last_close;
-      const isStPos = Boolean(flags & 2);
+      // Strictly bit 1 (BAR_FLAG_LIMIT_ST_5PCT) ONLY; NEVER apply 5% ST limit to RISK_UNKNOWN!
+      const isStPos = Boolean(flags & BAR_FLAG_LIMIT_ST_5PCT);
       const { limitDown: ld, limitUp: lu } = calcLimitPrices(pc, code, isStPos, td, stChangeDate);
       // Strictly 09:30 open-only limit-down check (NEVER peek at afternoon highP!)
       const openLd = ld > 0 && openP <= ld + 1e-6;
@@ -635,7 +673,7 @@ export function runBacktestFromPack(
         const bar = barsIdx.get(code)?.get(dayIdx);
         if (!bar) continue;
         const flags = Number(bar[7]);
-        if (!(flags & 1) || Boolean(flags & 2)) continue;
+        if (!(flags & BAR_FLAG_TRADABLE) || Boolean(flags & (BAR_FLAG_LIMIT_ST_5PCT | BAR_FLAG_BUY_RISK_WARNING | BAR_FLAG_BUY_RISK_UNKNOWN))) continue;
 
         const openP = Number(bar[1]);
         const closeP = Number(bar[4]);
@@ -776,7 +814,13 @@ export function runBacktestFromPack(
         return fail(`回测数据包缺失持仓股行情: ${code} @ ${td}`);
       }
       const flags = Number(bar[7]);
-      if (!(flags & 1)) {
+      if (!(flags & BAR_FLAG_TRADABLE)) {
+        remainingPositions.push(pos);
+        continue;
+      }
+      if (Boolean(flags & BAR_FLAG_LIMIT_UNKNOWN)) {
+        pos.pending_review = true;
+        pos.last_close = roundHalfUp(Number(bar[4]), 2);
         remainingPositions.push(pos);
         continue;
       }
@@ -786,7 +830,7 @@ export function runBacktestFromPack(
       const closeP = Number(bar[4]);
       const pc = Number(bar[5]) || pos.last_close;
       const rawMa10 = Number(bar[6]);
-      const isStPos = Boolean(flags & 2);
+      const isStPos = Boolean(flags & BAR_FLAG_LIMIT_ST_5PCT);
       const { limitDown: ld, limitUp: lu } = calcLimitPrices(pc, code, isStPos, td, stChangeDate);
       const oneWordLd = ld > 0 && highP <= ld + 1e-6;
       const closedLd = ld > 0 && closeP <= ld + 1e-6;
@@ -1127,6 +1171,7 @@ export function runBacktestFromPack(
     exit_mode: effExitMode,
     drawdown_mode: drawdownMode,
     open_limit_blocked_count: openLimitBlockedCount,
+    pending_review_count: pendingReviewEvents.length,
     benchmark_code: benchmarkCode,
     benchmark_name: String((benchmarkNames && benchmarkNames[benchmarkCode]) || DEFAULT_BENCHMARK_NAMES[benchmarkCode] || benchmarkCode),
     final_equity: lastRow.equity,
@@ -1176,5 +1221,5 @@ export function runBacktestFromPack(
     };
   });
 
-  return { ok: true, error: "", summary, navHistory, trades, openPositions };
+  return { ok: true, error: "", summary, navHistory, trades, openPositions, pendingReviewEvents };
 }

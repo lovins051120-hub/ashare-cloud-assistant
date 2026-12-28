@@ -1,9 +1,12 @@
-"""Monthly shard splitting, merging, persistence, and rolling pruning for mobile PWA backtesting."""
+"""Monthly shard splitting, immutable versioned paths (v/<build_id>/), SHA-256 checksums, and parent-version CAS publishing."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import shutil
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -14,10 +17,30 @@ SCHEMA_VERSION = 1
 _YM_RE = re.compile(r"^\d{4}-\d{2}$")
 
 
-def _write_compact_json(path: Path, obj: Mapping[str, Any]) -> Path:
+class CASConflictError(RuntimeError):
+    """Raised when optimistic parent-version CAS detects a newer published index.json."""
+
+
+class ShardIntegrityError(ValueError):
+    """Raised on cross-version shard mixing or SHA-256 checksum corruption."""
+
+
+def _serialize_compact_bytes(obj: Mapping[str, Any]) -> bytes:
+    return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _write_compact_json(path: Path, obj: Mapping[str, Any]) -> tuple[Path, str]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
-    return path
+    raw = _serialize_compact_bytes(obj)
+    digest = _sha256_bytes(raw)
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_bytes(raw)
+    os.replace(tmp, path)
+    return path, digest
 
 
 def _normalize_carry_over_input(
@@ -42,18 +65,16 @@ def split_pack_into_monthly_shards(
     pack: Mapping[str, Any],
     *,
     version: str,
+    build_id: str | None = None,
     prior_carry_over: list[Any] | Mapping[str, int] | None = None,
     updated_at_bj: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Split a unified backtest pack into contiguous monthly shards with full-month bars & stateful carry_over.
-
-    Every candidate stock keeps ALL bars from its first candidate day in the month through month-end;
-    every carried-over stock keeps ALL bars from localDayIdx=0 through month-end.
-    """
+    """Split a unified backtest pack into contiguous monthly shards with immutable v/<build_id>/<ym>.json paths & SHA-256."""
     days: list[str] = list(pack.get("days") or [])
     if not days:
         raise ValueError("pack.days 不能为空")
 
+    eff_build_id = str(build_id or version).strip()
     sentiment: list[float] = list(pack.get("sentiment") or [])
     market_regime_all: list[int] = list(pack.get("market_regime") or [])
     has_regime = len(market_regime_all) == len(days)
@@ -66,7 +87,6 @@ def split_pack_into_monthly_shards(
     strategy = dict(pack.get("strategy") or {})
     st_change_date = str(strategy.get("st_limit_change_date") or "2026-07-06")
 
-    # Group global day indices by YYYY-MM preserving ascending order
     ym_order: list[str] = []
     ym_global_indices: dict[str, list[int]] = {}
     for g_idx, d in enumerate(days):
@@ -76,7 +96,6 @@ def split_pack_into_monthly_shards(
             ym_global_indices[ym] = []
         ym_global_indices[ym].append(g_idx)
 
-    # Index bars & dividends per stock by global dayIdx for O(1) lookup
     bars_by_code_day: dict[str, dict[int, list[Any]]] = {}
     for code, blist in bars_all.items():
         bars_by_code_day[str(code)] = {int(b[0]): b for b in blist}
@@ -92,14 +111,12 @@ def split_pack_into_monthly_shards(
     for ym in ym_order:
         g_indices = ym_global_indices[ym]
         n_m = len(g_indices)
-        g_to_local = {g: loc for loc, g in enumerate(g_indices)}
         m_days = [days[g] for g in g_indices]
         m_sent = [sentiment[g] for g in g_indices]
         m_regime = [int(market_regime_all[g]) for g in g_indices] if has_regime else []
         m_bench = {bc: [float(vals[g]) for g in g_indices] for bc, vals in benchmarks.items()}
         m_cands = [daily_candidates[g] for g in g_indices]
 
-        # Track candidate local day indices for every stock appearing this month
         first_cand_loc: dict[str, int] = {}
         last_cand_loc: dict[str, int] = {}
         cand_locs_by_code: dict[str, set[int]] = {}
@@ -111,15 +128,11 @@ def split_pack_into_monthly_shards(
                 last_cand_loc[code] = loc
                 cand_locs_by_code.setdefault(code, set()).add(loc)
 
-        # Required codes for this month: all carried-over stocks (from localDayIdx=0) + this month's candidates (from first_cand_loc)
         start_loc_by_code: dict[str, int] = {}
         for code in cur_carry:
             start_loc_by_code[code] = 0
         for code, floc in first_cand_loc.items():
-            if code in start_loc_by_code:
-                start_loc_by_code[code] = min(start_loc_by_code[code], floc)
-            else:
-                start_loc_by_code[code] = floc
+            start_loc_by_code[code] = min(start_loc_by_code[code], floc) if code in start_loc_by_code else floc
 
         m_stocks: dict[str, str] = {}
         m_bars: dict[str, list[list[Any]]] = {}
@@ -152,10 +165,8 @@ def split_pack_into_monthly_shards(
             if out_divs:
                 m_divs[code] = out_divs
 
-            # Compute stateful carry_over for next month
             ma10_exit_enabled = bool((pack.get("strategy") or {}).get("ma10_exit_enabled", True))
             if max_hold == 0:
-                # Exact MA10-survival reachability for unlimited holding period
                 alive = code in cur_carry
                 t1_day0_locked = cur_carry.get(code, 0) == 1
                 clocs = cand_locs_by_code.get(code, set())
@@ -165,26 +176,23 @@ def split_pack_into_monthly_shards(
                         b = bar_by_loc.get(loc)
                         if b is not None:
                             flags = int(b[7])
-                            if flags & 1:
+                            if (flags & 1) and not (flags & 16):
                                 is_st = bool(flags & 2)
                                 close_p = float(b[4])
                                 pc = float(b[5])
                                 raw_ma10 = float(b[6])
                                 ld, _ = calc_limit_prices(pc, code, is_st=is_st, trade_date=m_days[loc], st_change_date=st_change_date)
                                 closed_ld = ld > 0 and close_p <= ld + 1e-6
-                                if ma10_exit_enabled and (not closed_ld) and raw_ma10 > 0 and close_p < raw_ma10:
+                                # If exit_mode == "open_t1", a break on last_loc rolls over to next month's Day 0!
+                                if ma10_exit_enabled and (not closed_ld) and raw_ma10 > 0 and close_p < raw_ma10 and loc < last_loc:
                                     alive = False
                     if (loc in clocs) or ((loc - 1) in clocs):
                         alive = True
                 if alive:
                     next_carry[code] = 1 if (last_loc in clocs) else 0
             else:
-                rem_new = 0
-                if code in last_cand_loc:
-                    rem_new = max(0, (last_cand_loc[code] + 1 + max_hold) - last_loc)
-                rem_prev = 0
-                if code in cur_carry:
-                    rem_prev = max(0, cur_carry[code] - n_m)
+                rem_new = max(0, (last_cand_loc[code] + 1 + max_hold) - last_loc) if code in last_cand_loc else 0
+                rem_prev = max(0, cur_carry[code] - n_m) if code in cur_carry else 0
                 rem = max(rem_new, rem_prev)
 
                 last_bar = out_bars[-1] if (out_bars and out_bars[-1][0] == last_loc) else None
@@ -193,7 +201,7 @@ def split_pack_into_monthly_shards(
                     flags = int(last_bar[7])
                     is_trading = bool(flags & 1)
                     is_st = bool(flags & 2)
-                    if not is_trading:
+                    if not is_trading or bool(flags & 16):
                         need_rollover_carry = True
                     else:
                         close_p = float(last_bar[4])
@@ -210,6 +218,7 @@ def split_pack_into_monthly_shards(
             "schema_version": SCHEMA_VERSION,
             "ym": ym,
             "version": version,
+            "build_id": eff_build_id,
             "days": m_days,
             "sentiment": m_sent,
             "benchmarks": m_bench,
@@ -221,6 +230,7 @@ def split_pack_into_monthly_shards(
         }
         if has_regime:
             shard_obj["market_regime"] = m_regime
+        digest = _sha256_bytes(_serialize_compact_bytes(shard_obj))
         shards[ym] = shard_obj
         months_meta.append(
             {
@@ -229,13 +239,16 @@ def split_pack_into_monthly_shards(
                 "end_date": m_days[-1],
                 "days": n_m,
                 "version": version,
-                "file": f"{ym}.json",
+                "build_id": eff_build_id,
+                "file": f"v/{eff_build_id}/{ym}.json",
+                "sha256": digest,
             }
         )
         cur_carry = next_carry
 
     index_obj: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "build_id": eff_build_id,
         "updated_at_bj": updated_at_bj or now_beijing().strftime("%Y-%m-%d %H:%M:%S"),
         "start_date": days[0],
         "end_date": days[-1],
@@ -252,7 +265,7 @@ def merge_monthly_shards(
     index: Mapping[str, Any],
     shards: list[Mapping[str, Any]] | Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Merge contiguous monthly shards in ascending ym order into a unified in-memory backtest pack."""
+    """Merge contiguous monthly shards in ascending ym order while strictly rejecting cross-version mixes."""
     if isinstance(shards, Mapping):
         ordered = [shards[ym] for ym in sorted(shards.keys())]
     else:
@@ -261,8 +274,9 @@ def merge_monthly_shards(
     if not ordered:
         raise ValueError("待合并的月度分片列表不能为空")
 
-    # Verify contiguity against index['months'] when available
-    idx_yms = [str(m["ym"]) for m in (index.get("months") or [])]
+    idx_months_meta = list(index.get("months") or [])
+    idx_yms = [str(m["ym"]) for m in idx_months_meta]
+    meta_by_ym = {str(m["ym"]): m for m in idx_months_meta}
     shard_yms = [str(s.get("ym", "")) for s in ordered]
     if idx_yms:
         positions = [idx_yms.index(ym) for ym in shard_yms if ym in idx_yms]
@@ -271,6 +285,18 @@ def merge_monthly_shards(
         expected_slice = idx_yms[min(positions) : max(positions) + 1]
         if shard_yms != expected_slice:
             raise ValueError(f"月度分片不连续：期望 {expected_slice}，实际 {shard_yms}")
+
+        for sh in ordered:
+            ym = str(sh.get("ym", ""))
+            meta = meta_by_ym.get(ym) or {}
+            exp_build = str(meta.get("build_id") or "")
+            got_build = str(sh.get("build_id") or "")
+            if exp_build and got_build != exp_build:
+                raise ShardIntegrityError(f"SHARD_VERSION_MISMATCH: {ym} 期望 build_id={exp_build}，实际={got_build or '缺失'}")
+            exp_ver = str(meta.get("version") or "")
+            got_ver = str(sh.get("version") or "")
+            if exp_ver and got_ver and got_ver != exp_ver:
+                raise ShardIntegrityError(f"SHARD_VERSION_MISMATCH: {ym} 期望 version={exp_ver}，实际={got_ver}")
 
     days: list[str] = []
     sentiment: list[float] = []
@@ -315,6 +341,7 @@ def merge_monthly_shards(
 
     merged_out: dict[str, Any] = {
         "schema_version": int(index.get("schema_version") or SCHEMA_VERSION),
+        "build_id": str(index.get("build_id") or ""),
         "start_date": days[0] if days else "",
         "end_date": days[-1] if days else "",
         "score_benchmark": str(index.get("score_benchmark") or "000001"),
@@ -340,16 +367,31 @@ def write_monthly_shards(
     *,
     keep_months: int = 13,
     preserve_existing_unmodified: bool = False,
+    build_id: str | None = None,
+    expected_parent_build_id: str | None = None,
+    keep_generations: int = 2,
+    _fail_before_index_flip: bool = False,
 ) -> list[Path]:
-    """Write monthly shard JSONs + index.json, preserving untouched old shards if requested and pruning beyond keep_months."""
+    """Write immutable v/<build_id>/<ym>.json shards with SHA-256 + optimistic parent-version CAS index swap."""
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
+    idx_path = out_dir / "index.json"
+
+    eff_build_id = str(build_id or index.get("build_id") or now_beijing().strftime("%Y%m%d-%H%M%S")).strip()
+    old_idx: dict[str, Any] = {}
+    if idx_path.exists():
+        old_idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    old_build_id = str(old_idx.get("build_id") or "")
+
+    # Pre-check CAS before writing shards
+    if expected_parent_build_id is not None and old_build_id != str(expected_parent_build_id):
+        raise CASConflictError(
+            f"CAS 冲突：远端/磁盘 index.json 当前 build_id='{old_build_id}' != expected_parent_build_id='{expected_parent_build_id}'，中止覆盖"
+        )
 
     existing_months: dict[str, dict[str, Any]] = {}
     existing_days_by_ym: dict[str, list[str]] = {}
-    idx_path = out_dir / "index.json"
-    if preserve_existing_unmodified and idx_path.exists():
-        old_idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    if preserve_existing_unmodified and old_idx:
         for m in old_idx.get("months") or []:
             ym = str(m["ym"])
             fp = out_dir / str(m["file"])
@@ -358,39 +400,46 @@ def write_monthly_shards(
                 sh_doc = json.loads(fp.read_text(encoding="utf-8"))
                 existing_days_by_ym[ym] = list(sh_doc.get("days") or [])
 
-    # Merge new shards over existing metadata
     all_months_meta: dict[str, dict[str, Any]] = dict(existing_months)
     all_days_by_ym: dict[str, list[str]] = dict(existing_days_by_ym)
 
     for m in index.get("months") or []:
         ym = str(m["ym"])
-        all_months_meta[ym] = dict(m)
+        m_copy = dict(m)
+        m_copy["build_id"] = str(m_copy.get("build_id") or eff_build_id)
+        m_copy["file"] = f"v/{eff_build_id}/{ym}.json"
+        all_months_meta[ym] = m_copy
         if ym in shards:
             all_days_by_ym[ym] = list(shards[ym].get("days") or [])
 
     sorted_yms = sorted(all_months_meta.keys())
-    if keep_months > 0 and len(sorted_yms) > keep_months:
-        drop_yms = sorted_yms[:-keep_months]
-        keep_yms = sorted_yms[-keep_months:]
-        for dy in drop_yms:
-            all_months_meta.pop(dy, None)
-            all_days_by_ym.pop(dy, None)
-            old_fp = out_dir / f"{dy}.json"
-            if old_fp.exists():
-                old_fp.unlink()
-    else:
-        keep_yms = sorted_yms
+    keep_yms = sorted_yms[-keep_months:] if (keep_months > 0 and len(sorted_yms) > keep_months) else sorted_yms
 
-    # Also prune any stray YYYY-MM.json files outside keep_yms
-    keep_set = set(keep_yms)
-    for fp in out_dir.glob("*.json"):
-        if _YM_RE.match(fp.stem) and fp.stem not in keep_set:
-            fp.unlink()
-
-    # Write only shards present in `shards` and kept in `keep_set`
+    # 1. Stage immutable shards under v/<eff_build_id>/ FIRST (old index.json stays untouched!)
+    ver_dir = out_dir / "v" / eff_build_id
     for ym in keep_yms:
         if ym in shards:
-            written.append(_write_compact_json(out_dir / f"{ym}.json", shards[ym]))
+            sh_out = dict(shards[ym])
+            sh_out["build_id"] = eff_build_id
+            fp, digest = _write_compact_json(ver_dir / f"{ym}.json", sh_out)
+            all_months_meta[ym]["file"] = f"v/{eff_build_id}/{ym}.json"
+            all_months_meta[ym]["build_id"] = eff_build_id
+            all_months_meta[ym]["sha256"] = digest
+            written.append(fp)
+
+    if _fail_before_index_flip:
+        raise RuntimeError("SIMULATED_UPLOAD_ABORT: failed before atomic index.json flip")
+
+    # 2. Final CAS check immediately before atomic index.json swap (catches concurrent winner!)
+    if expected_parent_build_id is not None:
+        latest_disk_id = ""
+        if idx_path.exists():
+            latest_disk_id = str(json.loads(idx_path.read_text(encoding="utf-8")).get("build_id") or "")
+        if latest_disk_id != str(expected_parent_build_id):
+            shutil.rmtree(ver_dir, ignore_errors=True)
+            raise CASConflictError(
+                f"CAS 提交前冲突：index.json 已被更新为 '{latest_disk_id}' != '{expected_parent_build_id}'，已清理暂存目录"
+            )
 
     merged_days: list[str] = []
     final_months: list[dict[str, Any]] = []
@@ -398,8 +447,18 @@ def write_monthly_shards(
         final_months.append(all_months_meta[ym])
         merged_days.extend(all_days_by_ym.get(ym) or [])
 
+    prev_gens = [str(g) for g in (old_idx.get("generation_history") or []) if g]
+    if old_build_id and old_build_id not in prev_gens:
+        prev_gens.append(old_build_id)
+    if eff_build_id not in prev_gens:
+        prev_gens.append(eff_build_id)
+    kept_gens = prev_gens[-max(keep_generations, 1) :]
+
     final_index = {
         "schema_version": int(index.get("schema_version") or SCHEMA_VERSION),
+        "build_id": eff_build_id,
+        "parent_build_id": old_build_id,
+        "generation_history": kept_gens,
         "updated_at_bj": str(index.get("updated_at_bj") or now_beijing().strftime("%Y-%m-%d %H:%M:%S")),
         "start_date": merged_days[0] if merged_days else str(index.get("start_date") or ""),
         "end_date": merged_days[-1] if merged_days else str(index.get("end_date") or ""),
@@ -409,7 +468,34 @@ def write_monthly_shards(
         "trading_days": merged_days,
         "months": final_months,
     }
-    written.append(_write_compact_json(idx_path, final_index))
+    idx_written, _ = _write_compact_json(idx_path, final_index)
+    written.append(idx_written)
+
+    # 3. Prune obsolete v/<old>/ dirs (NEVER delete active referenced dirs or previous generation!) & legacy flat YYYY-MM.json
+    referenced_dirs: set[str] = set(kept_gens)
+    for m in final_months:
+        rel = str(m.get("file") or "")
+        if rel.startswith("v/") and rel.count("/") >= 2:
+            referenced_dirs.add(rel.split("/")[1])
+    v_root = out_dir / "v"
+    if v_root.exists():
+        for d in v_root.iterdir():
+            if d.is_dir() and d.name not in referenced_dirs:
+                shutil.rmtree(d, ignore_errors=True)
+    for fp in out_dir.glob("*.json"):
+        if _YM_RE.match(fp.stem):
+            try:
+                fp.unlink()
+            except OSError:
+                pass
+    keep_set = set(keep_yms)
+    if ver_dir.exists():
+        for fp in ver_dir.glob("*.json"):
+            if _YM_RE.match(fp.stem) and fp.stem not in keep_set:
+                try:
+                    fp.unlink()
+                except OSError:
+                    pass
     return written
 
 
@@ -418,8 +504,9 @@ def load_monthly_shards(
     *,
     start_date: str = "",
     end_date: str = "",
+    verify_checksums: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Load index.json and merge all monthly shards overlapping [start_date, end_date]."""
+    """Load index.json, verify SHA-256 checksums, and merge contiguous monthly shards overlapping [start_date, end_date]."""
     idx_path = out_dir / "index.json"
     if not idx_path.exists():
         raise FileNotFoundError(f"缺少回测分片索引: {idx_path}")
@@ -442,5 +529,11 @@ def load_monthly_shards(
         fp = out_dir / str(m["file"])
         if not fp.exists():
             raise FileNotFoundError(f"缺少回测分片文件: {fp}")
-        loaded_shards.append(json.loads(fp.read_text(encoding="utf-8")))
+        raw_bytes = fp.read_bytes()
+        exp_sha = str(m.get("sha256") or "")
+        if verify_checksums and exp_sha:
+            got_sha = _sha256_bytes(raw_bytes)
+            if got_sha != exp_sha:
+                raise ShardIntegrityError(f"SHARD_CHECKSUM_MISMATCH: {m['file']} 期望 {exp_sha[:12]}，实际 {got_sha[:12]}")
+        loaded_shards.append(json.loads(raw_bytes.decode("utf-8")))
     return index, merge_monthly_shards(index, loaded_shards)

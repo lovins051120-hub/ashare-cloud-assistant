@@ -243,25 +243,46 @@ async function fetchBacktestIndex() {
   return res.json();
 }
 
-async function fetchBacktestShard(file, version) {
-  const qs = version ? `?v=${encodeURIComponent(version)}` : "";
+async function sha256HexUtf8(text) {
+  if (typeof crypto === "undefined" || !crypto.subtle) return "";
+  const buf = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  return Array.from(new Uint8Array(digest))
+    .map(b => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function fetchBacktestShard(file, version, { expectedBuildId = "", expectedSha256 = "" } = {}) {
+  const isImmutablePath = String(file || "").startsWith("v/");
+  const qs = !isImmutablePath && version ? `?v=${encodeURIComponent(version)}` : "";
   const res = await fetch(`./data/backtest/${file}${qs}`);
   if (!res.ok) throw new Error(`月度分片 ${file} 加载失败 (HTTP ${res.status})`);
-  return res.json();
+  const rawText = await res.text();
+  if (expectedSha256) {
+    const actualSha = await sha256HexUtf8(rawText);
+    if (actualSha && actualSha !== expectedSha256) {
+      throw new Error(`SHARD_CHECKSUM_MISMATCH: 分片 ${file} 校验摘要不匹配，已拦截混读`);
+    }
+  }
+  const sh = JSON.parse(rawText);
+  if (expectedBuildId && String(sh.build_id || "") !== String(expectedBuildId)) {
+    throw new Error(`SHARD_VERSION_MISMATCH: 分片 ${file} build_id 不一致，请刷新页面重试`);
+  }
+  return sh;
 }
 
 function pruneEvictedBacktestCache(index) {
   if (typeof caches === "undefined" || !index || !Array.isArray(index.months)) return;
   const activeFiles = new Set(index.months.map(m => String(m.file || "")));
   caches
-    .open("ashare-backtest-pack-v2")
+    .open("ashare-backtest-pack-v3")
     .then(cache =>
       cache.keys().then(keys =>
         Promise.all(
           keys
             .filter(req => {
               const pathname = new URL(req.url).pathname;
-              const m = /\/data\/backtest\/(\d{4}-\d{2}\.json)$/.exec(pathname);
+              const m = /\/data\/backtest\/((?:v\/[^/]+\/)?\d{4}-\d{2}\.json)$/.exec(pathname);
               return m && !activeFiles.has(m[1]);
             })
             .map(req => cache.delete(req))
@@ -426,13 +447,18 @@ async function runLocalBacktest({ resetShowAll = true, skipLoadingToggle = false
     const missingYms = rangeRes.requiredMonths.filter(ym => {
       const meta = monthMetaByYm.get(ym);
       const cached = state.backtestShards[ym];
-      return !cached || (meta && String(cached.version || "") !== String(meta.version || ""));
+      if (!cached) return true;
+      if (meta && meta.build_id && String(cached.build_id || "") !== String(meta.build_id)) return true;
+      return Boolean(meta && String(cached.version || "") !== String(meta.version || ""));
     });
     if (missingYms.length > 0) {
       const fetched = await Promise.all(
         missingYms.map(async ym => {
           const meta = monthMetaByYm.get(ym);
-          const sh = await fetchBacktestShard(meta ? meta.file : `${ym}.json`, meta ? meta.version : "");
+          const sh = await fetchBacktestShard(meta ? meta.file : `${ym}.json`, meta ? meta.version : "", {
+            expectedBuildId: meta?.build_id || "",
+            expectedSha256: meta?.sha256 || "",
+          });
           return [ym, sh];
         })
       );
@@ -561,14 +587,19 @@ async function runMultiDayCatchup() {
           const q = eod.quotes_by_code[code];
           if (!q || q.m1_bars || !q.has_m1) continue;
           try {
-            const mDoc = await fetchJson(`./data/minute/${d}/${code}.json`);
-            if (eod.batch_id && mDoc?.batch_id && eod.batch_id !== mDoc.batch_id) {
-              doc.minute_batch_id = mDoc.batch_id;
+            const bq = eod.batch_id ? `?b=${encodeURIComponent(eod.batch_id)}` : "";
+            const mDoc = await fetchJson(`./data/minute/${d}/${code}.json${bq}`);
+            const mBatch = String(mDoc?.batch_id || "");
+            if (eod.batch_id && mBatch !== String(eod.batch_id)) {
+              doc.minute_batch_id = mBatch || "__MISSING_BATCH__";
               break;
             }
             if (Array.isArray(mDoc?.bars)) q.m1_bars = mDoc.bars;
           } catch {
-            // Missing minute file stays undefined -> conservative fallback or pending verification
+            if (eod.batch_id) {
+              doc.minute_batch_id = "__FETCH_FAILED__";
+              break;
+            }
           }
         }
       }
