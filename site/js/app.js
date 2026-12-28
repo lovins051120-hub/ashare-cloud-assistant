@@ -528,34 +528,80 @@ function getActiveCard() {
 
 async function runMultiDayCatchup() {
   if (!state.account || !state.manifest) return;
-  const settledDates = (state.manifest.settled_dates || [])
-    .filter(d => d > String(state.account.lastSettledDate || ""))
-    .sort();
-  if (settledDates.length === 0) return;
+  const lastSettled = String(state.account.lastSettledDate || "");
+  const latestDate = String(state.manifest.latest_trade_date || "");
+  let tradingCalendar = null;
+  try {
+    const calDoc = await fetchJson("./data/trading_calendar.json");
+    if (Array.isArray(calDoc?.trading_days)) tradingCalendar = calDoc.trading_days;
+    else if (Array.isArray(calDoc)) tradingCalendar = calDoc;
+  } catch {
+    tradingCalendar = null;
+  }
+
+  const settledSet = new Set(state.manifest.settled_dates || []);
+  const targetDates = tradingCalendar
+    ? tradingCalendar.filter(d => d > lastSettled && (!latestDate || d <= latestDate)).sort()
+    : (state.manifest.settled_dates || []).filter(d => d > lastSettled).sort();
+  if (targetDates.length === 0) return;
 
   const docs = [];
-  for (const d of settledDates) {
+  for (const d of targetDates) {
+    if (!settledSet.has(d)) break; // Stop immediately on missing intermediate trading day
     try {
       const doc = await fetchJson(`./data/history/${d}.json`);
+      // Lazy-load per-code full-day 1-min OHLCV bars ONLY for held/pending stocks & check batch_id
+      const eod = doc?.eod_settlement;
+      if (eod && eod.quotes_by_code) {
+        const neededCodes = new Set([
+          ...(state.account.positions || []).map(p => p.code),
+          ...(state.account.pendingOrders || []).filter(o => o.tradeDate <= d).map(o => o.code),
+        ]);
+        for (const code of neededCodes) {
+          const q = eod.quotes_by_code[code];
+          if (!q || q.m1_bars || !q.has_m1) continue;
+          try {
+            const mDoc = await fetchJson(`./data/minute/${d}/${code}.json`);
+            if (eod.batch_id && mDoc?.batch_id && eod.batch_id !== mDoc.batch_id) {
+              doc.minute_batch_id = mDoc.batch_id;
+              break;
+            }
+            if (Array.isArray(mDoc?.bars)) q.m1_bars = mDoc.bars;
+          } catch {
+            // Missing minute file stays undefined -> conservative fallback or pending verification
+          }
+        }
+      }
       docs.push(doc);
     } catch {
-      // Skip unreachable day cleanly without breaking remaining replay
+      break;
     }
   }
-  if (docs.length === 0) return;
 
   const cfg = eng.buildEffectiveAccountCfg(state.settings);
+  const availDates = (state.manifest.available_dates || []).sort();
   const res = eng.replayMissedEodDays(state.account, docs, {
     feesCfg: cfg.fees,
     maxPositions: cfg.max_positions,
     maxDrawdownPausePct: cfg.risk.max_drawdown_pause_pct,
     riskCfg: cfg.risk,
+    tradingCalendar,
+    latestTradeDate: latestDate,
+    oldestArchiveDate: availDates[0] || "",
   });
   if (res.settledDates.length > 0) {
     state.account = res.account;
     st.saveLocalAccount(null, state.account);
     const lastD = res.settledDates[res.settledDates.length - 1];
     state.catchupNotice = `已自动完成 ${res.settledDates.length} 个交易日收盘模拟结算（最新至 ${lastD}）`;
+  }
+  if (res.blockedDate) {
+    const whyMap = {
+      MISSING_HISTORY_DAY: `交易日 ${res.blockedDate} 缺少收盘结算归档，已暂停推进（保持停在 ${state.account.lastSettledDate || "初始"}）待补齐后重试`,
+      BATCH_MISMATCH: `交易日 ${res.blockedDate} 分钟行情与日终批次不一致，已暂停结算请刷新页面重试`,
+      OUT_OF_ARCHIVE_WINDOW: `交易日 ${res.blockedDate} 已超出 60 日滚动归档窗口，请手动核对或重置模拟账本`,
+    };
+    state.catchupNotice = whyMap[res.blockedReason] || `结算暂停于 ${res.blockedDate}（${res.blockedReason}）`;
   }
 }
 
@@ -2117,9 +2163,19 @@ function wireEvents() {
           buyDate: card.target_trade_date,
         });
       } else {
+        const nowBjStr = new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Shanghai", hour12: false });
+        const slotKey = card.slot || "close_decision";
+        const confirmCutoff = slotKey === "midday" ? "12:55:00" : "14:45:00";
+        if (nowBjStr > confirmCutoff && !evalRes.postCutoffMode) {
+          alert(`当前已过${slotKey === "midday" ? "午盘 12:55" : "尾盘 14:45"}确认截止线，无法挂模拟买单。`);
+          return;
+        }
+        const sigVisible = String(card.published_at_bj || card.run_time_bj || "").slice(-8) || nowBjStr;
+        const orderId = `${card.target_trade_date}:BUY:${sig.code}:${slotKey}:${Date.now()}`;
         state.account = eng.queuePendingOrder(state.account, {
+          orderId,
           tradeDate: card.target_trade_date,
-          sourceSlot: card.slot || "close_decision",
+          sourceSlot: slotKey,
           side: "BUY",
           code: sig.code,
           name: sig.name,
@@ -2132,10 +2188,13 @@ function wireEvents() {
           maxBuyPrice: sig.max_buy_price,
           stopLoss: sig.stop_loss,
           takeProfit: sig.take_profit,
+          signalTimeBj: String(card.compute_done_time_bj || card.run_time_bj || "").slice(-8),
+          signalVisibleTimeBj: sigVisible,
+          confirmedAtBj: nowBjStr,
           reason: sig.reason,
         });
         st.saveLocalAccount(null, state.account);
-        alert(`已将 ${sig.name}(${sig.code}) ${sig.shares}股 加入今日${card.slot === "midday" ? "午盘" : "尾盘"}挂单，20:30 收盘自动结算。`);
+        alert(`已将 ${sig.name}(${sig.code}) ${sig.shares}股 加入今日${slotKey === "midday" ? "午盘" : "尾盘"}模拟挂单（确认时刻 ${nowBjStr}），20:30 按确认后首个完整分钟模拟结算。`);
         renderAll();
       }
       return;
@@ -2144,18 +2203,31 @@ function wireEvents() {
     if (action === "confirm-sell") {
       const card = getActiveCard();
       try {
-        state.account = eng.applyManualSell(
-          state.account,
-          {
-            code: target.dataset.code,
-            price: Number(target.dataset.price),
-            sellDate: state.manifest?.latest_trade_date,
-            triggerSource: card?.slot === "midday" ? "midday" : "close_decision",
-            reason: target.dataset.reason || (card?.slot === "midday" ? "确认11:35午盘卖出提示" : "确认14:30尾盘卖出提示"),
-          },
-          getEffectiveFees()
-        );
+        const sellDate = String(card?.target_trade_date || state.manifest?.latest_trade_date || "");
+        const code = String(target.dataset.code || "").trim().slice(-6);
+        state.account = eng.unlockPositionsForTradingDay(state.account, sellDate);
+        const availSell = eng.getAvailableSellableShares(state.account, code);
+        if (availSell <= 0) {
+          throw new Error("T+1 限制：当前无可用可卖股数（当日买入次日可卖或已有活跃卖单占用）");
+        }
+        const nowBjStr = new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Shanghai", hour12: false });
+        const slotKey = card?.slot === "midday" ? "midday" : "close_decision";
+        const sigVisible = String(card?.published_at_bj || card?.run_time_bj || "").slice(-8) || nowBjStr;
+        const orderId = `${sellDate}:SELL:${code}:${slotKey}:${Date.now()}`;
+        state.account = eng.queuePendingOrder(state.account, {
+          orderId,
+          tradeDate: sellDate,
+          sourceSlot: slotKey,
+          side: "SELL",
+          code,
+          shares: availSell,
+          refPrice: Number(target.dataset.price),
+          signalVisibleTimeBj: sigVisible,
+          confirmedAtBj: nowBjStr,
+          reason: target.dataset.reason || (slotKey === "midday" ? "确认11:35午盘卖出提示" : "确认14:30尾盘卖出提示"),
+        });
         st.saveLocalAccount(null, state.account);
+        alert(`已挂出 ${code} ${availSell}股 ${slotKey === "midday" ? "午盘" : "尾盘"}模拟卖单（确认时刻 ${nowBjStr}），20:30 盘后按确认后分钟线模拟结算；如需按真实券商成交价记账请用“账户”页手工补录。`);
         renderAll();
       } catch (err) {
         alert(err.message);

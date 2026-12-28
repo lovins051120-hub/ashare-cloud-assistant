@@ -320,22 +320,25 @@ def test_dynamic_custom_capital_sizing_across_tiers(capital: float) -> None:
         total_equity=capital,
         account_cfg=account_cfg,
     )
-    assert res["eligible"] is True
-    assert res["shares"] >= 100
-    assert res["shares"] % 100 == 0
-    assert res["cash_needed"] <= capital + 1e-6
-
     if capital < a_min:
         # 2000 RMB (< A_min): never deadlocks, allows 100 shares with high-fee reminder
+        assert res["eligible"] is True
         assert res["shares"] == 100
         assert res["high_fee_warning"] is True
     elif capital == 5000.0:
-        # Split budget 2500 -> 200 shares = 2240 < 2875 -> auto-consolidates to 1 slot (400 shares = 4480)
-        assert res["consolidated"] is True
-        assert res["shares"] == 400
-        assert res["high_fee_warning"] is False
+        # Revised Option A: 2-slot normal hard single cap = 65% (3250 RMB); @11.20 2 lots=2240<2875 & 3 lots=3360>3250 -> rejected rather than breaching 65%!
+        assert res["eligible"] is False
+        # Whereas @10.00 (3 lots = 3000 <= 3250 and >= 2875) OR 1-slot mode passes cleanly!
+        res_10 = calc_single_order_size(10.00, remaining_cash=capital, remaining_slots=2, total_equity=capital, account_cfg=account_cfg)
+        assert res_10["eligible"] is True and res_10["shares"] == 300 and res_10["consolidated"] is True
+        res_1slot = calc_single_order_size(11.20, remaining_cash=capital, remaining_slots=1, total_equity=capital, account_cfg=account_cfg)
+        assert res_1slot["eligible"] is True and res_1slot["shares"] == 400
     else:
         # >= 10000 RMB splits cleanly into 2 slots without needing consolidation
+        assert res["eligible"] is True
+        assert res["shares"] >= 100
+        assert res["shares"] % 100 == 0
+        assert res["cash_needed"] <= capital + 1e-6
         assert res["consolidated"] is False
         assert res["high_fee_warning"] is False
 
@@ -1055,11 +1058,13 @@ def test_elastic_2slot_sizing_option_b_and_all_in_consolidation() -> None:
     assert s_elastic["consolidated"] is False
 
     # 18,888 RMB free5, 2 slots, stock @ 135.00 (1 lot ~ 13,521 = 71.6% > 65%):
-    # MUST allow full-cash consolidation (consolidated=True, 100 shares all-in)
+    # Revised Option A CLOSES the old 65%->100% fallback breach in 2-slot mode!
     s_allin = calc_single_order_size(135.00, remaining_cash=18888.0, remaining_slots=2, total_equity=18888.0, account_cfg=free5_cfg)
-    assert s_allin["eligible"] is True
-    assert s_allin["shares"] == 100
-    assert s_allin["consolidated"] is True
+    assert s_allin["eligible"] is False
+    assert s_allin["blocked_code"] == "EXCEEDS_SINGLE_CAP"
+    # In explicit 1-slot mode, 100% single stock is permitted
+    s_1slot = calc_single_order_size(135.00, remaining_cash=18888.0, remaining_slots=1, total_equity=18888.0, account_cfg=free5_cfg)
+    assert s_1slot["eligible"] is True and s_1slot["shares"] == 100
 
     # 10,000 RMB standard 5-RMB min comm, 2 slots, stock @ 55.00 (1 lot ~ 5,511 = 55.1% <= 65%, leftover ~ 4,489 >= 2,875):
     # MUST keep consolidated=False so slot #2 can buy a 40 RMB stock with remaining 4,489 RMB!
@@ -1068,12 +1073,11 @@ def test_elastic_2slot_sizing_option_b_and_all_in_consolidation() -> None:
     assert s_std_elastic["shares"] == 100
     assert s_std_elastic["consolidated"] is False
 
-    # 10,000 RMB standard 5-RMB min comm, 2 slots, stock @ 72.00 (1 lot ~ 7,212 > 65% and leftover 2,788 < 2,875):
-    # MUST consolidate (consolidated=True, 100 shares)
+    # 10,000 RMB standard 5-RMB min comm, 2 slots, stock @ 72.00 (1 lot ~ 7,212 > 65%):
+    # Revised Option A rejects 2-slot breach instead of jumping to 72% all-in!
     s_std_allin = calc_single_order_size(72.00, remaining_cash=10000.0, remaining_slots=2, total_equity=10000.0, account_cfg=account_cfg)
-    assert s_std_allin["eligible"] is True
-    assert s_std_allin["shares"] == 100
-    assert s_std_allin["consolidated"] is True
+    assert s_std_allin["eligible"] is False
+    assert s_std_allin["blocked_code"] == "EXCEEDS_SINGLE_CAP"
 
 
 def test_trailing_stop_ratchet_classification_and_split_peak_scaling() -> None:

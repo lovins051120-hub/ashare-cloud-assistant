@@ -223,11 +223,11 @@ def test_eod_matching_stop_priority_limit_down_clamp_rollover_and_buy_rules(tmp_
             "rollover_reason": "",
         }
     )
-    # Also test 14:30 BUY order voided on close < ma5 AND another BUY filled after SELL frees cash!
+    # Also test 14:30 BUY order voided on exceeding max_buy_price AND another BUY filled after SELL frees cash!
     set_pending_orders(
         state,
         [
-            {"order_id": "2026-12-25:BUY:600200", "trade_date": "2026-12-25", "side": "BUY", "code": "600200", "name": "破五日线股", "board_code": "BK2", "board_name": "稀土", "score": 90.0, "ma5": 10.00, "shares": 400, "ref_price": 10.10, "max_buy_price": 10.25, "stop_loss": 9.60, "take_profit": 10.91, "abandon_rule": "", "reason": "测试"},
+            {"order_id": "2026-12-25:BUY:600200", "trade_date": "2026-12-25", "side": "BUY", "code": "600200", "name": "超上限股", "board_code": "BK2", "board_name": "稀土", "score": 90.0, "ma5": 10.00, "shares": 400, "ref_price": 10.30, "max_buy_price": 10.25, "stop_loss": 9.60, "take_profit": 10.91, "abandon_rule": "", "reason": "测试"},
             {"order_id": "2026-12-25:BUY:600201", "trade_date": "2026-12-25", "side": "BUY", "code": "600201", "name": "合规买股", "board_code": "BK3", "board_name": "电力", "score": 80.0, "ma5": 10.00, "shares": 400, "ref_price": 10.10, "max_buy_price": 10.25, "stop_loss": 9.60, "take_profit": 10.91, "abandon_rule": "", "reason": "测试"},
         ],
         target_trade_date="2026-12-25",
@@ -237,7 +237,7 @@ def test_eod_matching_stop_priority_limit_down_clamp_rollover_and_buy_rules(tmp_
         target_trade_date="2026-12-25",
         daily_bars_by_code={
             "600100": {"open": 10.00, "high": 10.90, "low": 9.40, "close": 10.20, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
-            "600200": {"open": 10.10, "high": 10.20, "low": 9.85, "close": 9.90, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},  # close < ma5 (10.00) -> VOID!
+            "600200": {"open": 10.10, "high": 10.35, "low": 9.85, "close": 10.30, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
             "600201": {"open": 10.00, "high": 10.20, "low": 9.95, "close": 10.15, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
         },
         benchmark_closes={"000001": 3500.0},
@@ -260,7 +260,7 @@ def test_eod_matching_stop_priority_limit_down_clamp_rollover_and_buy_rules(tmp_
         buy_tr["gross_amount"] + buy_tr["commission"] + buy_tr["transfer_fee"],
         abs=1e-6,
     )
-    assert any(v["code"] == "600200" and "5日线" in v["reason"] for v in res["voided_orders"])
+    assert any(v["code"] == "600200" and "追高上限" in v["reason"] for v in res["voided_orders"])
 
     # Same-day idempotent rerun must NOT duplicate trades or mutate cash
     cash_after = state["cash"]
@@ -420,13 +420,13 @@ def test_buy_void_limit_up_chase_cap_stepdown_and_dividend_fallback() -> None:
     cfg = load_account_config()
     settings = load_settings()
 
-    # 1. BUY sealed at limit-up -> voided; BUY > max_buy_price -> voided; BUY slight cash shortfall -> steps down 100 shares
+    # 1. One-word limit-up -> voided; BUY > max_buy_price -> voided; BUY slight cash shortfall -> steps down 100 shares
     st = init_account_state(6000.0, as_of_date="2026-12-24")
     set_pending_orders(
         st,
         [
-            {"order_id": "2026-12-25:BUY:600601", "trade_date": "2026-12-25", "side": "BUY", "code": "600601", "name": "封板股", "board_code": "BK1", "board_name": "半导体", "score": 95.0, "ma5": 10.0, "shares": 400, "ref_price": 10.50, "max_buy_price": 10.90, "stop_loss": 9.98, "take_profit": 11.34, "abandon_rule": "", "reason": "测试"},
-            {"order_id": "2026-12-25:BUY:600602", "trade_date": "2026-12-25", "side": "BUY", "code": "600602", "name": "超上限股", "board_code": "BK2", "board_name": "稀土", "score": 90.0, "ma5": 10.0, "shares": 400, "ref_price": 10.50, "max_buy_price": 10.66, "stop_loss": 9.98, "take_profit": 11.34, "abandon_rule": "", "reason": "测试"},
+            {"order_id": "2026-12-25:BUY:600601", "trade_date": "2026-12-25", "side": "BUY", "code": "600601", "name": "一字封板股", "board_code": "BK1", "board_name": "半导体", "score": 95.0, "ma5": 10.0, "shares": 400, "ref_price": 11.00, "max_buy_price": 11.00, "stop_loss": 9.98, "take_profit": 11.34, "abandon_rule": "", "reason": "测试"},
+            {"order_id": "2026-12-25:BUY:600602", "trade_date": "2026-12-25", "side": "BUY", "code": "600602", "name": "超上限股", "board_code": "BK2", "board_name": "稀土", "score": 90.0, "ma5": 10.0, "shares": 400, "ref_price": 10.70, "max_buy_price": 10.66, "stop_loss": 9.98, "take_profit": 11.34, "abandon_rule": "", "reason": "测试"},
             {"order_id": "2026-12-25:BUY:600603", "trade_date": "2026-12-25", "side": "BUY", "code": "600603", "name": "微差降手股", "board_code": "BK3", "board_name": "电力", "score": 85.0, "ma5": 10.0, "shares": 600, "ref_price": 10.00, "max_buy_price": 10.15, "stop_loss": 9.50, "take_profit": 10.80, "abandon_rule": "", "reason": "测试"},
         ],
         target_trade_date="2026-12-25",
@@ -435,7 +435,7 @@ def test_buy_void_limit_up_chase_cap_stepdown_and_dividend_fallback() -> None:
         st,
         target_trade_date="2026-12-25",
         daily_bars_by_code={
-            "600601": {"open": 10.2, "high": 11.0, "low": 10.1, "close": 11.00, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
+            "600601": {"open": 11.0, "high": 11.0, "low": 11.0, "close": 11.00, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
             "600602": {"open": 10.2, "high": 10.8, "low": 10.1, "close": 10.75, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
             "600603": {"open": 10.0, "high": 10.1, "low": 9.95, "close": 10.05, "prev_close": 10.00, "volume_lots": 50000, "amount_yuan": 5e8},
         },
@@ -446,7 +446,7 @@ def test_buy_void_limit_up_chase_cap_stepdown_and_dividend_fallback() -> None:
         settings_cfg=settings,
     )
     void_map = {v["code"]: v["reason"] for v in res["voided_orders"]}
-    assert "封死涨停" in void_map["600601"]
+    assert "涨停" in void_map["600601"]
     assert "超过追高上限" in void_map["600602"]
     # 600603 wanted 600 shares @ 10.01 = 6006 + fee > 6000 -> auto stepped down to 500 shares = 5005 + fee <= 6000!
     assert len(st["positions"]) == 1
@@ -723,8 +723,7 @@ def test_public_track_midday_and_close_decision_coexistence_and_no_lookahead() -
     }
 
     # 2. Anti-lookahead EOD settlement:
-    #    - 600501 (midday) drops below ma5 (10.20 -> close 9.95) in afternoon -> MUST STILL FILL (no lookahead dodge!)
-    #    - 600502 (close_decision) drops below ma5 (10.00 -> close 9.85) -> voided per 14:50 close abandon rule
+    #    Neither 600501 (midday) nor 600502 (close_decision) is retroactively cancelled by 15:00 close < ma5!
     res_eod = settle_public_verification_track(
         st,
         target_trade_date="2026-12-25",
@@ -738,10 +737,10 @@ def test_public_track_midday_and_close_decision_coexistence_and_no_lookahead() -
         account_cfg=cfg,
         settings_cfg=settings,
     )
-    assert [p["code"] for p in st["positions"]] == ["600501"]
-    assert st["positions"][0]["sellable"] is False  # T+1 strictly locked
+    assert [p["code"] for p in st["positions"]] == ["600501", "600502"]
+    assert all(p["sellable"] is False for p in st["positions"])  # T+1 strictly locked
     assert any(t["code"] == "600501" and t["trigger_source"] == "midday" for t in res_eod["trades_today"])
-    assert any(v["code"] == "600502" and "5日线" in v["reason"] for v in res_eod["voided_orders"])
+    assert any(t["code"] == "600502" and t["trigger_source"] == "close_decision" for t in res_eod["trades_today"])
 
     # 3. Full-position midday (2 distinct-board stocks) leaves 0 slots at 14:30
     st_full = init_public_track_state(as_of_date="2026-12-24")
@@ -893,7 +892,7 @@ def test_public_track_and_paper_trailing_ma10_defensive_1slot_and_cooldown_resta
     assert st["positions"] == []
     assert res_d2["trades_today"][0]["trigger_source"] == "trailing_profit"
 
-    # 2. MA10 close exit
+    # 2. Causal MA10 close exit: Day 1 EOD marks pending_sell_rollover=True; Day 2 09:30 open executes rollover_sell!
     st_ma = init_public_track_state(as_of_date="2026-12-10")
     st_ma["cash_weight"] = 0.50
     st_ma["positions"] = [
@@ -916,11 +915,27 @@ def test_public_track_and_paper_trailing_ma10_defensive_1slot_and_cooldown_resta
         market_regime={"regime": "attack", "regime_code": 2},
         sentiment_score=60.0,
     )
+    assert len(st_ma["positions"]) == 1
+    assert st_ma["positions"][0]["pending_sell_rollover"] is True
+    assert "10日线" in st_ma["positions"][0]["rollover_reason"]
+    assert res_ma["trades_today"] == []
+    res_ma_d2 = settle_public_verification_track(
+        st_ma,
+        target_trade_date="2026-12-14",
+        daily_bars_by_code={
+            "600102": {"open": 9.55, "high": 9.70, "low": 9.50, "close": 9.60, "prev_close": 9.65, "ma10": 9.78, "volume_lots": 50000, "amount_yuan": 5e8}
+        },
+        benchmark_closes={"000001": 3400.0},
+        account_cfg=cfg,
+        settings_cfg=settings,
+        market_regime={"regime": "attack", "regime_code": 2},
+        sentiment_score=60.0,
+    )
     assert st_ma["positions"] == []
-    assert res_ma["trades_today"][0]["trigger_source"] == "close_exit"
-    assert "10日线" in res_ma["trades_today"][0]["reason"]
+    assert res_ma_d2["trades_today"][0]["trigger_source"] == "rollover_sell"
+    assert "10日线" in res_ma_d2["trades_today"][0]["reason"]
 
-    # 3. 4-index caution/bear blocks buys; 8% drawdown caps public_track to 1 slot with 1.00 weight (Option B)
+    # 3. 4-index caution/bear blocks buys; 8% drawdown caps public_track to 1 slot with 0.50 weight (Revised Option A)
     cand_pair = [
         {
             "code": "600201", "name": "龙A", "board_code": "BK1", "board_name": "半导体",
@@ -960,7 +975,7 @@ def test_public_track_and_paper_trailing_ma10_defensive_1slot_and_cooldown_resta
         market_regime={"regime": "attack", "regime_code": 2},
     )
     assert [o["code"] for o in sel_def["buy_signals"]] == ["600201"]
-    assert sel_def["buy_signals"][0]["slot_weight"] == 1.00
+    assert sel_def["buy_signals"][0]["slot_weight"] == 0.50
 
     # 4. 15% drawdown pause -> trigger day pause_trading_days=0 -> 9 days stays paused -> day 10 caution stays paused -> day 11 low sentiment stays paused -> day 12 attack + sentiment>=50 auto RISK_RESUME resetting cycle peak while preserving all_time_peak_unit_nav!
     st_cd = init_public_track_state(as_of_date="2026-11-30")

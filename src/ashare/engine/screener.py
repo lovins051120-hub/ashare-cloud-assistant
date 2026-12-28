@@ -206,34 +206,95 @@ def resolve_effective_max_positions(
     drawdown_mode: str = "cooldown",
     risk_cfg: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Resolve effective slot limit under 4-index trend gate & Option B drawdown defense."""
+    """Resolve effective slot limit and strictly monotonic exposure caps under 4-index gate & drawdown defense."""
     rcfg = risk_cfg or {}
+    sizing_mode = str(rcfg.get("sizing_mode") or "small_cap_monotonic").strip()
     caution_dd = float(rcfg.get("caution_drawdown_pct", 0.08))
     max_dd = float(rcfg.get("max_drawdown_pause_pct", 0.15))
+    normal_single = float(rcfg.get("normal_single_position_max_pct", rcfg.get("elastic_single_lot_max_equity_pct", 0.65)))
+    def_total = float(rcfg.get("defensive_max_total_exposure_pct", 0.50))
+    def_single = float(rcfg.get("defensive_max_single_position_pct", 0.50))
     base_max = 1 if int(base_max_positions) == 1 else 2
 
     if buy_paused:
-        return {"effective_max_positions": 0, "defensive_single_slot": False, "blocked_reason": "回撤熔断冷静期中，暂停新开仓"}
+        return {
+            "effective_max_positions": 0,
+            "defensive_single_slot": False,
+            "max_total_exposure_pct": 0.0,
+            "max_single_position_pct": 0.0,
+            "blocked_reason": "回撤熔断冷静期中，暂停新开仓",
+        }
     if regime != "attack":
         msg = (
             "四大指数全线跌破20日线，退潮空头期空仓观望"
             if regime == "bear"
             else "核心指数站上20日线数量未达进攻门槛，偏弱观望不开新仓"
         )
-        return {"effective_max_positions": 0, "defensive_single_slot": False, "blocked_reason": msg}
-    if drawdown_mode != "off" and float(live_cycle_dd) > max_dd:
         return {
             "effective_max_positions": 0,
             "defensive_single_slot": False,
-            "blocked_reason": f"本轮回撤{float(live_cycle_dd)*100:.1f}%超15%红线，暂停新开仓",
+            "max_total_exposure_pct": 0.0,
+            "max_single_position_pct": 0.0,
+            "blocked_reason": msg,
         }
-    if drawdown_mode != "off" and float(live_cycle_dd) >= caution_dd:
+    dd_val = max(0.0, float(live_cycle_dd))
+    if drawdown_mode != "off" and dd_val > max_dd + 1e-12:
+        return {
+            "effective_max_positions": 0,
+            "defensive_single_slot": False,
+            "max_total_exposure_pct": 0.0,
+            "max_single_position_pct": 0.0,
+            "blocked_reason": f"本轮回撤{dd_val*100:.1f}%超15%红线，暂停新开仓",
+        }
+
+    if sizing_mode == "risk_budget":
+        if drawdown_mode == "off" or dd_val < 0.05 - 1e-12:
+            return {
+                "effective_max_positions": base_max,
+                "defensive_single_slot": False,
+                "max_total_exposure_pct": 0.80,
+                "max_single_position_pct": 0.30,
+                "blocked_reason": "",
+            }
+        if dd_val < 0.08 - 1e-12:
+            return {
+                "effective_max_positions": base_max,
+                "defensive_single_slot": False,
+                "max_total_exposure_pct": 0.60,
+                "max_single_position_pct": 0.25,
+                "blocked_reason": "",
+            }
+        if dd_val < 0.12 - 1e-12:
+            return {
+                "effective_max_positions": base_max,
+                "defensive_single_slot": True,
+                "max_total_exposure_pct": 0.30,
+                "max_single_position_pct": 0.15,
+                "blocked_reason": "",
+            }
+        return {
+            "effective_max_positions": base_max,
+            "defensive_single_slot": True,
+            "max_total_exposure_pct": 0.15,
+            "max_single_position_pct": 0.10,
+            "blocked_reason": "",
+        }
+
+    if drawdown_mode != "off" and dd_val >= caution_dd - 1e-12:
         return {
             "effective_max_positions": 1,
             "defensive_single_slot": True,
+            "max_total_exposure_pct": min(1.0, def_total),
+            "max_single_position_pct": min(1.0, def_single, def_total),
             "blocked_reason": "",
         }
-    return {"effective_max_positions": base_max, "defensive_single_slot": False, "blocked_reason": ""}
+    return {
+        "effective_max_positions": base_max,
+        "defensive_single_slot": False,
+        "max_total_exposure_pct": 1.0,
+        "max_single_position_pct": 1.0 if base_max == 1 else min(1.0, normal_single),
+        "blocked_reason": "",
+    }
 
 
 def update_trailing_stop(
@@ -296,26 +357,157 @@ def calc_single_order_size(
     remaining_slots: int,
     total_equity: float,
     account_cfg: Mapping[str, Any],
+    max_single_position_pct: float | None = None,
+    max_total_exposure_pct: float | None = None,
+    current_exposure_value: float = 0.0,
+    frozen_pending_buy_cash: float = 0.0,
+    same_stock_exposure_value: float = 0.0,
+    stop_loss_price: float = 0.0,
+    max_buy_price: float = 0.0,
+    limit_ceiling_price: float = 0.0,
+    sizing_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Dynamic lot-aware position sizing with Option B elastic 50%->65% 2-slot preservation & all-in consolidation."""
+    """Lot-aware monotonic position sizing supporting Revised Option A (small_cap_monotonic) & risk_budget contrast.
+
+    Contract:
+      - `remaining_cash` is pre-freeze ledger cash when `frozen_pending_buy_cash > 0` (single deduction point!).
+      - In 2-slot mode or defensive mode (`max_single_position_pct < 1.0`), fallback NEVER breaches single/total caps.
+      - In `risk_budget` mode, discrete 100-share lots are verified against worst allowed fill price (`max(p_buf, max_buy_price)`)
+        with exact cent-rounded buy/sell fees and two-way slippage so planned loss never exceeds risk_budget_yuan.
+    """
     fees_cfg = account_cfg["fees"]
     risk_cfg = account_cfg.get("risk") or {}
+    eff_mode = str(sizing_mode or risk_cfg.get("sizing_mode") or "small_cap_monotonic").strip()
     elastic_pct = float(risk_cfg.get("elastic_single_lot_max_equity_pct", 0.65))
+    risk_budget_pct = float(risk_cfg.get("risk_budget_pct_per_trade", 0.01))
     lot_size = int(account_cfg.get("lot_size", 100))
     slip = float(fees_cfg.get("slippage_one_way_pct", 0.0010))
     f_max = float(fees_cfg["max_roundtrip_fee_pct"])
     a_min = calc_min_economic_amount(fees_cfg)
 
-    if remaining_slots <= 0 or remaining_cash <= 0 or ref_price <= 0:
-        return {"eligible": False, "shares": 0, "a_min": a_min, "reason": "无可用仓位或资金"}
+    available_cash = round_half_up(max(0.0, float(remaining_cash) - float(frozen_pending_buy_cash)), 2)
+
+    def _reject(code: str, msg: str, *, rt_pct: float = float("inf")) -> dict[str, Any]:
+        return {
+            "eligible": False,
+            "shares": 0,
+            "cash_needed": 0.0,
+            "available_cash": available_cash,
+            "a_min": a_min,
+            "rt_fee_pct": rt_pct,
+            "consolidated": False,
+            "high_fee_warning": False,
+            "blocked_code": code,
+            "reason": msg,
+        }
+
+    if remaining_slots <= 0 or available_cash <= 0 or ref_price <= 0:
+        return _reject("NO_SLOT_OR_CASH", "无可用仓位或资金")
+
+    eq = max(float(total_equity), 0.0)
+    cur_exp = max(float(current_exposure_value), 0.0)
+    frozen_buy = max(float(frozen_pending_buy_cash), 0.0)
+    same_exp = max(float(same_stock_exposure_value), 0.0)
+
+    if max_total_exposure_pct is not None:
+        max_total_yuan = round_half_up(eq * float(max_total_exposure_pct), 2)
+        if cur_exp >= max_total_yuan - 1e-6:
+            return _reject(
+                "OVER_DEFENSIVE_EXPOSURE",
+                f"当前持仓已达/超过总仓上限({float(max_total_exposure_pct)*100:.0f}%)，禁止超限增仓（已有超限持仓按风控线持有或由用户自行决定是否减仓）",
+            )
+        room_total = round_half_up(max(0.0, max_total_yuan - cur_exp - frozen_buy), 2)
+    else:
+        room_total = available_cash
+
+    if max_single_position_pct is not None:
+        cap_single = round_half_up(max(0.0, eq * float(max_single_position_pct) - same_exp), 2)
+    else:
+        cap_single = available_cash
+
+    effective_budget = round_half_up(min(available_cash, room_total, cap_single), 2)
+    if effective_budget <= 0:
+        return _reject("EXPOSURE_CAP_REACHED", "剩余仓位上限不足，暂停新增")
 
     p_buf = round_half_up(ref_price * (1.0 + slip), 2)
-    budget_split = remaining_cash / remaining_slots
+    if float(limit_ceiling_price or 0.0) > 0:
+        p_buf = round_half_up(max(p_buf, float(limit_ceiling_price)), 2)
+
+    # ---- Mode 2: Strict Risk-Budget Contrast Mode (exact post-lot discrete loss verification) ----
+    if eff_mode == "risk_budget":
+        worst_buy_px = round_half_up(max(p_buf, float(max_buy_price or 0.0)), 2)
+        sl_px = round_half_up(float(stop_loss_price or 0.0), 2)
+        if sl_px <= 0 or sl_px >= worst_buy_px - 1e-6:
+            return _reject("INVALID_STOP_LOSS", "严格风险预算模式要求止损价必须存在且低于允许的最高含滑点买价")
+        stop_sell_px = round_half_up(sl_px * (1.0 - slip), 2)
+        risk_budget_yuan = round_half_up(eq * risk_budget_pct, 2)
+
+        shares = max_affordable_lots(worst_buy_px, effective_budget, fees_cfg, lot_size=lot_size)
+        planned_loss = 0.0
+        while shares >= lot_size:
+            b_gross = round_half_up(shares * worst_buy_px, 2)
+            b_fee = calc_buy_fee(b_gross, fees_cfg)["total"]
+            s_gross = round_half_up(shares * stop_sell_px, 2)
+            s_fee = calc_sell_fee(s_gross, fees_cfg)["total"]
+            loss_try = round_half_up((b_gross + b_fee) - (s_gross - s_fee), 2)
+            if loss_try <= risk_budget_yuan + 1e-9 and (b_gross + b_fee) <= effective_budget + 1e-9:
+                planned_loss = loss_try
+                break
+            shares -= lot_size
+
+        if shares < lot_size:
+            return _reject(
+                "RISK_BUDGET_LOT_EXCEEDED",
+                f"按最高成交价{worst_buy_px:.2f}与止损{sl_px:.2f}测算，一手计划损失超过风险预算{risk_budget_yuan:.2f}元或单股上限",
+            )
+
+        gross_worst = round_half_up(shares * worst_buy_px, 2)
+        rt_pct = roundtrip_fee_pct(gross_worst, fees_cfg)
+        high_fee_warning = rt_pct > f_max + 1e-12
+        if high_fee_warning and eq >= a_min:
+            return _reject(
+                "FEE_CAP_EXCEEDED",
+                f"严格风控定额后金额{gross_worst:.0f}元往返费率{rt_pct*100:.2f}%超上限{f_max*100:.2f}%",
+                rt_pct=round(rt_pct, 6),
+            )
+        buy_fee_worst = calc_buy_fee(gross_worst, fees_cfg)["total"]
+        cash_needed = round_half_up(gross_worst + buy_fee_worst, 2)
+        return {
+            "eligible": True,
+            "shares": shares,
+            "p_buf": worst_buy_px,
+            "worst_buy_px": worst_buy_px,
+            "gross_ref": round_half_up(shares * ref_price, 2),
+            "cash_needed": cash_needed,
+            "available_cash": available_cash,
+            "planned_loss": planned_loss,
+            "risk_budget_yuan": risk_budget_yuan,
+            "rt_fee_pct": round(rt_pct, 6),
+            "consolidated": False,
+            "high_fee_warning": high_fee_warning,
+            "a_min": a_min,
+            "blocked_code": "",
+            "reason": "",
+        }
+
+    # ---- Mode 1: Revised Option A (small_cap_monotonic — zero 65%/50% breach, explicit fee-cap notice) ----
+    if eq >= a_min and available_cash < a_min - 1e-9:
+        return _reject(
+            "FRAGMENT_CASH",
+            f"可用现金{available_cash:.0f}元低于最低经济成交额{a_min}元，不开碎片仓",
+        )
+    if eq >= a_min and effective_budget < a_min - 1e-9:
+        return _reject(
+            "DEFENSIVE_FEE_CAP",
+            f"当前仓位上限{effective_budget:.0f}元低于最低经济成交额{a_min}元（往返费率>{f_max*100:.2f}%），本阶段自动空仓观望（免5券商可在设置调整最低佣金）",
+        )
+
+    budget_split = round_half_up(min(available_cash / remaining_slots, effective_budget), 2)
     shares = max_affordable_lots(p_buf, budget_split, fees_cfg, lot_size=lot_size)
     consolidated = False
 
     if remaining_slots > 1 and (shares < lot_size or round_half_up(shares * ref_price, 2) < a_min):
-        # Option B Step 1: Elastic minimum economic lot(s) <= 65% equity keeping slot #2 open if leftover >= a_min
+        # Elastic step respecting hard single-stock cap (NEVER breaches effective_budget!)
         elastic_lots = 1
         while elastic_lots < 1000 and round_half_up(elastic_lots * lot_size * ref_price, 2) < a_min:
             elastic_lots += 1
@@ -324,59 +516,66 @@ def calc_single_order_size(
         elastic_cash = round_half_up(elastic_gross_buf + calc_buy_fee(elastic_gross_buf, fees_cfg)["total"], 2)
         elastic_gross_ref = round_half_up(elastic_shares * ref_price, 2)
         elastic_rt = roundtrip_fee_pct(elastic_gross_ref, fees_cfg)
-        elastic_limit = round_half_up(total_equity * elastic_pct, 2)
-        leftover = round_half_up(remaining_cash - elastic_cash, 2)
+        hard_single_cap = round_half_up(min(eq * elastic_pct, effective_budget), 2)
+        leftover = round_half_up(available_cash - elastic_cash, 2)
 
         if (
-            elastic_cash <= remaining_cash + 1e-9
-            and elastic_cash <= elastic_limit + 1e-9
+            elastic_cash <= available_cash + 1e-9
+            and elastic_cash <= hard_single_cap + 1e-9
             and leftover >= a_min
-            and (elastic_rt <= f_max + 1e-12 or total_equity < a_min)
+            and (elastic_rt <= f_max + 1e-12 or eq < a_min)
         ):
             shares = elastic_shares
             consolidated = False
-        elif remaining_cash >= a_min or total_equity < a_min:
-            # Option B Step 2: Allow full single-stock all-in consolidation up to remaining_cash
-            shares = max_affordable_lots(p_buf, remaining_cash, fees_cfg, lot_size=lot_size)
-            consolidated = True
+        elif effective_budget >= a_min or eq < a_min:
+            # Bounded single-slot fallback strictly capped by effective_budget (NO 100% breach in 2-slot mode!)
+            bounded_cap = round_half_up(min(available_cash, hard_single_cap), 2)
+            shares = max_affordable_lots(p_buf, bounded_cap, fees_cfg, lot_size=lot_size)
+            consolidated = shares >= lot_size and (available_cash - round_half_up(shares * p_buf, 2)) < a_min
 
     if shares < lot_size:
-        return {
-            "eligible": False,
-            "shares": 0,
-            "a_min": a_min,
-            "reason": "可用现金买不起一手（已预留滑点与买方手续费）",
-        }
+        one_lot_cost = round_half_up(lot_size * p_buf + calc_buy_fee(round_half_up(lot_size * p_buf, 2), fees_cfg)["total"], 2)
+        reject_cap = round_half_up(min(effective_budget, eq * elastic_pct), 2) if remaining_slots > 1 else effective_budget
+        if one_lot_cost > reject_cap + 1e-9 and one_lot_cost <= available_cash + 1e-9:
+            return _reject(
+                "EXCEEDS_SINGLE_CAP",
+                f"一手需约{one_lot_cost:.0f}元超过单股/防御仓位上限{reject_cap:.0f}元，严守仓位红线不超配",
+            )
+        return _reject("INSUFFICIENT_FOR_ONE_LOT", "可用现金买不起一手（已预留滑点与买方手续费）")
 
     gross_ref = round_half_up(shares * ref_price, 2)
     rt_pct = roundtrip_fee_pct(gross_ref, fees_cfg)
     high_fee_warning = False
     if rt_pct > f_max + 1e-12:
-        if total_equity < a_min:
-            # Tiny custom equity (< A_min): allow max lots with explicit high-fee reminder instead of deadlocking.
+        if eq < a_min:
             high_fee_warning = True
         else:
-            # Total equity >= A_min (including leftover fragment cash after holding 1 position): reject fragment order.
-            return {
-                "eligible": False,
-                "shares": 0,
-                "a_min": a_min,
-                "reason": f"单笔{gross_ref:.0f}元往返费率{rt_pct*100:.2f}%超过上限{f_max*100:.2f}%，不开碎片仓",
-            }
+            return _reject(
+                "FEE_CAP_EXCEEDED",
+                f"单笔{gross_ref:.0f}元往返费率{rt_pct*100:.2f}%超过上限{f_max*100:.2f}%，不开碎片仓",
+                rt_pct=round(rt_pct, 6),
+            )
 
     gross_buf = round_half_up(shares * p_buf, 2)
     buy_fee_buf = calc_buy_fee(gross_buf, fees_cfg)["total"]
     cash_needed = round_half_up(gross_buf + buy_fee_buf, 2)
+    if cash_needed > effective_budget + 1e-9:
+        return _reject(
+            "EXCEEDS_SINGLE_CAP",
+            f"单笔资金{cash_needed:.0f}元超过仓位上限{effective_budget:.0f}元",
+        )
     return {
         "eligible": True,
         "shares": shares,
         "p_buf": p_buf,
         "gross_ref": gross_ref,
         "cash_needed": cash_needed,
+        "available_cash": available_cash,
         "rt_fee_pct": round(rt_pct, 6),
         "consolidated": consolidated,
         "high_fee_warning": high_fee_warning,
         "a_min": a_min,
+        "blocked_code": "",
         "reason": "",
     }
 
@@ -1690,7 +1889,7 @@ def generate_close_decision_signals(
     buy_signals: list[dict[str, Any]] = []
     watchlist: list[dict[str, Any]] = []
 
-    remaining_cash = round_half_up(max(0.0, available_cash - reserved_cash), 2)
+    frozen_cash_running = round_half_up(max(0.0, reserved_cash), 2)
     remaining_slots = slots_left
     a_min = calc_min_economic_amount(fees_cfg)
     can_buy_globally = len(buy_blocked_reasons) == 0
@@ -1732,10 +1931,16 @@ def generate_close_decision_signals(
         if can_buy_globally and remaining_slots > 0 and not missing:
             sizing = calc_single_order_size(
                 ref_price,
-                remaining_cash=remaining_cash,
+                remaining_cash=available_cash,
                 remaining_slots=remaining_slots,
                 total_equity=total_equity,
                 account_cfg=account_cfg,
+                max_single_position_pct=reg_eff["max_single_position_pct"],
+                max_total_exposure_pct=reg_eff["max_total_exposure_pct"],
+                current_exposure_value=live_mv,
+                frozen_pending_buy_cash=frozen_cash_running,
+                stop_loss_price=levels["stop_loss"],
+                max_buy_price=levels["max_buy_price"],
             )
             if sizing["eligible"]:
                 reason_txt = _build_plain_buy_reason(cand)
@@ -1743,7 +1948,7 @@ def generate_close_decision_signals(
                     reason_txt += f"（小本金提醒：单笔往返费率约{sizing['rt_fee_pct']*100:.2f}%）"
                 buy_signals.append(
                     {
-                        "order_id": f"{target_trade_date}:BUY:{code}",
+                        "order_id": f"{target_trade_date}:BUY:{code}:O01",
                         "trade_date": target_trade_date,
                         "source_slot": slot,
                         "signal_time_bj": now_time_bj,
@@ -1767,7 +1972,8 @@ def generate_close_decision_signals(
                         "consolidated": sizing["consolidated"],
                     }
                 )
-                remaining_cash = round_half_up(remaining_cash - sizing["cash_needed"], 2)
+                frozen_cash_running = round_half_up(frozen_cash_running + sizing["cash_needed"], 2)
+                remaining_cash = round_half_up(max(0.0, available_cash - frozen_cash_running), 2)
                 remaining_slots -= 1
                 if bk:
                     occupied_boards.add(bk)

@@ -312,8 +312,11 @@ export function runBacktestFromPack(
     benchmarkCode = "000001",
     benchmarkNames = DEFAULT_BENCHMARK_NAMES,
     entryMode = "close_t",
+    exitMode = null,
     drawdownMode = "cooldown",
+    maxPositions = null,
     userSettings = {},
+    accountCfg = null,
     accountDefaults = DEFAULT_ACCOUNT_CFG,
     maxHoldTradingDays = null,
   } = {}
@@ -325,6 +328,10 @@ export function runBacktestFromPack(
   }
   if (entryMode !== "close_t" && entryMode !== "open_t1") {
     return fail(`不支持的入场方式: ${entryMode}`);
+  }
+  const effExitMode = exitMode === null || exitMode === undefined ? entryMode : String(exitMode);
+  if (effExitMode !== "close_t" && effExitMode !== "open_t1") {
+    return fail(`不支持的离场方式: ${effExitMode}`);
   }
   if (drawdownMode !== "cooldown" && drawdownMode !== "lock" && drawdownMode !== "off") {
     return fail(`不支持的风控熔断模式: ${drawdownMode}`);
@@ -363,12 +370,18 @@ export function runBacktestFromPack(
     return fail(`回测区间 ${effStart} 至 ${effEnd} 内无交易日`);
   }
 
-  const cfg = buildEffectiveAccountCfg(userSettings, accountDefaults);
+  const effDefaults = accountCfg || accountDefaults;
+  const effUserSettings =
+    maxPositions !== null && maxPositions !== undefined
+      ? { ...(userSettings || {}), maxPositions }
+      : { ...(userSettings || {}) };
+  const cfg = buildEffectiveAccountCfg(effUserSettings, effDefaults);
   const feesCfg = cfg.fees;
   const riskCfg = cfg.risk || DEFAULT_ACCOUNT_CFG.risk;
   const slip = Number(feesCfg.slippage_one_way_pct ?? 0.0010);
   const fMax = Number(feesCfg.max_roundtrip_fee_pct ?? 0.0040);
-  const maxPositions = Number(cfg.max_positions ?? 2);
+  const maxPositionsEff = Number(cfg.max_positions ?? 2);
+  const lotSize = Number(cfg.lot_size ?? 100);
   const maxDdPct = Number(riskCfg.max_drawdown_pause_pct ?? 0.15);
   const cooldownDays = Number(riskCfg.cooldown_trading_days ?? 10);
   const resumeMinSent = Number(riskCfg.resume_min_sentiment ?? 50.0);
@@ -423,6 +436,7 @@ export function runBacktestFromPack(
   const trades = [];
   const navHistory = [];
   let totalFeesPaid = 0.0;
+  let openLimitBlockedCount = 0;
 
   const benchBases = {};
   for (const bc of BENCHMARK_CODES) benchBases[bc] = 0.0;
@@ -562,18 +576,19 @@ export function runBacktestFromPack(
       }
 
       const openP = Number(bar[1]);
-      const highP = Number(bar[2]);
       const pc = Number(bar[5]) || pos.last_close;
       const isStPos = Boolean(flags & 2);
       const { limitDown: ld, limitUp: lu } = calcLimitPrices(pc, code, isStPos, td, stChangeDate);
-      const oneWordLd = ld > 0 && highP <= ld + 1e-6;
+      // Strictly 09:30 open-only limit-down check (NEVER peek at afternoon highP!)
+      const openLd = ld > 0 && openP <= ld + 1e-6;
 
       let soldAtOpen = false;
       if (pos.sellable_shares > 0) {
-        if (oneWordLd) {
-          if (pos.pending_sell_rollover || openP <= pos.stop_loss) {
+        if (openLd) {
+          if (pos.pending_sell_rollover || (pos.stop_loss > 0 && openP <= pos.stop_loss)) {
             pos.pending_sell_rollover = true;
-            pos.rollover_reason = pos.rollover_reason || "一字跌停卖不出顺延";
+            pos.rollover_reason = pos.rollover_reason || "开盘封跌停卖不出顺延";
+            openLimitBlockedCount += 1;
           }
         } else if (pos.pending_sell_rollover) {
           recordSell(pos, td, openP, ld, lu, "rollover_sell", pos.rollover_reason || "跌停顺延开盘卖出");
@@ -591,7 +606,7 @@ export function runBacktestFromPack(
     }
     state.positions = afterOpenPositions;
 
-    // A4. open_t1 buys strictly using 09:30 open equity, open live_cycle_dd & Day-T queued regime
+    // A4. Execute pre-committed open_t1 buys strictly using 09:30 open price (NO afternoon lowP peek, NO open re-sizing!)
     if (entryMode === "open_t1" && pendingT1Buys.length > 0 && !state.buyPaused) {
       let openMv = 0.0;
       for (const p of state.positions) {
@@ -604,7 +619,7 @@ export function runBacktestFromPack(
       const effOpenPeak = Math.max(state.peakUnitNavExact, openNavExact);
       const openCycleDd = effOpenPeak > 0 ? Math.max(0.0, (effOpenPeak - openNavExact) / effOpenPeak) : 0.0;
       const regOpen = resolveEffectiveMaxPositions({
-        baseMaxPositions: maxPositions,
+        baseMaxPositions: maxPositionsEff,
         regime: pendingT1Regime,
         liveCycleDd: openCycleDd,
         buyPaused: Boolean(state.buyPaused),
@@ -623,40 +638,67 @@ export function runBacktestFromPack(
         if (!(flags & 1) || Boolean(flags & 2)) continue;
 
         const openP = Number(bar[1]);
-        const lowP = Number(bar[3]);
         const closeP = Number(bar[4]);
         const pc = Number(bar[5]) || openP;
         const { limitUp: lu } = calcLimitPrices(pc, code, false, td, stChangeDate);
-        if (lu > 0 && lowP >= lu - 1e-6) continue;
+        // Strictly 09:30 open-only limit-up check (NEVER peek at afternoon lowP!)
+        if (lu > 0 && openP >= lu - 1e-6) {
+          openLimitBlockedCount += 1;
+          continue;
+        }
 
-        // Ex-dividend coordinate conversion on Day T+1
+        // Ex-dividend coordinate conversion on Day T+1 (100% known BEFORE 09:15 open!)
         const sigClose = Number(order.signal_close);
         const dv = divsIdx.get(code)?.get(dayIdx);
         const hasDiv = Boolean(dv && (Number(dv[1]) > 0 || Number(dv[2]) > 0));
         const hasGap = sigClose > 0 && pc > 0 && sigClose - pc > 0.005 && pc / sigClose >= 0.05 && pc / sigClose < 1.0;
+        let adjSigClose = sigClose;
         let adjMaxBuy = Number(order.max_buy_price);
         let adjMa5 = Number(order.raw_ma5_equiv);
+        let adjStop = Number(order.stop_loss || 0);
+        let adjLimitCeil = Number(order.limit_ceiling_px || 0);
         if (hasDiv || hasGap) {
           const stockPs = hasDiv ? Number(dv[2]) : 0.0;
           const exFactor = pc > 0 && sigClose > 0 ? pc / sigClose : 1.0 + stockPs > 0 ? 1.0 / (1.0 + stockPs) : 1.0;
+          adjSigClose = roundHalfUp(sigClose * exFactor, 2);
           adjMaxBuy = roundHalfUp(adjMaxBuy * exFactor, 2);
           adjMa5 = roundHalfUp(adjMa5 * exFactor, 4);
+          adjStop = roundHalfUp(adjStop * exFactor, 2);
+          adjLimitCeil = roundHalfUp(adjLimitCeil * exFactor, 2);
         }
-
-        if (adjMaxBuy > 0 && openP > adjMaxBuy + 1e-6) continue;
-
-        const slotsLeftOpen = effMaxOpen - state.positions.length;
-        const sizing = calcSingleOrderSize(openP, {
-          remainingCash: state.cash,
-          remainingSlots: slotsLeftOpen,
-          totalEquity: curEqOpen,
-          accountCfg: cfg,
-        });
-        if (!sizing.eligible) continue;
 
         let execPx = roundHalfUp(openP * (1.0 + slip), 2);
         if (lu > 0) execPx = Math.min(execPx, lu);
-        const shares = sizing.shares;
+        if (adjMaxBuy > 0 && execPx > adjMaxBuy + 1e-6) continue;
+
+        // Pre-committed sizing strictly from Day-T equity & pre-09:15 ex-div limit ceiling (NEVER uses openP!)
+        const slotsLeftOpen = effMaxOpen - state.positions.length;
+        const curExpOpen = roundHalfUp(
+          state.positions.reduce((acc, p) => acc + p.shares * Number(p.buy_date === td ? p.entry_price : p.last_close), 0),
+          2
+        );
+        const sizingOpen = calcSingleOrderSize(adjSigClose > 0 ? adjSigClose : sigClose, {
+          remainingCash: state.cash,
+          remainingSlots: slotsLeftOpen,
+          totalEquity: Number(order.signal_equity || curEqOpen),
+          accountCfg: cfg,
+          maxSinglePositionPct: Math.min(
+            Number(regOpen.max_single_position_pct),
+            Number(order.max_single_position_pct ?? regOpen.max_single_position_pct)
+          ),
+          maxTotalExposurePct: Math.min(
+            Number(regOpen.max_total_exposure_pct),
+            Number(order.max_total_exposure_pct ?? regOpen.max_total_exposure_pct)
+          ),
+          currentExposureValue: curExpOpen,
+          stopLossPrice: adjStop,
+          maxBuyPrice: adjMaxBuy,
+          limitCeilingPrice: adjLimitCeil,
+        });
+        if (!sizingOpen.eligible) continue;
+
+        const shares = Number(sizingOpen.shares || 0);
+        if (shares < lotSize) continue;
         const gross = roundHalfUp(shares * execPx, 2);
         const f = calcBuyFee(gross, feesCfg);
         const netAmt = roundHalfUp(gross + f.total, 2);
@@ -674,6 +716,10 @@ export function runBacktestFromPack(
           tradeDate: td,
           stChangeDate,
         });
+        let posStopLoss = lv.stopLoss;
+        if (String(riskCfg.sizing_mode || "") === "risk_budget" && adjStop > 0 && adjStop < execPx) {
+          posStopLoss = Math.max(posStopLoss, adjStop);
+        }
         state.positions.push({
           code,
           shares,
@@ -689,7 +735,7 @@ export function runBacktestFromPack(
           peak_price: roundHalfUp(execPx, 2),
           trailing_stage: "initial",
           entry_is_open_t1_today: true,
-          stop_loss: lv.stopLoss,
+          stop_loss: posStopLoss,
           take_profit: lv.takeProfit,
           pending_sell_rollover: false,
           rollover_reason: "",
@@ -710,7 +756,7 @@ export function runBacktestFromPack(
           trigger_source: "open_t1",
           reason: `代理分${Number(order.score).toFixed(1)} 次日开盘`,
         });
-        if (sizing.consolidated || (curEqOpen >= aMin && state.cash < aMin)) break;
+        if (Boolean(sizingOpen.consolidated) || (curEqOpen >= aMin && state.cash < aMin)) break;
       }
     }
 
@@ -774,7 +820,10 @@ export function runBacktestFromPack(
           const hitHold = effMaxHold > 0 && pos.hold_days >= effMaxHold;
           if (hitMa10 || hitHold) {
             const why = hitMa10 ? "收盘跌破10日线" : `持仓满${effMaxHold}交易日`;
-            if (closedLd) {
+            if (effExitMode === "open_t1") {
+              pos.pending_sell_rollover = true;
+              pos.rollover_reason = `${why}，次日开盘卖出`;
+            } else if (closedLd) {
               pos.pending_sell_rollover = true;
               pos.rollover_reason = `${why} 收盘封跌停顺延`;
             } else {
@@ -803,7 +852,7 @@ export function runBacktestFromPack(
     const effB2Peak = Math.max(state.peakUnitNavExact, b2NavExact);
     const b2CycleDd = effB2Peak > 0 ? Math.max(0.0, (effB2Peak - b2NavExact) / effB2Peak) : 0.0;
     const regB2 = resolveEffectiveMaxPositions({
-      baseMaxPositions: maxPositions,
+      baseMaxPositions: maxPositionsEff,
       regime: regimeToday,
       liveCycleDd: b2CycleDd,
       buyPaused: Boolean(state.buyPaused),
@@ -821,6 +870,7 @@ export function runBacktestFromPack(
       if (entryMode === "close_t") {
         let remCash = state.cash;
         let remSlots = slotsLeft;
+        let curExpRunning = curMv;
         for (const cRow of nonHeldCands) {
           if (remSlots <= 0) break;
           const code = String(cRow[0]);
@@ -840,6 +890,10 @@ export function runBacktestFromPack(
             remainingSlots: remSlots,
             totalEquity: curEq,
             accountCfg: cfg,
+            maxSinglePositionPct: regB2.max_single_position_pct,
+            maxTotalExposurePct: regB2.max_total_exposure_pct,
+            currentExposureValue: curExpRunning,
+            stopLossPrice: stopLossV,
           });
           if (!sizing.eligible) continue;
 
@@ -854,6 +908,7 @@ export function runBacktestFromPack(
 
           state.cash = roundHalfUp(state.cash - netAmt, 2);
           remCash = state.cash;
+          curExpRunning = roundHalfUp(curExpRunning + gross, 2);
           remSlots -= 1;
           totalFeesPaid = roundHalfUp(totalFeesPaid + f.total, 2);
           state.positions.push({
@@ -900,12 +955,23 @@ export function runBacktestFromPack(
           const code = String(cRow[0]);
           const bar = barsIdx.get(code)?.get(dayIdx);
           if (!bar) continue;
+          const rawClose = Number(bar[4]);
+          const maxBuyV = Number(cRow[3]);
+          const stopLossV = Number(cRow[4]);
+          const pBufClose = roundHalfUp(rawClose * (1.0 + slip), 2);
+          const limitCeilingPx = maxBuyV > 0 ? roundHalfUp(Math.max(pBufClose, maxBuyV), 2) : pBufClose;
           queued.push({
             code,
             score: Number(cRow[1]),
             raw_ma5_equiv: Number(cRow[2]),
-            max_buy_price: Number(cRow[3]),
-            signal_close: Number(bar[4]),
+            max_buy_price: maxBuyV,
+            stop_loss: stopLossV,
+            take_profit: Number(cRow[5]),
+            signal_close: rawClose,
+            signal_equity: curEq,
+            max_single_position_pct: Number(regB2.max_single_position_pct),
+            max_total_exposure_pct: Number(regB2.max_total_exposure_pct),
+            limit_ceiling_px: limitCeilingPx,
           });
         }
         pendingT1Buys = queued;
@@ -1013,9 +1079,14 @@ export function runBacktestFromPack(
 
     navHistory.push({
       trade_date: td,
+      cash: roundHalfUp(state.cash, 2),
+      market_value: eodMv,
       equity: eodEq,
+      exposure_pct: eodEq > 0 ? roundHalfUp((eodMv / eodEq) * 100.0, 2) : 0.0,
       unit_nav: roundHalfUp(unitNavExact, 4),
       drawdown_pct: roundHalfUp(globalDdRatio * 100.0, 2),
+      cycle_drawdown_pct: roundHalfUp(cycleDdRatio * 100.0, 2),
+      global_drawdown_pct: roundHalfUp(globalDdRatio * 100.0, 2),
       sentiment: roundHalfUp(sentimentScore, 1),
       market_regime: regimeCodeToday,
       positions: state.positions.length,
@@ -1053,7 +1124,9 @@ export function runBacktestFromPack(
     trading_days_count: simIndices.length,
     initial_capital: roundHalfUp(initCap, 2),
     entry_mode: entryMode,
+    exit_mode: effExitMode,
     drawdown_mode: drawdownMode,
+    open_limit_blocked_count: openLimitBlockedCount,
     benchmark_code: benchmarkCode,
     benchmark_name: String((benchmarkNames && benchmarkNames[benchmarkCode]) || DEFAULT_BENCHMARK_NAMES[benchmarkCode] || benchmarkCode),
     final_equity: lastRow.equity,

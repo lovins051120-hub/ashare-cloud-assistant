@@ -27,9 +27,11 @@ if str(SRC_DIR) not in sys.path:
 from ashare.account.paper import (  # noqa: E402
     _apply_public_corporate_actions,
     apply_public_t_plus_one_unlock,
+    commit_settlement_atomically,
     load_or_init_public_track,
     load_public_track_nav,
     load_public_track_trades,
+    recover_interrupted_settlement,
     save_public_track_state,
     select_public_track_orders,
     set_public_pending_orders,
@@ -870,6 +872,16 @@ def run_slot(
     degraded_notes: list[str] = []
 
     now_dt = now_fn()
+    last_now_dt = now_dt
+
+    def _read_clock() -> datetime:
+        nonlocal last_now_dt
+        try:
+            last_now_dt = now_fn()
+        except StopIteration:
+            pass
+        return last_now_dt
+
     target_date = explicit_date.strip()[:10] if explicit_date else now_dt.strftime("%Y-%m-%d")
     ver_status = check_verification_status(
         snapshots_dir,
@@ -953,6 +965,7 @@ def run_slot(
 
         delay_after = slot_cfg.get("delay_after_bj")
         delayed = bool(delay_after and (not explicit_date) and now_dt.strftime("%H:%M:%S") > str(delay_after))
+        run_start_time_bj = now_dt.strftime("%Y-%m-%d %H:%M:%S")
         pre_fetch_time_bj = now_dt.strftime("%H:%M:%S")
 
         ver_status = check_verification_status(
@@ -965,6 +978,8 @@ def run_slot(
         if cal.needs_renewal_warning(target_date, threshold_days=30):
             renewal_warn = f"交易日历仅剩{cal.days_until_expiry(target_date)}天到期（截至{cal.max_day}），请及时更新data/calendar.json"
 
+        if not dry_run:
+            recover_interrupted_settlement(track_dir)
         pt_state, pt_created = load_or_init_public_track(track_dir, as_of_date=target_date)
         working_pt = copy.deepcopy(pt_state)
         if slot != "weekend":
@@ -1008,6 +1023,7 @@ def run_slot(
         pt_new_pending: list[dict[str, Any]] = []
         tracked_quotes_payload: dict[str, Any] | None = None
         eod_settlement_payload: dict[str, Any] | None = None
+        minute_bars_by_code: dict[str, dict[str, Any]] = {}
         write_hot_history = False
         save_pt = pt_created
         data_time = now_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -1239,7 +1255,7 @@ def run_slot(
                 if pt_div_rows_1430:
                     save_pt = True
 
-            post_fetch_time_bj = now_fn().strftime("%H:%M:%S")
+            post_fetch_time_bj = _read_clock().strftime("%H:%M:%S")
             effective_time_bj = max(pre_fetch_time_bj, post_fetch_time_bj)
             pt_sel = select_public_track_orders(
                 state=working_pt,
@@ -1392,6 +1408,24 @@ def run_slot(
                 cal=cal,
                 degraded_notes=degraded_notes,
             )
+
+            # Best-effort full-day 1-min OHLCV fetch for tracked scope (attached to daily_bars & archived lazily to site/data/minute/<date>/<code6>.json)
+            m1_target_codes = sorted(set(required_codes) | set(extra_tracked))
+            m1_failed = 0
+            for m_code in m1_target_codes:
+                q_info = public_eod_quotes.get(m_code) or {}
+                if q_info.get("suspended"):
+                    continue
+                try:
+                    m1_res = market_src.fetch_full_day_m1_ohlcv(m_code, expected_trade_date=target_date)
+                    if isinstance(m1_res, dict) and m1_res.get("bars"):
+                        minute_bars_by_code[m_code] = m1_res
+                        if m_code in daily_bars_by_code and daily_bars_by_code[m_code] is not None and m1_res.get("complete"):
+                            daily_bars_by_code[m_code]["m1_bars"] = list(m1_res["bars"])
+                except Exception:  # noqa: BLE001
+                    m1_failed += 1
+            if m1_failed > 0:
+                degraded_notes.append(f"盘后1分钟明细部分拉取降级({m1_failed}只)")
 
             zb_pool = _safe_degradable(lambda: market_src.fetch_broken_limit_pool(target_date), {"ok": False, "count": None, "zb_codes": []}, "炸板池", degraded_notes)
             yzt_perf = _safe_degradable(lambda: market_src.fetch_yesterday_zt_performance(target_date, prev_zt_codes=prev_zt_codes or None), {"ok": False, "prev_zt_cnt": None, "prev_zt_avg_pct": None}, "昨涨溢价", degraded_notes)
@@ -1622,11 +1656,18 @@ def run_slot(
         }
 
     # ==================== PERSIST SNAPSHOTS, PUBLIC_TRACK & SITE DATA ====================
-    run_time_bj = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    compute_done_time_bj = _read_clock().strftime("%Y-%m-%d %H:%M:%S")
+    run_time_bj = compute_done_time_bj
+    batch_id = f"{target_date}_{slot}_{compute_done_time_bj.replace('-', '').replace(':', '').replace(' ', 'T')}"
+    if eod_settlement_payload is not None:
+        eod_settlement_payload["batch_id"] = batch_id
     slot_payload: dict[str, Any] = {
         "slot": slot,
         "target_trade_date": target_date,
+        "batch_id": batch_id,
         "run_time_bj": run_time_bj,
+        "run_start_time_bj": run_start_time_bj,
+        "compute_done_time_bj": compute_done_time_bj,
         "data_time": data_time,
         "delayed": delayed,
         "degraded_notes": degraded_notes,
@@ -1655,7 +1696,10 @@ def run_slot(
         "meta": {
             "slot": slot,
             "target_trade_date": target_date,
+            "batch_id": batch_id,
             "run_time_bj": run_time_bj,
+            "run_start_time_bj": run_start_time_bj,
+            "compute_done_time_bj": compute_done_time_bj,
             "data_time": data_time,
             "delayed": delayed,
             "degraded_notes": degraded_notes,
@@ -1690,12 +1734,15 @@ def run_slot(
             if pt_div_rows_1430:
                 upsert_public_track_trades(pt_div_rows_1430, track_dir)
         elif slot == "afterhours":
-            save_public_track_state(working_pt, track_dir)
-            if pt_trades_today:
-                upsert_public_track_trades(pt_trades_today, track_dir)
             nav_row = (pt_settlement or {}).get("nav_row")
-            if nav_row:
-                upsert_public_track_nav(nav_row, track_dir)
+            commit_settlement_atomically(
+                track_dir,
+                batch_id=batch_id,
+                state=working_pt,
+                new_trades=pt_trades_today,
+                nav_row=nav_row,
+                is_public_track=True,
+            )
         elif save_pt:
             save_public_track_state(working_pt, track_dir)
 
@@ -1740,6 +1787,11 @@ def run_slot(
             slot=slot,
             target_trade_date=target_date,
             run_time_bj=run_time_bj,
+            run_start_time_bj=run_start_time_bj,
+            compute_done_time_bj=compute_done_time_bj,
+            batch_id=batch_id,
+            trading_calendar_days=list(cal._days),
+            minute_bars_by_code=minute_bars_by_code if slot == "afterhours" else None,
             slot_payload=slot_payload,
             public_track_state=working_pt,
             public_track_nav_rows=load_public_track_nav(track_dir),

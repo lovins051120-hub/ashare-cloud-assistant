@@ -658,6 +658,31 @@ def fetch_daily_kline(
     raise HttpFetchError(f"日线K线获取失败({secid}): {'; '.join(errors)}")
 
 
+def fetch_full_day_m1_ohlcv(
+    code: str,
+    *,
+    expected_trade_date: str,
+) -> dict[str, Any]:
+    """Fetch complete 09:30-15:00 1-minute OHLCV bars from Tencent mkline and convert [0,1,3,4,2,5]."""
+    from ashare.config import now_beijing
+    from ashare.engine.intraday_sim import parse_tx_m1_rows
+
+    tx_sym = stock_to_tx_code(code)
+    fetched_at = now_beijing().strftime("%Y-%m-%d %H:%M:%S")
+    payload, _ = fetch_json(
+        "https://ifzq.gtimg.cn/appstock/app/kline/mkline",
+        params={"param": f"{tx_sym},m1,,260"},
+        timeout=8.0,
+        retries=2,
+    )
+    node = (payload.get("data") or {}).get(tx_sym) or {}
+    raw_rows = node.get("m1") or []
+    res = parse_tx_m1_rows(raw_rows, expected_trade_date=expected_trade_date, fetched_at_bj=fetched_at)
+    res["code"] = _clean_market_code(code)
+    res["source"] = "tencent_m1"
+    return res
+
+
 def _fetch_sohu_sh_sz_turnover_maps(target_trade_date: str) -> tuple[dict[str, float], dict[str, float]]:
     """Backup exact SH+SZ daily yuan turnover via Sohu hisHq (1 request, amount in 万元)."""
     end_dt = date.fromisoformat(target_trade_date)

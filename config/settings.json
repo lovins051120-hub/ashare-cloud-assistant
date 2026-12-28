@@ -77,8 +77,12 @@
     "midday": {
       "enabled": true,
       "forbid_before_bj": "11:30:10",
+      "confirm_cutoff_bj": "12:55:00",
       "buy_cutoff_bj": "12:55:00",
       "sell_cutoff_bj": "13:05:00",
+      "exec_start_bj": "13:00:00",
+      "exec_end_bj": "13:15:00",
+      "public_exec_buffer_sec": 120,
       "delay_after_bj": "12:55:00"
     },
     "close_decision": {
@@ -86,8 +90,13 @@
       "wait_target_bj": "14:28:30",
       "wait_window_min": 10,
       "forbid_before_bj": "14:15:00",
+      "confirm_cutoff_bj": "14:45:00",
       "buy_cutoff_bj": "14:45:00",
-      "sell_cutoff_bj": "14:54:00"
+      "sell_cutoff_bj": "14:54:00",
+      "exec_start_bj": "14:30:00",
+      "exec_end_bj": "14:56:00",
+      "public_exec_buffer_sec": 120,
+      "midday_known_cutoff_bj": "14:25:00"
     },
     "afterhours": {
       "enabled": true,

@@ -15,12 +15,17 @@ export const DEFAULT_ACCOUNT_CFG = Object.freeze({
     slippage_one_way_pct: 0.0010,
   },
   risk: {
+    sizing_mode: "small_cap_monotonic",
     elastic_single_lot_max_equity_pct: 0.65,
+    normal_single_position_max_pct: 0.65,
+    defensive_max_total_exposure_pct: 0.50,
+    defensive_max_single_position_pct: 0.50,
     caution_drawdown_pct: 0.08,
     max_drawdown_pause_pct: 0.15,
     cooldown_trading_days: 10,
     resume_min_sentiment: 50.0,
     resume_require_attack_regime: true,
+    risk_budget_pct_per_trade: 0.01,
   },
 });
 
@@ -326,31 +331,76 @@ export function resolveEffectiveMaxPositions({
   drawdownMode = "cooldown",
   riskCfg = {},
 } = {}) {
+  const sizingMode = String(riskCfg?.sizing_mode || "small_cap_monotonic").trim();
   const cautionDd = Number(riskCfg?.caution_drawdown_pct ?? 0.08);
   const maxDd = Number(riskCfg?.max_drawdown_pause_pct ?? 0.15);
+  const normalSingle = Number(riskCfg?.normal_single_position_max_pct ?? riskCfg?.elastic_single_lot_max_equity_pct ?? 0.65);
+  const defTotal = Number(riskCfg?.defensive_max_total_exposure_pct ?? 0.50);
+  const defSingle = Number(riskCfg?.defensive_max_single_position_pct ?? 0.50);
   const baseMax = Number(baseMaxPositions) === 1 ? 1 : 2;
 
   if (buyPaused) {
-    return { effective_max_positions: 0, defensive_single_slot: false, blocked_reason: "回撤熔断冷静期中，暂停新开仓" };
+    return {
+      effective_max_positions: 0,
+      defensive_single_slot: false,
+      max_total_exposure_pct: 0.0,
+      max_single_position_pct: 0.0,
+      blocked_reason: "回撤熔断冷静期中，暂停新开仓",
+    };
   }
   if (regime !== "attack") {
     const msg =
       regime === "bear"
         ? "四大指数全线跌破20日线，退潮空头期空仓观望"
         : "核心指数站上20日线数量未达进攻门槛，偏弱观望不开新仓";
-    return { effective_max_positions: 0, defensive_single_slot: false, blocked_reason: msg };
-  }
-  if (drawdownMode !== "off" && Number(liveCycleDd) > maxDd) {
     return {
       effective_max_positions: 0,
       defensive_single_slot: false,
-      blocked_reason: `本轮回撤${(Number(liveCycleDd) * 100).toFixed(1)}%超15%红线，暂停新开仓`,
+      max_total_exposure_pct: 0.0,
+      max_single_position_pct: 0.0,
+      blocked_reason: msg,
     };
   }
-  if (drawdownMode !== "off" && Number(liveCycleDd) >= cautionDd) {
-    return { effective_max_positions: 1, defensive_single_slot: true, blocked_reason: "" };
+  const ddVal = Math.max(0.0, Number(liveCycleDd || 0));
+  if (drawdownMode !== "off" && ddVal > maxDd + 1e-12) {
+    return {
+      effective_max_positions: 0,
+      defensive_single_slot: false,
+      max_total_exposure_pct: 0.0,
+      max_single_position_pct: 0.0,
+      blocked_reason: `本轮回撤${(ddVal * 100).toFixed(1)}%超15%红线，暂停新开仓`,
+    };
   }
-  return { effective_max_positions: baseMax, defensive_single_slot: false, blocked_reason: "" };
+
+  if (sizingMode === "risk_budget") {
+    if (drawdownMode === "off" || ddVal < 0.05 - 1e-12) {
+      return { effective_max_positions: baseMax, defensive_single_slot: false, max_total_exposure_pct: 0.80, max_single_position_pct: 0.30, blocked_reason: "" };
+    }
+    if (ddVal < 0.08 - 1e-12) {
+      return { effective_max_positions: baseMax, defensive_single_slot: false, max_total_exposure_pct: 0.60, max_single_position_pct: 0.25, blocked_reason: "" };
+    }
+    if (ddVal < 0.12 - 1e-12) {
+      return { effective_max_positions: baseMax, defensive_single_slot: true, max_total_exposure_pct: 0.30, max_single_position_pct: 0.15, blocked_reason: "" };
+    }
+    return { effective_max_positions: baseMax, defensive_single_slot: true, max_total_exposure_pct: 0.15, max_single_position_pct: 0.10, blocked_reason: "" };
+  }
+
+  if (drawdownMode !== "off" && ddVal >= cautionDd - 1e-12) {
+    return {
+      effective_max_positions: 1,
+      defensive_single_slot: true,
+      max_total_exposure_pct: Math.min(1.0, defTotal),
+      max_single_position_pct: Math.min(1.0, defSingle, defTotal),
+      blocked_reason: "",
+    };
+  }
+  return {
+    effective_max_positions: baseMax,
+    defensive_single_slot: false,
+    max_total_exposure_pct: 1.0,
+    max_single_position_pct: baseMax === 1 ? 1.0 : Math.min(1.0, normalSingle),
+    blocked_reason: "",
+  };
 }
 
 export function updateTrailingStop({
@@ -410,34 +460,161 @@ export function classifyStopExit(trailingStage, { isGapOpen = false } = {}) {
 
 export function calcSingleOrderSize(
   refPrice,
-  { remainingCash, remainingSlots, totalEquity, accountCfg = DEFAULT_ACCOUNT_CFG, priceDecimals = 2 }
+  {
+    remainingCash,
+    remainingSlots,
+    totalEquity,
+    accountCfg = DEFAULT_ACCOUNT_CFG,
+    priceDecimals = 2,
+    maxSinglePositionPct = null,
+    maxTotalExposurePct = null,
+    currentExposureValue = 0.0,
+    frozenPendingBuyCash = 0.0,
+    sameStockExposureValue = 0.0,
+    stopLossPrice = 0.0,
+    maxBuyPrice = 0.0,
+    limitCeilingPrice = 0.0,
+    sizingMode = null,
+  }
 ) {
   const feesCfg = accountCfg.fees;
   const riskCfg = accountCfg.risk || DEFAULT_ACCOUNT_CFG.risk;
+  const effMode = String(sizingMode || riskCfg.sizing_mode || "small_cap_monotonic").trim();
   const elasticPct = Number(riskCfg.elastic_single_lot_max_equity_pct ?? 0.65);
+  const riskBudgetPct = Number(riskCfg.risk_budget_pct_per_trade ?? 0.01);
   const lotSize = Number(accountCfg.lot_size ?? 100);
   const slip = Number(feesCfg.slippage_one_way_pct ?? 0.0010);
   const fMax = Number(feesCfg.max_roundtrip_fee_pct ?? 0.0040);
   const aMin = calcMinEconomicAmount(feesCfg);
 
-  if (Number(remainingSlots) <= 0 || Number(remainingCash) <= 0 || Number(refPrice) <= 0) {
-    return {
-      eligible: false,
-      shares: 0,
-      cash_needed: 0.0,
-      rt_fee_pct: Infinity,
-      consolidated: false,
-      high_fee_warning: false,
-      a_min: aMin,
-      reason: "当前无可开仓名额或资金",
-    };
+  const availableCash = roundHalfUp(Math.max(0.0, Number(remainingCash || 0) - Number(frozenPendingBuyCash || 0)), 2);
+
+  const reject = (code, msg, rtPct = Infinity) => ({
+    eligible: false,
+    shares: 0,
+    cash_needed: 0.0,
+    available_cash: availableCash,
+    rt_fee_pct: rtPct,
+    consolidated: false,
+    high_fee_warning: false,
+    a_min: aMin,
+    blocked_code: code,
+    reason: msg,
+  });
+
+  if (Number(remainingSlots) <= 0 || availableCash <= 0 || Number(refPrice) <= 0) {
+    return reject("NO_SLOT_OR_CASH", "当前无可开仓名额或资金");
+  }
+
+  const eq = Math.max(Number(totalEquity || 0), 0.0);
+  const curExp = Math.max(Number(currentExposureValue || 0), 0.0);
+  const frozenBuy = Math.max(Number(frozenPendingBuyCash || 0), 0.0);
+  const sameExp = Math.max(Number(sameStockExposureValue || 0), 0.0);
+
+  let roomTotal = availableCash;
+  if (maxTotalExposurePct !== null && maxTotalExposurePct !== undefined) {
+    const maxTotalYuan = roundHalfUp(eq * Number(maxTotalExposurePct), 2);
+    if (curExp >= maxTotalYuan - 1e-6) {
+      return reject(
+        "OVER_DEFENSIVE_EXPOSURE",
+        `当前持仓已达/超过总仓上限(${(Number(maxTotalExposurePct) * 100).toFixed(0)}%)，禁止超限增仓（已有超限持仓按风控线持有或由用户自行决定是否减仓）`
+      );
+    }
+    roomTotal = roundHalfUp(Math.max(0.0, maxTotalYuan - curExp - frozenBuy), 2);
+  }
+
+  const capSingle =
+    maxSinglePositionPct !== null && maxSinglePositionPct !== undefined
+      ? roundHalfUp(Math.max(0.0, eq * Number(maxSinglePositionPct) - sameExp), 2)
+      : availableCash;
+
+  const effectiveBudget = roundHalfUp(Math.min(availableCash, roomTotal, capSingle), 2);
+  if (effectiveBudget <= 0) {
+    return reject("EXPOSURE_CAP_REACHED", "剩余仓位上限不足，暂停新增");
   }
 
   const dec = Number.isInteger(priceDecimals) && priceDecimals >= 2 && priceDecimals <= 4 ? priceDecimals : 2;
-  const pBuf = roundHalfUp(refPrice * (1.0 + slip), dec);
-  const slots = Math.max(Number(remainingSlots), 1);
-  const budgetSplit = remainingCash / slots;
+  let pBuf = roundHalfUp(Number(refPrice) * (1.0 + slip), dec);
+  if (Number(limitCeilingPrice || 0) > 0) {
+    pBuf = roundHalfUp(Math.max(pBuf, Number(limitCeilingPrice)), dec);
+  }
 
+  if (effMode === "risk_budget") {
+    const worstBuyPx = roundHalfUp(Math.max(pBuf, Number(maxBuyPrice || 0)), dec);
+    const slPx = roundHalfUp(Number(stopLossPrice || 0), dec);
+    if (slPx <= 0 || slPx >= worstBuyPx - 1e-6) {
+      return reject("INVALID_STOP_LOSS", "严格风险预算模式要求止损价必须存在且低于允许的最高含滑点买价");
+    }
+    const stopSellPx = roundHalfUp(slPx * (1.0 - slip), dec);
+    const riskBudgetYuan = roundHalfUp(eq * riskBudgetPct, 2);
+
+    let shares = maxAffordableLots(worstBuyPx, effectiveBudget, feesCfg, lotSize);
+    let plannedLoss = 0.0;
+    while (shares >= lotSize) {
+      const bGross = roundHalfUp(shares * worstBuyPx, 2);
+      const bFee = calcBuyFee(bGross, feesCfg).total;
+      const sGross = roundHalfUp(shares * stopSellPx, 2);
+      const sFee = calcSellFee(sGross, feesCfg).total;
+      const lossTry = roundHalfUp(bGross + bFee - (sGross - sFee), 2);
+      if (lossTry <= riskBudgetYuan + 1e-9 && bGross + bFee <= effectiveBudget + 1e-9) {
+        plannedLoss = lossTry;
+        break;
+      }
+      shares -= lotSize;
+    }
+
+    if (shares < lotSize) {
+      return reject(
+        "RISK_BUDGET_LOT_EXCEEDED",
+        `按最高成交价${worstBuyPx.toFixed(dec)}与止损${slPx.toFixed(dec)}测算，一手计划损失超过风险预算${riskBudgetYuan.toFixed(2)}元或单股上限`
+      );
+    }
+
+    const grossWorst = roundHalfUp(shares * worstBuyPx, 2);
+    const rtPct = roundtripFeePct(grossWorst, feesCfg);
+    const highFeeWarning = rtPct > fMax + 1e-12;
+    if (highFeeWarning && eq >= aMin) {
+      return reject(
+        "FEE_CAP_EXCEEDED",
+        `严格风控定额后金额${Math.round(grossWorst)}元往返费率${(rtPct * 100).toFixed(2)}%超上限${(fMax * 100).toFixed(2)}%`,
+        Math.round(rtPct * 1e6) / 1e6
+      );
+    }
+    const buyFeeWorst = calcBuyFee(grossWorst, feesCfg).total;
+    const cashNeeded = roundHalfUp(grossWorst + buyFeeWorst, 2);
+    return {
+      eligible: true,
+      shares,
+      p_buf: worstBuyPx,
+      worst_buy_px: worstBuyPx,
+      cash_needed: cashNeeded,
+      available_cash: availableCash,
+      planned_loss: plannedLoss,
+      risk_budget_yuan: riskBudgetYuan,
+      rt_fee_pct: Math.round(rtPct * 1e6) / 1e6,
+      consolidated: false,
+      high_fee_warning: highFeeWarning,
+      a_min: aMin,
+      blocked_code: "",
+      reason: "",
+    };
+  }
+
+  if (eq >= aMin && availableCash < aMin - 1e-9) {
+    return reject(
+      "FRAGMENT_CASH",
+      `可用现金${Math.round(availableCash)}元低于最低经济成交额${aMin}元，不开碎片仓`
+    );
+  }
+  if (eq >= aMin && effectiveBudget < aMin - 1e-9) {
+    return reject(
+      "DEFENSIVE_FEE_CAP",
+      `当前仓位上限${Math.round(effectiveBudget)}元低于最低经济成交额${aMin}元（往返费率>${(fMax * 100).toFixed(2)}%），本阶段自动空仓观望（免5券商可在设置调整最低佣金）`
+    );
+  }
+
+  const slots = Math.max(Number(remainingSlots), 1);
+  const budgetSplit = roundHalfUp(Math.min(availableCash / slots, effectiveBudget), 2);
   let shares = maxAffordableLots(pBuf, budgetSplit, feesCfg, lotSize);
   let consolidated = false;
 
@@ -451,63 +628,63 @@ export function calcSingleOrderSize(
     const elasticCash = roundHalfUp(elasticGrossBuf + calcBuyFee(elasticGrossBuf, feesCfg).total, 2);
     const elasticGrossRef = roundHalfUp(elasticShares * refPrice, 2);
     const elasticRt = roundtripFeePct(elasticGrossRef, feesCfg);
-    const elasticLimit = roundHalfUp(totalEquity * elasticPct, 2);
-    const leftover = roundHalfUp(remainingCash - elasticCash, 2);
+    const hardSingleCap = roundHalfUp(Math.min(eq * elasticPct, effectiveBudget), 2);
+    const leftover = roundHalfUp(availableCash - elasticCash, 2);
 
     if (
-      elasticCash <= remainingCash + 1e-9 &&
-      elasticCash <= elasticLimit + 1e-9 &&
+      elasticCash <= availableCash + 1e-9 &&
+      elasticCash <= hardSingleCap + 1e-9 &&
       leftover >= aMin &&
-      (elasticRt <= fMax + 1e-12 || totalEquity < aMin)
+      (elasticRt <= fMax + 1e-12 || eq < aMin)
     ) {
       shares = elasticShares;
       consolidated = false;
-    } else if (remainingCash >= aMin || totalEquity < aMin) {
-      shares = maxAffordableLots(pBuf, remainingCash, feesCfg, lotSize);
-      consolidated = true;
+    } else if (effectiveBudget >= aMin || eq < aMin) {
+      const boundedCap = roundHalfUp(Math.min(availableCash, hardSingleCap), 2);
+      shares = maxAffordableLots(pBuf, boundedCap, feesCfg, lotSize);
+      consolidated = shares >= lotSize && availableCash - roundHalfUp(shares * pBuf, 2) < aMin;
     }
   }
 
   if (shares < lotSize) {
-    return {
-      eligible: false,
-      shares: 0,
-      cash_needed: 0.0,
-      rt_fee_pct: Infinity,
-      consolidated: false,
-      high_fee_warning: false,
-      a_min: aMin,
-      reason: "可用现金不足买入一手（含滑点与佣金）",
-    };
+    const oneLotCost = roundHalfUp(lotSize * pBuf + calcBuyFee(roundHalfUp(lotSize * pBuf, 2), feesCfg).total, 2);
+    const rejectCap = slots > 1 ? roundHalfUp(Math.min(effectiveBudget, eq * elasticPct), 2) : effectiveBudget;
+    if (oneLotCost > rejectCap + 1e-9 && oneLotCost <= availableCash + 1e-9) {
+      return reject(
+        "EXCEEDS_SINGLE_CAP",
+        `一手需约${Math.round(oneLotCost)}元超过单股/防御仓位上限${Math.round(rejectCap)}元，严守仓位红线不超配`
+      );
+    }
+    return reject("INSUFFICIENT_FOR_ONE_LOT", "可用现金不足买入一手（含滑点与佣金）");
   }
 
   const grossRef = roundHalfUp(shares * refPrice, 2);
   const rtPct = roundtripFeePct(grossRef, feesCfg);
   const highFeeWarning = rtPct > fMax + 1e-12;
 
-  if (highFeeWarning && totalEquity >= aMin) {
-    return {
-      eligible: false,
-      shares: 0,
-      cash_needed: 0.0,
-      rt_fee_pct: Math.round(rtPct * 1e6) / 1e6,
-      consolidated: false,
-      high_fee_warning: false,
-      a_min: aMin,
-      reason: `单笔投入${Math.round(grossRef)}元往返费率${(rtPct * 100).toFixed(2)}%超${(fMax * 100).toFixed(2)}%上限`,
-    };
+  if (highFeeWarning && eq >= aMin) {
+    return reject(
+      "FEE_CAP_EXCEEDED",
+      `单笔投入${Math.round(grossRef)}元往返费率${(rtPct * 100).toFixed(2)}%超${(fMax * 100).toFixed(2)}%上限`,
+      Math.round(rtPct * 1e6) / 1e6
+    );
   }
 
   const grossBuf = roundHalfUp(shares * pBuf, 2);
   const cashNeeded = roundHalfUp(grossBuf + calcBuyFee(grossBuf, feesCfg).total, 2);
+  if (cashNeeded > effectiveBudget + 1e-9) {
+    return reject("EXCEEDS_SINGLE_CAP", `单笔资金${Math.round(cashNeeded)}元超过仓位上限${Math.round(effectiveBudget)}元`);
+  }
   return {
     eligible: true,
     shares,
     cash_needed: cashNeeded,
+    available_cash: availableCash,
     rt_fee_pct: Math.round(rtPct * 1e6) / 1e6,
     consolidated,
     high_fee_warning: highFeeWarning,
     a_min: aMin,
+    blocked_code: "",
     reason: "",
   };
 }
@@ -535,12 +712,17 @@ export function buildEffectiveAccountCfg(userSettings = {}, accountDefaults = DE
       st_limit_change_date: String((accountDefaults.rules || {}).st_limit_change_date || "2026-07-06"),
     },
     risk: {
+      sizing_mode: String(userSettings.sizingMode || (accountDefaults.risk || {}).sizing_mode || "small_cap_monotonic"),
       elastic_single_lot_max_equity_pct: Number((accountDefaults.risk || {}).elastic_single_lot_max_equity_pct ?? 0.65),
+      normal_single_position_max_pct: Number((accountDefaults.risk || {}).normal_single_position_max_pct ?? 0.65),
+      defensive_max_total_exposure_pct: Number((accountDefaults.risk || {}).defensive_max_total_exposure_pct ?? 0.50),
+      defensive_max_single_position_pct: Number((accountDefaults.risk || {}).defensive_max_single_position_pct ?? 0.50),
       caution_drawdown_pct: Number((accountDefaults.risk || {}).caution_drawdown_pct ?? 0.08),
       max_drawdown_pause_pct: Number((accountDefaults.risk || {}).max_drawdown_pause_pct ?? 0.15),
       cooldown_trading_days: Number((accountDefaults.risk || {}).cooldown_trading_days ?? 10),
       resume_min_sentiment: Number((accountDefaults.risk || {}).resume_min_sentiment ?? 50.0),
       resume_require_attack_regime: Boolean((accountDefaults.risk || {}).resume_require_attack_regime ?? true),
+      risk_budget_pct_per_trade: Number((accountDefaults.risk || {}).risk_budget_pct_per_trade ?? 0.01),
     },
   };
 }
@@ -976,7 +1158,8 @@ export function evaluateUserSignals({
   const buySignals = [];
   const watchlist = [];
 
-  let remainingCash = roundHalfUp(Math.max(0, availableCash - reservedCash), 2);
+  let frozenCashRunning = roundHalfUp(Math.max(0, reservedCash), 2);
+  let remainingCash = roundHalfUp(Math.max(0, availableCash - frozenCashRunning), 2);
   let remainingSlots = slotsLeft;
   let canBuy = isTradingSlot && hasAccount && blockedReasons.length === 0;
 
@@ -992,10 +1175,16 @@ export function evaluateUserSignals({
     let selected = false;
     if (canBuy && remainingSlots > 0 && missing.length === 0 && cand.qualifies_public_rules) {
       const sizing = calcSingleOrderSize(refPrice, {
-        remainingCash,
+        remainingCash: availableCash,
         remainingSlots,
         totalEquity: liveEquity,
         accountCfg,
+        maxSinglePositionPct: regEff.max_single_position_pct,
+        maxTotalExposurePct: regEff.max_total_exposure_pct,
+        currentExposureValue: liveMv,
+        frozenPendingBuyCash: frozenCashRunning,
+        stopLossPrice: Number(cand.stop_loss || 0),
+        maxBuyPrice: Number(cand.max_buy_price || 0),
       });
       if (sizing.eligible) {
         let reasonTxt = String(cand.reason || "");
@@ -1011,7 +1200,8 @@ export function evaluateUserSignals({
           consolidated: sizing.consolidated,
           reason: reasonTxt,
         });
-        remainingCash = roundHalfUp(remainingCash - sizing.cash_needed, 2);
+        frozenCashRunning = roundHalfUp(frozenCashRunning + sizing.cash_needed, 2);
+        remainingCash = roundHalfUp(Math.max(0, availableCash - frozenCashRunning), 2);
         remainingSlots -= 1;
         if (bk) occupiedBoards.add(bk);
         selected = true;
@@ -1061,14 +1251,102 @@ export function evaluateUserSignals({
   };
 }
 
+function ensurePositionShareBuckets(pos, asOfDate = "") {
+  const total = Math.max(0, parseInt(pos.shares, 10) || 0);
+  if (!Number.isFinite(Number(pos.lockedTodayShares))) {
+    const curSellable = Number.isFinite(Number(pos.sellableShares))
+      ? Math.min(total, Math.max(0, parseInt(pos.sellableShares, 10) || 0))
+      : asOfDate && String(pos.buyDate || "") < asOfDate
+        ? total
+        : 0;
+    pos.sellableShares = curSellable;
+    pos.lockedTodayShares = Math.max(0, total - curSellable);
+  } else {
+    pos.sellableShares = Math.min(total, Math.max(0, parseInt(pos.sellableShares, 10) || 0));
+    pos.lockedTodayShares = Math.max(0, total - pos.sellableShares);
+  }
+  pos.shares = pos.sellableShares + pos.lockedTodayShares;
+}
+
+export function unlockPositionsForTradingDay(account, tradingDate) {
+  const next = structuredClone(account);
+  const td = String(tradingDate || "").trim();
+  for (const pos of next.positions || []) {
+    ensurePositionShareBuckets(pos, td);
+    const lockDate = String(pos.lastBuyDate || pos.buyDate || "");
+    if (td && lockDate && lockDate < td) {
+      pos.sellableShares = pos.shares;
+      pos.lockedTodayShares = 0;
+    }
+  }
+  if (td && (!next.asOfDate || td > String(next.asOfDate))) {
+    next.asOfDate = td;
+  }
+  return next;
+}
+
+export function getFrozenSellShares(account, code) {
+  const c6 = String(code || "").trim().slice(-6);
+  let total = 0;
+  for (const o of account?.pendingOrders || []) {
+    if (String(o.side || "").toUpperCase() !== "SELL") continue;
+    if (String(o.code || "").trim().slice(-6) !== c6) continue;
+    const status = String(o.orderStatus || "PENDING").toUpperCase();
+    if (status !== "PENDING" && status !== "PENDING_UNCONFIRMED") continue;
+    const rem = Number.isFinite(Number(o.remainingShares)) ? Number(o.remainingShares) : Number(o.shares || 0);
+    if (rem > 0) total += rem;
+  }
+  return total;
+}
+
+export function getAvailableSellableShares(account, code) {
+  const c6 = String(code || "").trim().slice(-6);
+  const pos = (account?.positions || []).find(p => String(p.code || "").trim().slice(-6) === c6);
+  if (!pos) return 0;
+  const copy = { ...pos };
+  ensurePositionShareBuckets(copy, String(account?.asOfDate || ""));
+  return Math.max(0, Number(copy.sellableShares || 0) - getFrozenSellShares(account, c6));
+}
+
+export function cancelPendingOrder(account, orderId) {
+  const next = structuredClone(account);
+  const oid = String(orderId || "").trim();
+  next.pendingOrders = (next.pendingOrders || []).filter(o => String(o.orderId || "") !== oid);
+  return next;
+}
+
 export function queuePendingOrder(account, order) {
   const next = structuredClone(account);
-  next.pendingOrders = (next.pendingOrders || []).filter(
-    o => !(o.tradeDate === order.tradeDate && o.code === order.code && o.side === order.side)
-  );
+  const side = String(order.side || "BUY").toUpperCase();
+  const code = String(order.code || "").trim().slice(-6);
+  const tradeDate = String(order.tradeDate || next.asOfDate || "");
+  const sourceSlot = String(order.sourceSlot || "close_decision");
+  const orderId = String(order.orderId || `${tradeDate}:${side}:${code}:${sourceSlot}`).trim();
+
+  // Idempotent by orderId: duplicate submission of the exact same orderId leaves queue unchanged
+  if ((next.pendingOrders || []).some(o => String(o.orderId || "") === orderId)) {
+    return next;
+  }
+
+  const reqShares = parseInt(order.shares, 10) || 0;
+  if (side === "SELL") {
+    const availSell = getAvailableSellableShares(next, code);
+    if (reqShares <= 0 || reqShares > availSell) {
+      throw new Error(`可卖股数不足（申请卖出${reqShares}股，当前可卖余额仅${availSell}股，T+1当日买入不可卖）`);
+    }
+  }
+
+  next.pendingOrders = next.pendingOrders || [];
   next.pendingOrders.push({
     ...order,
-    sourceSlot: String(order.sourceSlot || "close_decision"),
+    orderId,
+    tradeDate,
+    side,
+    code,
+    shares: reqShares,
+    remainingShares: reqShares,
+    orderStatus: "PENDING",
+    sourceSlot,
   });
   return next;
 }
@@ -1099,6 +1377,7 @@ export function applyManualBuy(account, params, feesCfg) {
 
   const existing = next.positions.find(p => p.code === code);
   if (existing) {
+    ensurePositionShareBuckets(existing, buyDate);
     const prevEntryTotal =
       Number.isFinite(Number(existing.entryCostTotal)) && Number(existing.entryCostTotal) > 0
         ? Number(existing.entryCostTotal)
@@ -1107,19 +1386,30 @@ export function applyManualBuy(account, params, feesCfg) {
     existing.avgCost = roundHalfUp((existing.avgCost * existing.shares + net) / totShares, 4);
     existing.entryCostTotal = roundHalfUp(prevEntryTotal + net, 2);
     existing.shares = totShares;
+    // T+1 invariant: newly added shares on buyDate enter lockedTodayShares ONLY if bought on/after asOfDate
+    if (buyDate < String(next.asOfDate || "")) {
+      existing.sellableShares += shares;
+    } else {
+      existing.lockedTodayShares += shares;
+      existing.lastBuyDate = buyDate;
+    }
     existing.lastClose = price;
     existing.peakPrice = roundHalfUp(Math.max(Number(existing.peakPrice || 0), price), 2);
     existing.trailingStage = existing.trailingStage || "initial";
     existing.stopLoss = sl;
     existing.takeProfit = tp;
   } else {
+    const isPriorDay = Boolean(next.asOfDate && buyDate < String(next.asOfDate));
     next.positions.push({
       code,
       name: String(params.name || code),
       boardCode: String(params.boardCode || ""),
       boardName: String(params.boardName || ""),
+      roundId: `${buyDate}:${code}:R01`,
       shares,
-      sellableShares: buyDate < next.asOfDate ? shares : 0,
+      sellableShares: isPriorDay ? shares : 0,
+      lockedTodayShares: isPriorDay ? 0 : shares,
+      lastBuyDate: buyDate,
       avgCost,
       entryCostTotal: net,
       hadCorporateAction: false,
@@ -1161,27 +1451,52 @@ export function applyManualSell(account, params, feesCfg) {
   const idx = next.positions.findIndex(p => p.code === code);
   if (idx < 0) throw new Error(`当前未持有 ${code}`);
   const pos = next.positions[idx];
+  const sellDate = String(params.sellDate || next.asOfDate || "");
+  ensurePositionShareBuckets(pos, sellDate);
+  if (sellDate && String(pos.lastBuyDate || pos.buyDate || "") < sellDate) {
+    pos.sellableShares = pos.shares;
+    pos.lockedTodayShares = 0;
+  }
   const price = roundHalfUp(Number(params.price), 2);
   if (!Number.isFinite(price) || price <= 0) throw new Error("卖出价必须大于 0");
 
-  const shares = Number(pos.shares);
+  const availSell = Math.max(0, Number(pos.sellableShares || 0) - getFrozenSellShares(next, code));
+  const reqShares = params.shares !== undefined && params.shares !== null ? parseInt(params.shares, 10) : availSell;
+  if (!Number.isInteger(reqShares) || reqShares <= 0) {
+    throw new Error("T+1 限制：当前无可用可卖股数（当日买入次日可卖）");
+  }
+  if (reqShares > availSell) {
+    throw new Error(`可卖股数不足（申请卖出${reqShares}股，当前可卖余额${availSell}股）`);
+  }
+
+  const shares = reqShares;
   const gross = roundHalfUp(shares * price, 2);
   const fees = calcSellFee(gross, feesCfg);
   const net = roundHalfUp(gross - fees.total, 2);
   const costPrice = roundHalfUp(Number(pos.avgCost), 4);
   const costBasis = Number(pos.avgCost) * shares;
-  const entryCostDenom =
+  const fullEntryTotal =
     Number.isFinite(Number(pos.entryCostTotal)) && Number(pos.entryCostTotal) > 0
       ? Number(pos.entryCostTotal)
-      : costBasis;
+      : roundHalfUp(Number(pos.avgCost) * Number(pos.shares), 2);
+  const soldRatio = Number(pos.shares) > 0 ? shares / Number(pos.shares) : 1;
+  const entryCostDenom = roundHalfUp(fullEntryTotal * soldRatio, 2);
   const pnl = roundHalfUp(net - costBasis, 2);
   const returnPct = entryCostDenom > 0 ? roundHalfUp((pnl / entryCostDenom) * 100, 2) : 0;
 
   next.cash = roundHalfUp(Number(next.cash) + net, 2);
-  next.positions.splice(idx, 1);
-  const sellDate = String(params.sellDate || next.asOfDate);
+  const leftover = pos.shares - shares;
+  if (leftover > 0) {
+    pos.entryCostTotal = roundHalfUp(Math.max(0.01, fullEntryTotal - entryCostDenom), 2);
+    pos.sellableShares = Math.max(0, pos.sellableShares - shares);
+    pos.shares = leftover;
+  } else {
+    next.positions.splice(idx, 1);
+  }
   next.trades.unshift({
     tradeId: `${sellDate}:SELL:${code}:${Date.now()}`,
+    orderId: `${sellDate}:MANUAL_SELL:${code}`,
+    roundId: pos.roundId || `${pos.buyDate}:${code}:R01`,
     tradeDate: sellDate,
     side: "SELL",
     code,
@@ -1195,6 +1510,8 @@ export function applyManualSell(account, params, feesCfg) {
     netAmount: net,
     realizedPnl: pnl,
     returnPct,
+    orderStatus: "FILLED",
+    pricingBasis: "manual",
     triggerSource: params.triggerSource || "manual",
     reason: String(params.reason || "手动确认卖出"),
   });
@@ -1309,11 +1626,437 @@ export function applyUnlockDrawdown(account, reason, asOfDate) {
   return next;
 }
 
+// =====================================================================
+// Full-Day 1-Minute OHLCV Intraday Timeline Simulator (100% parity with intraday_sim.py)
+// =====================================================================
+
+const CONTINUOUS_M1_HHMMS = (() => {
+  const out = [];
+  for (let m = 9 * 60 + 31; m <= 11 * 60 + 30; m++) {
+    out.push(`${String(Math.floor(m / 60)).padStart(2, "0")}${String(m % 60).padStart(2, "0")}`);
+  }
+  for (let m = 13 * 60 + 1; m <= 14 * 60 + 57; m++) {
+    out.push(`${String(Math.floor(m / 60)).padStart(2, "0")}${String(m % 60).padStart(2, "0")}`);
+  }
+  return Object.freeze(out);
+})();
+const CONTINUOUS_M1_SET = new Set(CONTINUOUS_M1_HHMMS);
+
+function parseTsToSeconds(tsBj) {
+  let s = String(tsBj || "").trim();
+  if (s.includes(" ")) s = s.split(" ").pop().trim();
+  if (s.length === 4 && /^\d{4}$/.test(s)) {
+    return parseInt(s.slice(0, 2), 10) * 3600 + parseInt(s.slice(2, 4), 10) * 60;
+  }
+  const parts = s.split(":");
+  const hh = parts[0] && /^\d+$/.test(parts[0]) ? parseInt(parts[0], 10) : 0;
+  const mm = parts[1] && /^\d+$/.test(parts[1]) ? parseInt(parts[1], 10) : 0;
+  const ss = parts[2] && /^\d+$/.test(parts[2]) ? parseInt(parts[2], 10) : 0;
+  return hh * 3600 + mm * 60 + ss;
+}
+
+function hhmmToTimeBj(hhmm) {
+  const s = String(hhmm || "").trim();
+  return s.length === 4 && /^\d{4}$/.test(s) ? `${s.slice(0, 2)}:${s.slice(2, 4)}:00` : s;
+}
+
+function maxTimeBj(...timestamps) {
+  let best = "";
+  let bestSec = -1;
+  for (const raw of timestamps) {
+    const s = String(raw || "").trim();
+    if (!s) continue;
+    const tail = s.includes(" ") ? s.split(" ").pop().trim() : s;
+    if (!/^\d{2}:\d{2}(:\d{2})?$/.test(tail)) continue;
+    const sec = parseTsToSeconds(tail);
+    if (sec > bestSec) {
+      bestSec = sec;
+      best = tail.length === 5 ? `${tail}:00` : tail;
+    }
+  }
+  return best;
+}
+
+export function firstEligibleContinuousHhmm(effectiveTsBj) {
+  const sec = parseTsToSeconds(effectiveTsBj);
+  const startMin = Math.floor((sec + 59) / 60);
+  if (startMin <= 9 * 60 + 30) return "0931";
+  if (startMin <= 11 * 60 + 29) {
+    const endM = startMin + 1;
+    return `${String(Math.floor(endM / 60)).padStart(2, "0")}${String(endM % 60).padStart(2, "0")}`;
+  }
+  if (startMin <= 13 * 60) return "1301";
+  if (startMin <= 14 * 60 + 56) {
+    const endM = startMin + 1;
+    return `${String(Math.floor(endM / 60)).padStart(2, "0")}${String(endM % 60).padStart(2, "0")}`;
+  }
+  return null;
+}
+
+function lastEligibleContinuousHhmm(execEndTs) {
+  const endMin = Math.floor(parseTsToSeconds(execEndTs) / 60);
+  const hhmm = `${String(Math.floor(endMin / 60)).padStart(2, "0")}${String(endMin % 60).padStart(2, "0")}`;
+  return hhmm > "1457" ? "1457" : hhmm;
+}
+
+export function isM1DayComplete(m1Bars) {
+  if (!Array.isArray(m1Bars) || m1Bars.length === 0) return false;
+  const present = new Set();
+  for (const b of m1Bars) {
+    if (Array.isArray(b) && b.length >= 6) present.add(String(b[0]));
+  }
+  if (!present.has("0930")) return false;
+  for (const h of CONTINUOUS_M1_HHMMS) {
+    if (!present.has(h)) return false;
+  }
+  return true;
+}
+
+function barPriceAtOrBefore(m1Bars, targetHhmm) {
+  if (!Array.isArray(m1Bars) || m1Bars.length === 0) return null;
+  let best = null;
+  for (const b of m1Bars) {
+    if (!Array.isArray(b) || b.length < 5) continue;
+    const h = String(b[0]);
+    if (h <= targetHhmm) {
+      const px = Number(b[4]);
+      if (px > 0) best = px;
+    } else {
+      break;
+    }
+  }
+  return best;
+}
+
+export function resolveOrderFillFromM1(
+  m1Bars,
+  { side, effectiveStartTs, execEndTs, orderShares = 0, maxBuyPrice = 0, limitDown = 0, limitUp = 0, slip = 0.001, allowOpenAuction = false }
+) {
+  if (!Array.isArray(m1Bars) || m1Bars.length === 0) {
+    return { orderStatus: "MISSING_QUOTE", pricingBasis: "insufficient_evidence", reason: "缺少1分钟行情数据" };
+  }
+  const sideU = String(side || "BUY").toUpperCase();
+  const byHhmm = new Map();
+  for (const b of m1Bars) {
+    if (Array.isArray(b) && b.length >= 6) byHhmm.set(String(b[0]), b);
+  }
+  const reqLots = orderShares > 0 ? Math.max(1, Math.floor(orderShares / 100)) : 1;
+
+  const candidateHhmms = [];
+  if (allowOpenAuction && byHhmm.has("0930")) candidateHhmms.push("0930");
+  const startH = firstEligibleContinuousHhmm(effectiveStartTs);
+  const endH = lastEligibleContinuousHhmm(execEndTs);
+  if (startH !== null && startH <= endH) {
+    for (const h of CONTINUOUS_M1_HHMMS) {
+      if (h >= startH && h <= endH && byHhmm.has(h)) candidateHhmms.push(h);
+    }
+  }
+  if (candidateHhmms.length === 0) {
+    return { orderStatus: "WINDOW_EXPIRED", pricingBasis: isM1DayComplete(m1Bars) ? "minute_sim" : "insufficient_evidence", reason: "生效时间超出连续竞价执行窗" };
+  }
+
+  let lastStatus = "NO_VOLUME";
+  let lastReason = "执行窗口内无合格成交分钟";
+  for (const h of candidateHhmms) {
+    const b = byHhmm.get(h);
+    const op = Number(b[1]);
+    const hi = Number(b[2]);
+    const lo = Number(b[3]);
+    const vol = Math.round(Number(b[5]));
+    if (vol <= 0) {
+      lastStatus = "NO_VOLUME";
+      lastReason = `${hhmmToTimeBj(h)} 成交量为0`;
+      continue;
+    }
+    if (orderShares > 0 && vol < reqLots) {
+      lastStatus = "INSUFFICIENT_BAR_VOLUME";
+      lastReason = `${hhmmToTimeBj(h)} 成交量${vol}手小于整单${reqLots}手`;
+      continue;
+    }
+    if (sideU === "BUY") {
+      if (limitUp > 0 && op >= limitUp - 1e-6 && lo >= limitUp - 1e-6) {
+        lastStatus = "LIMIT_UP_LOCKED";
+        lastReason = `${hhmmToTimeBj(h)} 封死涨停`;
+        continue;
+      }
+      let execPx = roundHalfUp(op * (1 + slip), 2);
+      if (limitUp > 0) execPx = Math.min(execPx, limitUp);
+      if (limitDown > 0) execPx = Math.max(execPx, limitDown);
+      if (maxBuyPrice > 0 && execPx > maxBuyPrice + 1e-6) {
+        lastStatus = "ABOVE_MAX_BUY";
+        lastReason = `${hhmmToTimeBj(h)} 含滑点买价${execPx.toFixed(2)}超上限${maxBuyPrice.toFixed(2)}`;
+        continue;
+      }
+      return {
+        orderStatus: "FILLED",
+        pricingBasis: "minute_sim",
+        execHhmm: h,
+        execTimeBj: h === "0930" ? "09:25:00" : hhmmToTimeBj(h),
+        rawPrice: op,
+        execPrice: execPx,
+        barVolLots: vol,
+        reason: "",
+      };
+    } else {
+      if (limitDown > 0 && op <= limitDown + 1e-6 && hi <= limitDown + 1e-6) {
+        lastStatus = "LIMIT_DOWN_LOCKED";
+        lastReason = `${hhmmToTimeBj(h)} 封死跌停`;
+        continue;
+      }
+      let execPx = roundHalfUp(op * (1 - slip), 2);
+      if (limitDown > 0) execPx = Math.max(execPx, limitDown);
+      if (limitUp > 0) execPx = Math.min(execPx, limitUp);
+      return {
+        orderStatus: "FILLED",
+        pricingBasis: "minute_sim",
+        execHhmm: h,
+        execTimeBj: h === "0930" ? "09:25:00" : hhmmToTimeBj(h),
+        rawPrice: op,
+        execPrice: execPx,
+        barVolLots: vol,
+        reason: "",
+      };
+    }
+  }
+  return { orderStatus: lastStatus, pricingBasis: isM1DayComplete(m1Bars) ? "minute_sim" : "insufficient_evidence", reason: lastReason };
+}
+
+export function simulatePositionDayM1(
+  m1Bars,
+  {
+    stopLoss = 0,
+    takeProfit = 0,
+    sellableShares = 0,
+    pendingSellRollover = false,
+    sellOrders = [],
+    limitDown = 0,
+    limitUp = 0,
+    slip = 0.001,
+    trailingStage = "initial",
+    rolloverReason = "",
+  }
+) {
+  if (!isM1DayComplete(m1Bars)) {
+    return {
+      pricingBasis: "insufficient_evidence",
+      fills: [],
+      cancelledSellOrderIds: [],
+      remainingSellableShares: Number(sellableShares || 0),
+      pendingSellRolloverNext: Boolean(pendingSellRollover),
+      rolloverReasonNext: rolloverReason,
+    };
+  }
+  const byHhmm = new Map();
+  for (const b of m1Bars) {
+    if (Array.isArray(b) && b.length >= 6) byHhmm.set(String(b[0]), b);
+  }
+  let remSellable = Math.max(0, parseInt(sellableShares, 10) || 0);
+  const fills = [];
+  const cancelledSellOrderIds = [];
+  let rolloverNext = false;
+  let rolloverWhyNext = "";
+
+  let activeOrders = [];
+  for (let i = 0; i < (sellOrders || []).length; i++) {
+    const o = sellOrders[i];
+    const effStart = maxTimeBj(
+      o.effectiveStartTs,
+      o.signalVisibleTimeBj,
+      o.confirmedAtBj,
+      o.sourceSlot === "midday" ? "13:00:00" : "14:30:00"
+    );
+    const execEnd = String(o.execEndTs || (o.sourceSlot === "midday" ? "13:15:00" : "14:56:00"));
+    const startH = firstEligibleContinuousHhmm(effStart);
+    const endH = lastEligibleContinuousHhmm(execEnd);
+    const reqSh = parseInt(o.remainingShares ?? o.shares, 10) || remSellable;
+    if (startH === null || startH > endH || reqSh <= 0) continue;
+    activeOrders.push({
+      orderId: String(o.orderId || `SELL_ORD_${i + 1}`),
+      sourceSlot: String(o.sourceSlot || "close_decision"),
+      startHhmm: startH,
+      endHhmm: endH,
+      remainingShares: reqSh,
+      reason: String(o.reason || "盘中信号卖出"),
+      fillCount: 0,
+    });
+  }
+  activeOrders.sort((a, b) => (a.startHhmm !== b.startHhmm ? a.startHhmm.localeCompare(b.startHhmm) : a.orderId.localeCompare(b.orderId)));
+
+  const clampSell = rawPx => {
+    let px = roundHalfUp(rawPx * (1 - slip), 2);
+    if (limitDown > 0) px = Math.max(px, limitDown);
+    if (limitUp > 0) px = Math.min(px, limitUp);
+    return px;
+  };
+
+  if (pendingSellRollover && remSellable > 0) {
+    const b0 = byHhmm.get("0930");
+    const op0 = Number(b0[1]);
+    const hi0 = Number(b0[2]);
+    const vol0 = Math.round(Number(b0[5]));
+    const reqLots = Math.max(1, Math.floor(remSellable / 100));
+    const lockedLd0 = limitDown > 0 && op0 <= limitDown + 1e-6 && hi0 <= limitDown + 1e-6;
+    if (!lockedLd0 && vol0 >= reqLots) {
+      fills.push({
+        orderId: "ROLLOVER_OPEN",
+        fillIndex: 1,
+        execHhmm: "0930",
+        execTimeBj: "09:25:00",
+        rawPrice: op0,
+        execPrice: clampSell(op0),
+        shares: remSellable,
+        triggerSource: "rollover_sell",
+        reason: rolloverReason || "前日顺延开盘集合竞价卖出",
+        pathAmbiguous: false,
+        pricingBasis: "minute_sim",
+      });
+      remSellable = 0;
+      for (const ao of activeOrders) cancelledSellOrderIds.push(ao.orderId);
+      activeOrders = [];
+    } else {
+      rolloverNext = true;
+      rolloverWhyNext = rolloverReason || "开盘集合竞价跌停或量不足顺延";
+    }
+  }
+
+  if (remSellable > 0) {
+    for (const h of CONTINUOUS_M1_HHMMS) {
+      if (remSellable <= 0) break;
+      const b = byHhmm.get(h);
+      const op = Number(b[1]);
+      const hi = Number(b[2]);
+      const lo = Number(b[3]);
+      const vol = Math.round(Number(b[5]));
+      const lockedLd = limitDown > 0 && op <= limitDown + 1e-6 && hi <= limitDown + 1e-6;
+      if (vol <= 0 || lockedLd) {
+        if ((pendingSellRollover || (stopLoss > 0 && lo <= stopLoss + 1e-6)) && lockedLd) {
+          rolloverNext = true;
+          rolloverWhyNext = rolloverWhyNext || "盘中跌停封死卖不出顺延";
+        }
+        continue;
+      }
+
+      if (pendingSellRollover && rolloverNext && remSellable > 0) {
+        const reqLots = Math.max(1, Math.floor(remSellable / 100));
+        if (vol >= reqLots) {
+          fills.push({
+            orderId: "ROLLOVER_CONT",
+            fillIndex: 1,
+            execHhmm: h,
+            execTimeBj: hhmmToTimeBj(h),
+            rawPrice: op,
+            execPrice: clampSell(op),
+            shares: remSellable,
+            triggerSource: "rollover_sell",
+            reason: rolloverReason || "开盘顺延连续竞价卖出",
+            pathAmbiguous: false,
+            pricingBasis: "minute_sim",
+          });
+          remSellable = 0;
+          rolloverNext = false;
+          rolloverWhyNext = "";
+          for (const ao of activeOrders) cancelledSellOrderIds.push(ao.orderId);
+          activeOrders = [];
+          break;
+        }
+      }
+
+      const hitSl = stopLoss > 0 && lo <= stopLoss + 1e-6;
+      const hitTp = takeProfit > 0 && hi >= takeProfit - 1e-6;
+
+      if (hitSl) {
+        const reqLots = Math.max(1, Math.floor(remSellable / 100));
+        if (vol >= reqLots) {
+          const isGap = h === "0931" && op <= stopLoss + 1e-6;
+          const rawPx = op <= stopLoss + 1e-6 ? op : stopLoss;
+          const cls = classifyStopExit(trailingStage, { isGapOpen: isGap });
+          fills.push({
+            orderId: `SYS_${cls.triggerSource.toUpperCase()}_${h}`,
+            fillIndex: 1,
+            execHhmm: h,
+            execTimeBj: hhmmToTimeBj(h),
+            rawPrice: rawPx,
+            execPrice: clampSell(rawPx),
+            shares: remSellable,
+            triggerSource: cls.triggerSource,
+            reason: `${cls.reason}(${hhmmToTimeBj(h)} 触发线${stopLoss.toFixed(2)})`,
+            pathAmbiguous: Boolean(hitSl && hitTp),
+            pricingBasis: "minute_sim",
+          });
+          remSellable = 0;
+          for (const ao of activeOrders) cancelledSellOrderIds.push(ao.orderId);
+          activeOrders = [];
+          break;
+        }
+      } else if (hitTp) {
+        const reqLots = Math.max(1, Math.floor(remSellable / 100));
+        if (vol >= reqLots) {
+          const rawPx = op >= takeProfit - 1e-6 ? op : takeProfit;
+          fills.push({
+            orderId: `SYS_TAKE_PROFIT_${h}`,
+            fillIndex: 1,
+            execHhmm: h,
+            execTimeBj: hhmmToTimeBj(h),
+            rawPrice: rawPx,
+            execPrice: clampSell(rawPx),
+            shares: remSellable,
+            triggerSource: "take_profit",
+            reason: `盘中触及止盈价(${hhmmToTimeBj(h)} 触发线${takeProfit.toFixed(2)})`,
+            pathAmbiguous: false,
+            pricingBasis: "minute_sim",
+          });
+          remSellable = 0;
+          for (const ao of activeOrders) cancelledSellOrderIds.push(ao.orderId);
+          activeOrders = [];
+          break;
+        }
+      }
+
+      let volLeft = vol;
+      for (const ordObj of activeOrders) {
+        if (remSellable <= 0) break;
+        if (ordObj.remainingShares <= 0) continue;
+        if (h < ordObj.startHhmm || h > ordObj.endHhmm) continue;
+        const sh = Math.min(ordObj.remainingShares, remSellable);
+        const reqLots = Math.max(1, Math.floor(sh / 100));
+        if (volLeft < reqLots) continue;
+        ordObj.fillCount += 1;
+        ordObj.remainingShares -= sh;
+        remSellable -= sh;
+        volLeft -= reqLots;
+        fills.push({
+          orderId: ordObj.orderId,
+          fillIndex: ordObj.fillCount,
+          execHhmm: h,
+          execTimeBj: hhmmToTimeBj(h),
+          rawPrice: op,
+          execPrice: clampSell(op),
+          shares: sh,
+          triggerSource: ordObj.sourceSlot,
+          reason: ordObj.reason,
+          pathAmbiguous: false,
+          pricingBasis: "minute_sim",
+        });
+      }
+    }
+  }
+
+  return {
+    pricingBasis: "minute_sim",
+    fills,
+    cancelledSellOrderIds,
+    remainingSellableShares: remSellable,
+    pendingSellRolloverNext: rolloverNext,
+    rolloverReasonNext: rolloverWhyNext,
+  };
+}
+
 /**
  * Settle one trading day's EOD on the user's local paper account.
- * - Fixed stop-loss / take-profit settle automatically for tracked positions.
- * - Pending BUYs/SELLs only exist when user explicitly tapped confirm.
- * - Missing quote -> explicit trackingStatus="manual_required" (NEVER misclassified as suspended).
+ * - Chronological m1 minute_sim when complete 1-min OHLCV bars exist; daily_approx otherwise.
+ * - Multi-sell order_id support with system stop-loss conflict arbitration (total sold <= sellableShares).
+ * - Personal orders start no earlier than max(signalVisibleTimeBj, confirmedAtBj).
+ * - Filled buys are NEVER retroactively cancelled by 15:00 close < MA5; EOD MA10 exit rolls to next open.
  */
 export function settleLocalAccountDay(
   account,
@@ -1327,6 +2070,7 @@ export function settleLocalAccountDay(
   ensureLocalRiskFields(next);
   for (const pos of next.positions) {
     ensureLocalPosTrailingFields(pos);
+    ensurePositionShareBuckets(pos, tradeDate);
   }
   const wasPausedBeforeEod = Boolean(next.buyPaused);
   const effRisk = riskCfg || DEFAULT_ACCOUNT_CFG.risk;
@@ -1345,8 +2089,9 @@ export function settleLocalAccountDay(
 
   // 0. T+1 unlock & corporate actions
   for (const pos of next.positions) {
-    if (pos.buyDate < tradeDate) {
+    if (String(pos.lastBuyDate || pos.buyDate || "") < tradeDate) {
       pos.sellableShares = pos.shares;
+      pos.lockedTodayShares = 0;
     }
     const q = quotes[pos.code];
     if (!q || q.suspended) continue;
@@ -1371,54 +2116,67 @@ export function settleLocalAccountDay(
       next.cash = roundHalfUp(next.cash + adj.cashDivTotal, 2);
       pos.avgCost = adj.newAvgCost;
       pos.shares = adj.newShares;
-      if (pos.buyDate < tradeDate) pos.sellableShares = adj.newShares;
+      if (String(pos.lastBuyDate || pos.buyDate || "") < tradeDate) {
+        pos.sellableShares = adj.newShares;
+        pos.lockedTodayShares = 0;
+      } else {
+        pos.lockedTodayShares = Math.max(0, adj.newShares - pos.sellableShares);
+      }
       pos.stopLoss = adj.newStopLoss;
       pos.takeProfit = adj.newTakeProfit;
       if (adj.newPeakPrice > 0) pos.peakPrice = adj.newPeakPrice;
       pos.lastClose = adj.newLastClose;
       pos.lastExDivDate = tradeDate;
-      next.trades.unshift({
-        tradeId: `${tradeDate}:DIVIDEND:${pos.code}`,
-        tradeDate,
-        side: "DIVIDEND",
-        code: pos.code,
-        name: pos.name,
-        shares: adj.deltaShares,
-        execPrice: pos.lastClose,
-        commission: 0,
-        transferFee: 0,
-        stampDuty: 0,
-        netAmount: adj.cashDivTotal,
-        realizedPnl: 0,
-        triggerSource: "dividend",
-        reason: "除权除息自动调整",
-      });
+      const divId = `${tradeDate}:DIV:${pos.code}`;
+      if (!next.trades.some(t => t.tradeId === divId)) {
+        next.trades.unshift({
+          tradeId: divId,
+          orderId: divId,
+          roundId: pos.roundId || `${pos.buyDate}:${pos.code}:R01`,
+          tradeDate,
+          execTimeBj: "09:15:00",
+          side: "DIVIDEND",
+          code: pos.code,
+          name: pos.name,
+          shares: adj.deltaShares,
+          execPrice: pos.lastClose,
+          commission: 0,
+          transferFee: 0,
+          stampDuty: 0,
+          netAmount: adj.cashDivTotal,
+          realizedPnl: 0,
+          orderStatus: "APPLIED",
+          pricingBasis: "corporate_action",
+          triggerSource: "dividend",
+          reason: "除权除息自动调整",
+        });
+      }
     }
   }
 
-  const pendingSellMap = new Map(
-    (next.pendingOrders || [])
-      .filter(o => o.side === "SELL" && o.tradeDate <= tradeDate)
-      .map(o => [o.code, o])
-  );
+  const pendingSellsByCode = new Map();
+  for (const o of (next.pendingOrders || []).filter(x => String(x.side || "").toUpperCase() === "SELL" && x.tradeDate <= tradeDate)) {
+    const arr = pendingSellsByCode.get(o.code) || [];
+    arr.push(o);
+    pendingSellsByCode.set(o.code, arr);
+  }
 
-  // 1. Settle SELLs (auto trailing/stop-loss/take-profit/MA10 + user-confirmed pending SELLs)
-  const keptPositions = [];
+  const posByCode = new Map();
+  for (const p of next.positions) posByCode.set(p.code, p);
   const eodHighCloseByCode = new Map();
+  const intradayEvents = [];
+
+  // 1. Resolve SELL events chronologically (minute_sim when complete m1_bars exist; daily_approx otherwise)
   for (const pos of next.positions) {
     const q = quotes[pos.code];
     if (!q) {
-      // Explicit untracked state — NEVER misclassify as suspended
       pos.trackingStatus = "manual_required";
-      keptPositions.push(pos);
       continue;
     }
     if (q.suspended) {
       pos.trackingStatus = "suspended";
-      keptPositions.push(pos);
       continue;
     }
-
     pos.trackingStatus = "tracked";
     const openP = Number(q.open);
     const highP = Number(q.high);
@@ -1428,71 +2186,232 @@ export function settleLocalAccountDay(
     const limitUp = Number(q.limit_up || 0);
     const oneWordLD = limitDown > 0 && highP <= limitDown + 1e-6;
     const closedLD = limitDown > 0 && closeP <= limitDown + 1e-6;
-    const sellOrder = pendingSellMap.get(pos.code);
+    const sellOrdersForCode = pendingSellsByCode.get(pos.code) || [];
 
-    let rawSellPrice = null;
-    let triggerSource = "";
-    let reason = "";
+    if (pos.sellableShares > 0 && isM1DayComplete(q.m1_bars)) {
+      const sim = simulatePositionDayM1(q.m1_bars, {
+        stopLoss: pos.stopLoss,
+        takeProfit: pos.takeProfit,
+        sellableShares: pos.sellableShares,
+        pendingSellRollover: Boolean(pos.pendingSellRollover),
+        sellOrders: sellOrdersForCode,
+        limitDown,
+        limitUp,
+        slip,
+        trailingStage: pos.trailingStage || "initial",
+        rolloverReason: pos.rolloverReason || "",
+      });
+      for (const f of sim.fills) {
+        intradayEvents.push({
+          hhmm: f.execHhmm,
+          sideOrd: 0,
+          tieKey: `${pos.code}:${f.orderId}:${f.fillIndex}`,
+          kind: "SELL",
+          code: pos.code,
+          fill: f,
+        });
+      }
+      if (sim.fills.length === 0 && sim.pendingSellRolloverNext) {
+        pos.pendingSellRollover = true;
+        pos.rolloverReason = sim.rolloverReasonNext;
+      }
+    } else if (pos.sellableShares > 0) {
+      const sellOrder = sellOrdersForCode[0] || null;
+      let rawSellPrice = null;
+      let triggerSource = "";
+      let reason = "";
+      let execHhmm = "1500";
+      let execTimeBj = "15:00:00";
+      let ordId = sellOrder ? String(sellOrder.orderId || `${tradeDate}:SELL:${pos.code}:O01`) : `${tradeDate}:SELL:${pos.code}:SYS`;
+      let sellQty = pos.sellableShares;
 
-    if (pos.sellableShares > 0) {
       if (oneWordLD) {
         const hitMa10Ld = ma10ExitEnabled && Number(q.ma10 || 0) > 0 && closeP < Number(q.ma10);
         if (pos.pendingSellRollover || sellOrder || (pos.stopLoss > 0 && openP <= pos.stopLoss) || hitMa10Ld) {
           pos.pendingSellRollover = true;
           pos.rolloverReason =
             pos.rolloverReason ||
-            (sellOrder ? sellOrder.reason : hitMa10Ld && !(pos.stopLoss > 0 && openP <= pos.stopLoss) ? `一字跌停且收盘跌破10日线，顺延次日开盘卖出` : "一字跌停卖不出，顺延次日开盘卖出");
+            (sellOrder ? sellOrder.reason : hitMa10Ld && !(pos.stopLoss > 0 && openP <= pos.stopLoss) ? "一字跌停且收盘跌破10日线，顺延次日开盘卖出" : "一字跌停卖不出，顺延次日开盘卖出");
         }
       } else if (pos.pendingSellRollover) {
         rawSellPrice = openP;
         triggerSource = "rollover_sell";
         reason = pos.rolloverReason || "前日跌停顺延开盘卖出";
+        execHhmm = "0930";
+        execTimeBj = "09:25:00";
       } else if (pos.stopLoss > 0 && openP <= pos.stopLoss) {
         rawSellPrice = openP;
         const cls = classifyStopExit(pos.trailingStage, { isGapOpen: true });
         triggerSource = cls.triggerSource;
         reason = `${cls.reason}(${openP.toFixed(2)}<=触发线${pos.stopLoss.toFixed(2)})`;
+        execHhmm = "0931";
+        execTimeBj = "09:31:00";
       } else if (pos.takeProfit > 0 && openP >= pos.takeProfit) {
         rawSellPrice = openP;
         triggerSource = "take_profit";
         reason = `高开越过止盈(${openP.toFixed(2)}>=止盈${pos.takeProfit.toFixed(2)})`;
+        execHhmm = "0931";
+        execTimeBj = "09:31:00";
       } else if (pos.stopLoss > 0 && lowP <= pos.stopLoss) {
         rawSellPrice = pos.stopLoss;
         const cls = classifyStopExit(pos.trailingStage, { isGapOpen: false });
         triggerSource = cls.triggerSource;
         reason = `${cls.reason}(最低${lowP.toFixed(2)}<=触发线${pos.stopLoss.toFixed(2)})`;
+        execHhmm = "1130";
+        execTimeBj = "11:30:00";
       } else if (pos.takeProfit > 0 && highP >= pos.takeProfit) {
         rawSellPrice = pos.takeProfit;
         triggerSource = "take_profit";
         reason = `盘中最高${highP.toFixed(2)}触及止盈价${pos.takeProfit.toFixed(2)}`;
-      } else if (sellOrder) {
-        const sellSlot = String(sellOrder.sourceSlot || "close_decision");
+        execHhmm = "1130";
+        execTimeBj = "11:30:00";
+      } else if (sellOrdersForCode.length > 0) {
         if (closedLD) {
           pos.pendingSellRollover = true;
           pos.rolloverReason = sellOrder.reason || "卖出挂单收盘封死跌停顺延";
         } else {
-          rawSellPrice = Number(sellOrder.refPrice);
-          triggerSource = sellSlot;
-          reason = sellOrder.reason || (sellSlot === "midday" ? "确认午盘信号卖出" : "确认尾盘信号卖出");
-        }
-      } else if (ma10ExitEnabled && Number(q.ma10 || 0) > 0 && closeP < Number(q.ma10)) {
-        const ma10V = Number(q.ma10);
-        if (closedLD) {
-          pos.pendingSellRollover = true;
-          pos.rolloverReason = `收盘${closeP.toFixed(2)}跌破10日线${ma10V.toFixed(2)}，封跌停顺延`;
-        } else {
-          rawSellPrice = closeP;
-          triggerSource = "close_exit";
-          reason = `收盘${closeP.toFixed(2)}跌破10日线${ma10V.toFixed(2)}`;
+          let rem = pos.sellableShares;
+          for (const so of sellOrdersForCode) {
+            if (rem <= 0) break;
+            const sh = Math.min(parseInt(so.remainingShares ?? so.shares, 10) || rem, rem);
+            rem -= sh;
+            const sSlot = String(so.sourceSlot || "close_decision");
+            let ePx = roundHalfUp(Number(so.refPrice) * (1 - slip), 2);
+            if (limitDown > 0) ePx = Math.max(ePx, limitDown);
+            if (limitUp > 0) ePx = Math.min(ePx, limitUp);
+            const sHhmm = sSlot === "midday" ? "1301" : "1432";
+            const oidS = String(so.orderId || `${tradeDate}:SELL:${pos.code}:O01`);
+            intradayEvents.push({
+              hhmm: sHhmm,
+              sideOrd: 0,
+              tieKey: `${pos.code}:${oidS}:1`,
+              kind: "SELL",
+              code: pos.code,
+              fill: {
+                orderId: oidS,
+                fillIndex: 1,
+                execHhmm: sHhmm,
+                execTimeBj: hhmmToTimeBj(sHhmm),
+                execPrice: ePx,
+                shares: sh,
+                triggerSource: sSlot,
+                reason: so.reason || (sSlot === "midday" ? "确认午盘信号卖出" : "确认尾盘信号卖出"),
+                pathAmbiguous: false,
+                pricingBasis: "daily_approx",
+              },
+            });
+          }
         }
       }
+
+      if (rawSellPrice !== null) {
+        let execPrice = roundHalfUp(rawSellPrice * (1 - slip), 2);
+        if (limitDown > 0) execPrice = Math.max(execPrice, limitDown);
+        if (limitUp > 0) execPrice = Math.min(execPrice, limitUp);
+        intradayEvents.push({
+          hhmm: execHhmm,
+          sideOrd: 0,
+          tieKey: `${pos.code}:${ordId}:1`,
+          kind: "SELL",
+          code: pos.code,
+          fill: {
+            orderId: ordId,
+            fillIndex: 1,
+            execHhmm,
+            execTimeBj,
+            execPrice,
+            shares: sellQty,
+            triggerSource,
+            reason,
+            pathAmbiguous: Boolean(pos.stopLoss > 0 && lowP <= pos.stopLoss && pos.takeProfit > 0 && highP >= pos.takeProfit),
+            pricingBasis: "daily_approx",
+          },
+        });
+      }
+    }
+  }
+
+  // 2. Resolve BUY candidate events (personal effectiveStart = max(signalVisibleTimeBj, confirmedAtBj))
+  const buyOrders = (next.pendingOrders || []).filter(o => String(o.side || "").toUpperCase() === "BUY" && o.tradeDate === tradeDate);
+  for (const order of buyOrders) {
+    const q = quotes[order.code];
+    if (!q || q.suspended) continue;
+    const orderSlot = String(order.sourceSlot || "close_decision");
+    const limitUp = Number(q.limit_up || 0);
+    const limitDown = Number(q.limit_down || 0);
+    const lowP = Number(q.low || q.close);
+    const ordId = String(order.orderId || `${tradeDate}:BUY:${order.code}:O01`);
+
+    let execHhmm = orderSlot === "midday" ? "1301" : "1432";
+    let execTimeBj = hhmmToTimeBj(execHhmm);
+    let execPrice = 0;
+    let pricingBasis = "daily_approx";
+
+    if (Array.isArray(q.m1_bars) && q.m1_bars.length > 0) {
+      const slotStart = orderSlot === "midday" ? "13:00:00" : "14:30:00";
+      const effStart = maxTimeBj(slotStart, order.effectiveStartTs, order.signalVisibleTimeBj, order.confirmedAtBj);
+      const effEnd = String(order.execEndTs || (orderSlot === "midday" ? "13:15:00" : "14:56:00"));
+      const fRes = resolveOrderFillFromM1(q.m1_bars, {
+        side: "BUY",
+        effectiveStartTs: effStart,
+        execEndTs: effEnd,
+        orderShares: Number(order.shares || 0),
+        maxBuyPrice: Number(order.maxBuyPrice || 0),
+        limitDown,
+        limitUp,
+        slip,
+      });
+      if (fRes.orderStatus !== "FILLED") continue;
+      execHhmm = fRes.execHhmm;
+      execTimeBj = fRes.execTimeBj;
+      execPrice = fRes.execPrice;
+      pricingBasis = fRes.pricingBasis;
+    } else {
+      if (limitUp > 0 && ztSet.has(order.code) && lowP >= limitUp - 1e-6) continue;
+      execPrice = roundHalfUp(Number(order.refPrice) * (1 + slip), 2);
+      if (limitUp > 0) execPrice = Math.min(execPrice, limitUp);
+      if (limitDown > 0) execPrice = Math.max(execPrice, limitDown);
+      if (order.maxBuyPrice > 0 && execPrice > Number(order.maxBuyPrice) + 1e-6) continue;
     }
 
-    if (rawSellPrice !== null) {
-      let execPrice = roundHalfUp(rawSellPrice * (1 - slip), 2);
-      if (limitDown > 0) execPrice = Math.max(execPrice, limitDown);
-      if (limitUp > 0) execPrice = Math.min(execPrice, limitUp);
-      const sellShares = pos.sellableShares;
+    intradayEvents.push({
+      hhmm: execHhmm,
+      sideOrd: 1,
+      tieKey: `${String(999 - Number(order.score || 0)).padStart(6, "0")}:${order.code}:${ordId}`,
+      kind: "BUY",
+      code: order.code,
+      order,
+      ordId,
+      orderSlot,
+      execHhmm,
+      execTimeBj,
+      execPrice,
+      pricingBasis,
+    });
+  }
+
+  // 3. Execute all intraday events strictly in chronological order
+  intradayEvents.sort((a, b) => {
+    if (a.hhmm !== b.hhmm) return a.hhmm.localeCompare(b.hhmm);
+    if (a.sideOrd !== b.sideOrd) return a.sideOrd - b.sideOrd;
+    return a.tieKey.localeCompare(b.tieKey);
+  });
+
+  const intradayPosPrice = (posObj, atHhmm) => {
+    const pq = quotes[posObj.code];
+    const m1Px = barPriceAtOrBefore(pq?.m1_bars, atHhmm);
+    if (m1Px !== null && m1Px > 0) return m1Px;
+    return Number(pq?.open || pq?.prev_close || posObj.lastClose || posObj.avgCost);
+  };
+
+  for (const ev of intradayEvents) {
+    if (ev.kind === "SELL") {
+      const pos = posByCode.get(ev.code);
+      if (!pos || pos.sellableShares <= 0) continue;
+      const f = ev.fill;
+      const sellShares = Math.min(Number(f.shares || pos.sellableShares), pos.sellableShares);
+      if (sellShares <= 0) continue;
+      const execPrice = Number(f.execPrice);
       const gross = roundHalfUp(sellShares * execPrice, 2);
       const fees = calcSellFee(gross, feesCfg);
       const net = roundHalfUp(gross - fees.total, 2);
@@ -1508,138 +2427,151 @@ export function settleLocalAccountDay(
       const returnPct = entryCostDenom > 0 ? roundHalfUp((pnl / entryCostDenom) * 100, 2) : 0;
 
       next.cash = roundHalfUp(next.cash + net, 2);
-      next.trades.unshift({
-        tradeId: `${tradeDate}:SELL:${pos.code}`,
-        tradeDate,
-        side: "SELL",
-        code: pos.code,
-        name: pos.name,
-        shares: sellShares,
-        execPrice,
-        costPrice,
-        commission: fees.commission,
-        transferFee: fees.transfer_fee,
-        stampDuty: fees.stamp_duty,
-        netAmount: net,
-        realizedPnl: pnl,
-        returnPct,
-        triggerSource,
-        reason,
-      });
+      const tradeId = `${f.orderId}:F${String(f.fillIndex || 1).padStart(2, "0")}`;
+      if (!next.trades.some(t => t.tradeId === tradeId)) {
+        next.trades.unshift({
+          tradeId,
+          orderId: f.orderId,
+          roundId: pos.roundId || `${pos.buyDate}:${pos.code}:R01`,
+          tradeDate,
+          execTimeBj: f.execTimeBj,
+          side: "SELL",
+          code: pos.code,
+          name: pos.name,
+          shares: sellShares,
+          execPrice,
+          costPrice,
+          commission: fees.commission,
+          transferFee: fees.transfer_fee,
+          stampDuty: fees.stamp_duty,
+          netAmount: net,
+          realizedPnl: pnl,
+          returnPct,
+          orderStatus: "FILLED",
+          pricingBasis: f.pricingBasis,
+          pathAmbiguous: Boolean(f.pathAmbiguous),
+          triggerSource: f.triggerSource,
+          reason: f.reason,
+        });
+      }
       const leftover = pos.shares - sellShares;
       if (leftover > 0) {
         pos.entryCostTotal = roundHalfUp(Math.max(0.01, posEntryTotal - entryCostDenom), 2);
         pos.shares = leftover;
-        pos.sellableShares = 0;
+        pos.sellableShares = Math.max(0, pos.sellableShares - sellShares);
+        pos.lockedTodayShares = Math.max(0, pos.shares - pos.sellableShares);
         pos.pendingSellRollover = false;
-        pos.lastClose = roundHalfUp(closeP, 2);
-        keptPositions.push(pos);
+      } else {
+        posByCode.delete(ev.code);
       }
     } else {
-      pos.lastClose = roundHalfUp(closeP, 2);
-      eodHighCloseByCode.set(pos.code, { highP, closeP });
-      keptPositions.push(pos);
+      const order = ev.order;
+      if (posByCode.size >= maxPositions) continue;
+      if (posByCode.has(order.code)) continue;
+      const execPrice = Number(ev.execPrice);
+      const preBuyMv = [...posByCode.values()].reduce((acc, p) => acc + p.shares * intradayPosPrice(p, ev.execHhmm), 0);
+      const preBuyEquity = roundHalfUp(next.cash + preBuyMv, 2);
+
+      let shares = Number(order.shares);
+      while (shares >= 100) {
+        const g = roundHalfUp(shares * execPrice, 2);
+        if (g + calcBuyFee(g, feesCfg).total <= next.cash + 1e-9) break;
+        shares -= 100;
+      }
+      if (shares < 100) continue;
+      const gross = roundHalfUp(shares * execPrice, 2);
+      if (roundtripFeePct(gross, feesCfg) > fMax + 1e-12 && preBuyEquity >= aMin) continue;
+
+      const fees = calcBuyFee(gross, feesCfg);
+      const net = roundHalfUp(gross + fees.total, 2);
+      next.cash = roundHalfUp(next.cash - net, 2);
+      const avgCostNew = roundHalfUp(net / shares, 4);
+      const rid = `${tradeDate}:${order.code}:R01`;
+      const initSl = Number(order.stopLoss || roundHalfUp(execPrice * 0.95, 2));
+      const initTp = order.takeProfit !== undefined && order.takeProfit !== null ? Number(order.takeProfit) : 0.0;
+      posByCode.set(order.code, {
+        code: order.code,
+        name: order.name,
+        boardCode: order.boardCode || "",
+        boardName: order.boardName || "",
+        roundId: rid,
+        shares,
+        sellableShares: 0,
+        lockedTodayShares: shares,
+        lastBuyDate: tradeDate,
+        avgCost: avgCostNew,
+        entryCostTotal: net,
+        hadCorporateAction: false,
+        buyDate: tradeDate,
+        lastClose: execPrice,
+        peakPrice: execPrice,
+        trailingStage: "initial",
+        stopLoss: initSl,
+        takeProfit: initTp,
+        pendingSellRollover: false,
+        rolloverReason: "",
+        trackingStatus: "tracked",
+      });
+      const tradeId = `${ev.ordId}:F01`;
+      if (!next.trades.some(t => t.tradeId === tradeId)) {
+        next.trades.unshift({
+          tradeId,
+          orderId: ev.ordId,
+          roundId: rid,
+          tradeDate,
+          execTimeBj: ev.execTimeBj,
+          side: "BUY",
+          code: order.code,
+          name: order.name,
+          shares,
+          execPrice,
+          commission: fees.commission,
+          transferFee: fees.transfer_fee,
+          stampDuty: 0,
+          netAmount: net,
+          realizedPnl: 0,
+          orderStatus: "FILLED",
+          pricingBasis: ev.pricingBasis,
+          pathAmbiguous: false,
+          triggerSource: ev.orderSlot,
+          reason: order.reason || (ev.orderSlot === "midday" ? "确认11:35午盘信号买入" : "确认14:30尾盘信号买入"),
+        });
+      }
     }
   }
-  next.positions = keptPositions;
 
-  // 2. Settle user-confirmed pending BUY orders (midday first, then close_decision; anti-lookahead on midday)
-  const buyOrders = (next.pendingOrders || [])
-    .filter(o => o.side === "BUY" && o.tradeDate === tradeDate)
-    .sort((a, b) => {
-      const sa = String(a.sourceSlot || "close_decision") === "midday" ? 0 : 1;
-      const sb = String(b.sourceSlot || "close_decision") === "midday" ? 0 : 1;
-      if (sa !== sb) return sa - sb;
-      return Number(b.score || 0) - Number(a.score || 0);
-    });
-
-  const preBuyMv = next.positions.reduce((acc, p) => acc + p.shares * p.lastClose, 0);
-  const preBuyEquity = roundHalfUp(next.cash + preBuyMv, 2);
-
-  for (const order of buyOrders) {
-    const orderSlot = String(order.sourceSlot || "close_decision");
-    if (next.positions.length >= maxPositions) continue;
-    if (next.positions.some(p => p.code === order.code)) continue;
-    const q = quotes[order.code];
+  // 4. 15:00 EOD mark-to-market, causal trailing ratchet & next-day rollover for EOD MA10 break
+  next.positions = [...posByCode.values()];
+  for (const pos of next.positions) {
+    const q = quotes[pos.code];
     if (!q || q.suspended) continue;
+    const highP = Number(q.high || q.close);
     const closeP = Number(q.close);
-    const lowP = Number(q.low || closeP);
-    const limitUp = Number(q.limit_up || 0);
     const limitDown = Number(q.limit_down || 0);
-
-    if (orderSlot === "midday") {
-      // Anti-lookahead: 13:00 midday fills CANNOT be retroactively voided by an afternoon drop below ma5
-      if (limitUp > 0 && ztSet.has(order.code) && lowP >= limitUp - 1e-6) continue;
+    const closedLD = limitDown > 0 && closeP <= limitDown + 1e-6;
+    pos.lastClose = roundHalfUp(closeP, 2);
+    if (pos.buyDate < tradeDate) {
+      eodHighCloseByCode.set(pos.code, { highP, closeP });
+      if (pos.sellableShares > 0 && ma10ExitEnabled && Number(q.ma10 || 0) > 0 && closeP < Number(q.ma10)) {
+        const ma10V = Number(q.ma10);
+        pos.pendingSellRollover = true;
+        pos.rolloverReason = closedLD
+          ? `收盘${closeP.toFixed(2)}跌破10日线${ma10V.toFixed(2)}，封跌停顺延`
+          : `收盘${closeP.toFixed(2)}跌破10日线${ma10V.toFixed(2)}，次日开盘集合竞价卖出`;
+      }
     } else {
-      if (limitUp > 0 && ztSet.has(order.code) && closeP >= limitUp - 1e-6) continue;
-      if (order.maxBuyPrice > 0 && closeP > order.maxBuyPrice + 1e-6) continue;
-      if (order.ma5 > 0 && closeP < order.ma5 - 1e-6) continue;
+      const initPeak = roundHalfUp(Math.max(Number(pos.peakPrice || closeP), closeP), 2);
+      const trNew = updateTrailingStop({
+        avgCost: pos.avgCost,
+        peakPrice: initPeak,
+        currentStopLoss: pos.stopLoss,
+        currentStage: "initial",
+        strategyCfg: effStrategyCfg,
+      });
+      pos.peakPrice = initPeak;
+      pos.stopLoss = trNew.stop_loss;
+      pos.trailingStage = trNew.trailing_stage;
     }
-
-    let execPrice = roundHalfUp(Number(order.refPrice) * (1 + slip), 2);
-    if (limitUp > 0) execPrice = Math.min(execPrice, limitUp);
-    if (limitDown > 0) execPrice = Math.max(execPrice, limitDown);
-
-    let shares = Number(order.shares);
-    while (shares >= 100) {
-      const g = roundHalfUp(shares * execPrice, 2);
-      if (g + calcBuyFee(g, feesCfg).total <= next.cash + 1e-9) break;
-      shares -= 100;
-    }
-    if (shares < 100) continue;
-    const gross = roundHalfUp(shares * execPrice, 2);
-    if (roundtripFeePct(gross, feesCfg) > fMax + 1e-12 && preBuyEquity >= aMin) continue;
-
-    const fees = calcBuyFee(gross, feesCfg);
-    const net = roundHalfUp(gross + fees.total, 2);
-    next.cash = roundHalfUp(next.cash - net, 2);
-    const avgCostNew = roundHalfUp(net / shares, 4);
-    const initPeak = roundHalfUp(Math.max(execPrice, closeP), 2);
-    const initSl = Number(order.stopLoss || roundHalfUp(execPrice * 0.95, 2));
-    const initTp = order.takeProfit !== undefined && order.takeProfit !== null ? Number(order.takeProfit) : 0.0;
-    const trNew = updateTrailingStop({
-      avgCost: avgCostNew,
-      peakPrice: initPeak,
-      currentStopLoss: initSl,
-      currentStage: "initial",
-      strategyCfg: effStrategyCfg,
-    });
-    next.positions.push({
-      code: order.code,
-      name: order.name,
-      boardCode: order.boardCode || "",
-      boardName: order.boardName || "",
-      shares,
-      sellableShares: 0,
-      avgCost: avgCostNew,
-      entryCostTotal: net,
-      hadCorporateAction: false,
-      buyDate: tradeDate,
-      lastClose: roundHalfUp(closeP, 2),
-      peakPrice: initPeak,
-      trailingStage: trNew.trailing_stage,
-      stopLoss: trNew.stop_loss,
-      takeProfit: initTp,
-      pendingSellRollover: false,
-      rolloverReason: "",
-      trackingStatus: "tracked",
-    });
-    next.trades.unshift({
-      tradeId: `${tradeDate}:BUY:${order.code}`,
-      tradeDate,
-      side: "BUY",
-      code: order.code,
-      name: order.name,
-      shares,
-      execPrice,
-      commission: fees.commission,
-      transferFee: fees.transfer_fee,
-      stampDuty: 0,
-      netAmount: net,
-      realizedPnl: 0,
-      triggerSource: orderSlot,
-      reason: order.reason || (orderSlot === "midday" ? "确认11:35午盘信号买入" : "确认14:30尾盘信号买入"),
-    });
   }
 
   next.pendingOrders = (next.pendingOrders || []).filter(o => o.tradeDate > tradeDate);
@@ -1741,45 +2673,108 @@ export function settleLocalAccountDay(
 
   next.asOfDate = tradeDate;
   next.lastSettledDate = tradeDate;
+  const exposurePct = metrics.totalEquity > 0 ? roundHalfUp((metrics.marketValue / metrics.totalEquity) * 100, 2) : 0.0;
   const navPoint = {
     trade_date: tradeDate,
     unit_nav: roundHalfUp(metrics.unitNav, 4),
     drawdown_pct: roundHalfUp(metrics.drawdownPct * 100, 2),
+    cycle_drawdown_pct: roundHalfUp(metrics.drawdownPct * 100, 2),
+    global_drawdown_pct: roundHalfUp(metrics.globalDrawdownPct * 100, 2),
+    ledger_cash: metrics.cash,
+    frozen_cash: 0.0,
+    available_cash: metrics.cash,
+    market_value: metrics.marketValue,
     total_equity: metrics.totalEquity,
+    exposure_pct: exposurePct,
     benchmarks,
   };
   next.navHistory = [...(next.navHistory || []).filter(r => r.trade_date !== tradeDate), navPoint].slice(-180);
-  next.trades = next.trades.slice(0, 200);
+  next.trades = next.trades.slice(0, 500);
 
   return { account: next, settled: true };
 }
 
 /**
  * Chronologically replay all missed settled EOD days (> account.lastSettledDate),
- * cleanly skipping any [异常] gap days where eod_settlement is null.
+ * strictly pausing on any missing intermediate trading day or batch_id mismatch.
  */
-export function replayMissedEodDays(account, historyDays, options) {
+export function replayMissedEodDays(account, historyDays, options = {}) {
   let curr = structuredClone(account);
   const settledDates = [];
-  const sorted = [...(historyDays || [])]
-    .filter(d => d && d.trade_date && d.trade_date > String(curr.lastSettledDate || ""))
-    .sort((a, b) => String(a.trade_date).localeCompare(String(b.trade_date)));
+  const lastSettled = String(curr.lastSettledDate || "");
+  const docByDate = new Map();
+  for (const d of historyDays || []) {
+    if (d && d.trade_date) docByDate.set(String(d.trade_date), d);
+  }
 
-  for (const dayDoc of sorted) {
-    if (!dayDoc.eod_settlement) {
-      // [异常] error day -> skip without crashing or altering trackingStatus
-      continue;
+  const cal = Array.isArray(options?.tradingCalendar) ? [...options.tradingCalendar].map(String).sort() : null;
+  const oldestArchiveDate = options?.oldestArchiveDate ? String(options.oldestArchiveDate) : "";
+
+  let expectedDates = [];
+  if (cal && cal.length > 0) {
+    const latestDocDate = docByDate.size > 0 ? [...docByDate.keys()].sort().slice(-1)[0] : "";
+    const targetEnd = String(options?.latestTradeDate || latestDocDate || "");
+    expectedDates = cal.filter(d => d > lastSettled && (!targetEnd || d <= targetEnd));
+  } else {
+    expectedDates = [...docByDate.keys()].filter(d => d > lastSettled).sort();
+  }
+
+  if (oldestArchiveDate && expectedDates.length > 0 && expectedDates[0] < oldestArchiveDate) {
+    return {
+      account: curr,
+      settledDates,
+      blockedDate: expectedDates[0],
+      blockedReason: "OUT_OF_ARCHIVE_WINDOW",
+      pendingVerification: true,
+    };
+  }
+
+  for (const td of expectedDates) {
+    const dayDoc = docByDate.get(td);
+    if (!dayDoc || !dayDoc.eod_settlement) {
+      // Strictly pause on missing intermediate trading day; NEVER skip ahead and corrupt lastSettledDate!
+      return {
+        account: curr,
+        settledDates,
+        blockedDate: td,
+        blockedReason: "MISSING_HISTORY_DAY",
+        pendingVerification: true,
+      };
+    }
+    const eodBatch = String(dayDoc.eod_settlement.batch_id || "");
+    const minBatch = String(dayDoc.minute_batch_id || "");
+    if (eodBatch && minBatch && eodBatch !== minBatch) {
+      return {
+        account: curr,
+        settledDates,
+        blockedDate: td,
+        blockedReason: "BATCH_MISMATCH",
+        pendingVerification: true,
+      };
     }
     const res = settleLocalAccountDay(curr, dayDoc.eod_settlement, {
       ...options,
-      tradeDate: dayDoc.trade_date,
+      tradeDate: td,
     });
-    if (res.settled) {
-      curr = res.account;
-      settledDates.push(dayDoc.trade_date);
+    if (!res.settled) {
+      return {
+        account: curr,
+        settledDates,
+        blockedDate: td,
+        blockedReason: res.blockedReason || "SETTLEMENT_FAILED",
+        pendingVerification: true,
+      };
     }
+    curr = res.account;
+    settledDates.push(td);
   }
-  return { account: curr, settledDates };
+  return {
+    account: curr,
+    settledDates,
+    blockedDate: "",
+    blockedReason: "",
+    pendingVerification: false,
+  };
 }
 
 // =====================================================================

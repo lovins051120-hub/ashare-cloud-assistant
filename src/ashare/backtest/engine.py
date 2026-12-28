@@ -111,12 +111,19 @@ def build_effective_account_cfg(
 
     base_risk = dict(base.get("risk") or {})
     merged_risk = {
+        "sizing_mode": str(base_risk.get("sizing_mode") or "small_cap_monotonic"),
         "elastic_single_lot_max_equity_pct": float(base_risk.get("elastic_single_lot_max_equity_pct", 0.65)),
+        "normal_single_position_max_pct": float(
+            base_risk.get("normal_single_position_max_pct", base_risk.get("elastic_single_lot_max_equity_pct", 0.65))
+        ),
+        "defensive_max_total_exposure_pct": float(base_risk.get("defensive_max_total_exposure_pct", 0.50)),
+        "defensive_max_single_position_pct": float(base_risk.get("defensive_max_single_position_pct", 0.50)),
         "caution_drawdown_pct": float(base_risk.get("caution_drawdown_pct", 0.08)),
         "max_drawdown_pause_pct": float(base_risk.get("max_drawdown_pause_pct", 0.15)),
         "cooldown_trading_days": int(base_risk.get("cooldown_trading_days", 10)),
         "resume_min_sentiment": float(base_risk.get("resume_min_sentiment", 50.0)),
         "resume_require_attack_regime": bool(base_risk.get("resume_require_attack_regime", True)),
+        "risk_budget_pct_per_trade": float(base_risk.get("risk_budget_pct_per_trade", 0.01)),
     }
 
     return {
@@ -733,7 +740,9 @@ def run_pack_backtest_simulation(
     initial_capital: float,
     benchmark_code: str = "000001",
     entry_mode: str = "close_t",
+    exit_mode: str | None = None,
     drawdown_mode: str = "cooldown",
+    max_positions: int | None = None,
     account_cfg: Mapping[str, Any] | None = None,
     settings_cfg: Mapping[str, Any] | None = None,
     max_hold_trading_days: int | None = None,
@@ -742,10 +751,13 @@ def run_pack_backtest_simulation(
 
     Strictly two-phase causal per trading day:
       Phase A (09:30 Open): T+1 unlock & hold_days -> corporate actions -> open exits -> open_t1 buys -> clear pending_t1_buys
-      Phase B (Intraday & Close): intraday/close exits -> close_t buys (or open_t1 queue) -> EOD trailing ratchet -> EOD NAV & cooldown state machine
+      Phase B (Intraday & Close): intraday/close exits -> close_t buys (or open_t1 pre-commit queue) -> EOD trailing ratchet -> EOD NAV & cooldown state machine
     """
     if entry_mode not in ("close_t", "open_t1"):
         raise ValueError(f"Unsupported entry_mode: {entry_mode}")
+    eff_exit_mode = entry_mode if exit_mode is None else str(exit_mode)
+    if eff_exit_mode not in ("close_t", "open_t1"):
+        raise ValueError(f"Unsupported exit_mode: {eff_exit_mode}")
     if drawdown_mode not in ("cooldown", "lock", "off"):
         raise ValueError(f"Unsupported drawdown_mode: {drawdown_mode}")
     if initial_capital <= 0:
@@ -768,7 +780,7 @@ def run_pack_backtest_simulation(
     if not sim_indices:
         raise ValueError(f"回测区间 [{eff_start}, {eff_end}] 内无交易日")
 
-    cfg = build_effective_account_cfg(account_cfg)
+    cfg = build_effective_account_cfg(account_cfg, max_positions=max_positions)
     settings = settings_cfg if settings_cfg is not None else load_settings()
     pack_strategy = dict(pack.get("strategy") or {})
     strategy_cfg = dict(settings.get("strategy") or {})
@@ -794,7 +806,8 @@ def run_pack_backtest_simulation(
     risk_cfg = cfg.get("risk") or {}
     slip = float(fees_cfg.get("slippage_one_way_pct", 0.0010))
     f_max = float(fees_cfg["max_roundtrip_fee_pct"])
-    max_positions = int(cfg.get("max_positions", 2))
+    max_positions_eff = int(cfg.get("max_positions", 2))
+    lot_size = int(cfg.get("lot_size", 100))
     max_dd_pct = float(risk_cfg.get("max_drawdown_pause_pct", 0.15))
     cooldown_days = int(risk_cfg.get("cooldown_trading_days", 10))
     resume_min_sent = float(risk_cfg.get("resume_min_sentiment", 50.0))
@@ -841,6 +854,7 @@ def run_pack_backtest_simulation(
     nav_curve: list[dict[str, Any]] = []
     daily_signals: dict[str, list[str]] = {}
     total_fees_paid = 0.0
+    open_limit_blocked_count = 0
 
     # Benchmark bases anchored at first valid close > 0 within [startIdx, endIdx] (both curves start cleanly at 1.0000)
     bench_bases: dict[str, float] = {bc: 0.0 for bc in BENCHMARK_CODES}
@@ -984,19 +998,20 @@ def run_pack_backtest_simulation(
                 continue
 
             open_p = float(bar[1])
-            high_p = float(bar[2])
             pc = float(bar[5]) or float(pos["last_close"])
             is_st_pos = bool(flags & 2)
             ld, lu = calc_limit_prices(pc, code, is_st=is_st_pos, trade_date=td, st_change_date=st_change_date)
-            one_word_ld = ld > 0 and high_p <= ld + 1e-6
+            # Strictly 09:30 open-only limit-down check (NEVER peek at afternoon high_p!)
+            open_ld = ld > 0 and open_p <= ld + 1e-6
 
             sellable = int(pos["sellable_shares"])
             sold_at_open = False
             if sellable > 0:
-                if one_word_ld:
-                    if pos.get("pending_sell_rollover") or open_p <= pos["stop_loss"]:
+                if open_ld:
+                    if pos.get("pending_sell_rollover") or (pos["stop_loss"] > 0 and open_p <= pos["stop_loss"]):
                         pos["pending_sell_rollover"] = True
-                        pos["rollover_reason"] = pos.get("rollover_reason") or "一字跌停卖不出顺延"
+                        pos["rollover_reason"] = pos.get("rollover_reason") or "开盘封跌停卖不出顺延"
+                        open_limit_blocked_count += 1
                 elif pos.get("pending_sell_rollover"):
                     _record_sell(pos, td, open_p, ld, lu, "rollover_sell", pos.get("rollover_reason") or "跌停顺延开盘卖出")
                     sold_at_open = True
@@ -1012,7 +1027,7 @@ def run_pack_backtest_simulation(
                 after_open_positions.append(pos)
         state["positions"] = after_open_positions
 
-        # A4. Execute open_t1 buys strictly using 09:30 open equity, open live_cycle_dd & Day-T queued regime!
+        # A4. Execute pre-committed open_t1 buys strictly using 09:30 open price (NO afternoon low_p peek, NO open re-sizing!)
         if entry_mode == "open_t1" and pending_t1_buys and not state["buy_paused"]:
             open_mv = 0.0
             for p in state["positions"]:
@@ -1024,7 +1039,7 @@ def run_pack_backtest_simulation(
             eff_open_peak = max(state["peak_unit_nav_exact"], open_nav_exact)
             open_cycle_dd = max(0.0, (eff_open_peak - open_nav_exact) / eff_open_peak) if eff_open_peak > 0 else 0.0
             reg_open = resolve_effective_max_positions(
-                base_max_positions=max_positions,
+                base_max_positions=max_positions_eff,
                 regime=pending_t1_regime,
                 live_cycle_dd=open_cycle_dd,
                 buy_paused=bool(state["buy_paused"]),
@@ -1047,14 +1062,15 @@ def run_pack_backtest_simulation(
                     continue  # Suspended or newly crowned ST on Day T+1 -> skip!
 
                 open_p = float(bar[1])
-                low_p = float(bar[3])
                 close_p = float(bar[4])
                 pc = float(bar[5]) or open_p
                 ld, lu = calc_limit_prices(pc, code, is_st=False, trade_date=td, st_change_date=st_change_date)
-                if lu > 0 and low_p >= lu - 1e-6:
-                    continue  # One-word limit-up -> cannot buy
+                # Strictly 09:30 open-only limit-up check (NEVER peek at afternoon low_p!)
+                if lu > 0 and open_p >= lu - 1e-6:
+                    open_limit_blocked_count += 1
+                    continue
 
-                # Ex-dividend coordinate conversion on Day T+1
+                # Ex-dividend coordinate conversion on Day T+1 (100% known BEFORE 09:15 open!)
                 sig_close = float(order["signal_close"])
                 dv = (divs_idx.get(code) or {}).get(day_idx)
                 has_div = dv is not None and (float(dv[1]) > 0 or float(dv[2]) > 0)
@@ -1062,28 +1078,56 @@ def run_pack_backtest_simulation(
                 if has_div or has_gap:
                     stock_ps = float(dv[2]) if has_div else 0.0
                     ex_factor = (pc / sig_close) if (pc > 0 and sig_close > 0) else ((1.0 / (1.0 + stock_ps)) if (1.0 + stock_ps) > 0 else 1.0)
+                    adj_sig_close = round_half_up(sig_close * ex_factor, 2)
                     adj_max_buy = round_half_up(float(order["max_buy_price"]) * ex_factor, 2)
                     adj_ma5 = round_half_up(float(order["raw_ma5_equiv"]) * ex_factor, 4)
+                    adj_stop = round_half_up(float(order.get("stop_loss") or 0.0) * ex_factor, 2)
+                    adj_limit_ceil = round_half_up(float(order.get("limit_ceiling_px") or 0.0) * ex_factor, 2)
                 else:
+                    adj_sig_close = sig_close
                     adj_max_buy = float(order["max_buy_price"])
                     adj_ma5 = float(order["raw_ma5_equiv"])
-
-                if adj_max_buy > 0 and open_p > adj_max_buy + 1e-6:
-                    continue
-
-                slots_left_open = eff_max_open - len(state["positions"])
-                sizing = calc_single_order_size(
-                    open_p,
-                    remaining_cash=state["cash"],
-                    remaining_slots=slots_left_open,
-                    total_equity=cur_eq_open,
-                    account_cfg=cfg,
-                )
-                if not sizing["eligible"]:
-                    continue
+                    adj_stop = float(order.get("stop_loss") or 0.0)
+                    adj_limit_ceil = float(order.get("limit_ceiling_px") or 0.0)
 
                 exec_px = min(round_half_up(open_p * (1.0 + slip), 2), lu) if lu > 0 else round_half_up(open_p * (1.0 + slip), 2)
-                shares = int(sizing["shares"])
+                if adj_max_buy > 0 and exec_px > adj_max_buy + 1e-6:
+                    continue
+
+                # Pre-committed sizing strictly from Day-T equity & pre-09:15 ex-div limit ceiling (NEVER uses open_p!)
+                slots_left_open = eff_max_open - len(state["positions"])
+                cur_exp_open = round_half_up(
+                    sum(
+                        int(p["shares"]) * float(p.get("entry_price") if p["buy_date"] == td else p["last_close"])
+                        for p in state["positions"]
+                    ),
+                    2,
+                )
+                sizing_open = calc_single_order_size(
+                    adj_sig_close if adj_sig_close > 0 else sig_close,
+                    remaining_cash=state["cash"],
+                    remaining_slots=slots_left_open,
+                    total_equity=float(order.get("signal_equity") or cur_eq_open),
+                    account_cfg=cfg,
+                    max_single_position_pct=min(
+                        float(reg_open["max_single_position_pct"]),
+                        float(order.get("max_single_position_pct") or reg_open["max_single_position_pct"]),
+                    ),
+                    max_total_exposure_pct=min(
+                        float(reg_open["max_total_exposure_pct"]),
+                        float(order.get("max_total_exposure_pct") or reg_open["max_total_exposure_pct"]),
+                    ),
+                    current_exposure_value=cur_exp_open,
+                    stop_loss_price=adj_stop,
+                    max_buy_price=adj_max_buy,
+                    limit_ceiling_price=adj_limit_ceil,
+                )
+                if not sizing_open["eligible"]:
+                    continue
+
+                shares = int(sizing_open["shares"])
+                if shares < lot_size:
+                    continue
                 gross = round_half_up(shares * exec_px, 2)
                 f = calc_buy_fee(gross, fees_cfg)
                 net_amt = round_half_up(gross + f["total"], 2)
@@ -1102,6 +1146,9 @@ def run_pack_backtest_simulation(
                     strategy_cfg=strategy_cfg,
                     trade_date=td,
                 )
+                pos_stop_loss = lv["stop_loss"]
+                if str(risk_cfg.get("sizing_mode") or "") == "risk_budget" and adj_stop > 0 and adj_stop < exec_px:
+                    pos_stop_loss = max(pos_stop_loss, adj_stop)
                 state["positions"].append(
                     {
                         "code": code,
@@ -1118,7 +1165,7 @@ def run_pack_backtest_simulation(
                         "peak_price": round_half_up(exec_px, 2),
                         "trailing_stage": "initial",
                         "entry_is_open_t1_today": True,
-                        "stop_loss": lv["stop_loss"],
+                        "stop_loss": pos_stop_loss,
                         "take_profit": lv["take_profit"],
                         "pending_sell_rollover": False,
                         "rollover_reason": "",
@@ -1142,7 +1189,7 @@ def run_pack_backtest_simulation(
                         "reason": f"代理分{float(order['score']):.1f} 次日开盘",
                     }
                 )
-                if sizing["consolidated"] or (cur_eq_open >= a_min and state["cash"] < a_min):
+                if bool(sizing_open["consolidated"]) or (cur_eq_open >= a_min and state["cash"] < a_min):
                     break
 
         # A5. Unconditionally clear pending_t1_buys at end of Opening Phase (even when buy_paused!)
@@ -1201,7 +1248,10 @@ def run_pack_backtest_simulation(
                     hit_hold = eff_max_hold > 0 and int(pos.get("hold_days", 0)) >= eff_max_hold
                     if hit_ma10 or hit_hold:
                         why = "收盘跌破10日线" if hit_ma10 else f"持仓满{eff_max_hold}交易日"
-                        if closed_ld:
+                        if eff_exit_mode == "open_t1":
+                            pos["pending_sell_rollover"] = True
+                            pos["rollover_reason"] = f"{why}，次日开盘卖出"
+                        elif closed_ld:
                             pos["pending_sell_rollover"] = True
                             pos["rollover_reason"] = f"{why} 收盘封跌停顺延"
                         else:
@@ -1225,7 +1275,7 @@ def run_pack_backtest_simulation(
         eff_b2_peak = max(state["peak_unit_nav_exact"], b2_nav_exact)
         b2_cycle_dd = max(0.0, (eff_b2_peak - b2_nav_exact) / eff_b2_peak) if eff_b2_peak > 0 else 0.0
         reg_b2 = resolve_effective_max_positions(
-            base_max_positions=max_positions,
+            base_max_positions=max_positions_eff,
             regime=regime_today,
             live_cycle_dd=b2_cycle_dd,
             buy_paused=bool(state["buy_paused"]),
@@ -1248,6 +1298,7 @@ def run_pack_backtest_simulation(
             if entry_mode == "close_t":
                 rem_cash = state["cash"]
                 rem_slots = slots_left
+                cur_exp_running = cur_mv
                 for c_row in non_held_cands:
                     if rem_slots <= 0:
                         break
@@ -1268,6 +1319,10 @@ def run_pack_backtest_simulation(
                         remaining_slots=rem_slots,
                         total_equity=cur_eq,
                         account_cfg=cfg,
+                        max_single_position_pct=reg_b2["max_single_position_pct"],
+                        max_total_exposure_pct=reg_b2["max_total_exposure_pct"],
+                        current_exposure_value=cur_exp_running,
+                        stop_loss_price=stop_loss_v,
                     )
                     if not sizing["eligible"]:
                         continue
@@ -1283,6 +1338,7 @@ def run_pack_backtest_simulation(
 
                     state["cash"] = round_half_up(state["cash"] - net_amt, 2)
                     rem_cash = state["cash"]
+                    cur_exp_running = round_half_up(cur_exp_running + gross, 2)
                     rem_slots -= 1
                     total_fees_paid = round_half_up(total_fees_paid + f["total"], 2)
                     state["positions"].append(
@@ -1328,20 +1384,31 @@ def run_pack_backtest_simulation(
                     if sizing["consolidated"] or (cur_eq >= a_min and rem_cash < a_min):
                         break
             else:
-                # Queue ALL non-held candidates with Day-T signal_close & locked Day-T regime for Phase A next morning
+                # Queue ALL non-held candidates with Day-T pre-commit parameters (Phase A4 sizes strictly from Day-T limit ceiling & equity, zero open_p lookahead!)
                 queued: list[dict[str, Any]] = []
                 for c_row in non_held_cands:
                     code = str(c_row[0])
                     bar = (bars_idx.get(code) or {}).get(day_idx)
                     if bar is None:
                         continue
+                    raw_close = float(bar[4])
+                    max_buy_v = float(c_row[3])
+                    stop_loss_v = float(c_row[4])
+                    p_buf_close = round_half_up(raw_close * (1.0 + slip), 2)
+                    limit_ceiling_px = round_half_up(max(p_buf_close, max_buy_v), 2) if max_buy_v > 0 else p_buf_close
                     queued.append(
                         {
                             "code": code,
                             "score": float(c_row[1]),
                             "raw_ma5_equiv": float(c_row[2]),
-                            "max_buy_price": float(c_row[3]),
-                            "signal_close": float(bar[4]),
+                            "max_buy_price": max_buy_v,
+                            "stop_loss": stop_loss_v,
+                            "take_profit": float(c_row[5]),
+                            "signal_close": raw_close,
+                            "signal_equity": cur_eq,
+                            "max_single_position_pct": float(reg_b2["max_single_position_pct"]),
+                            "max_total_exposure_pct": float(reg_b2["max_total_exposure_pct"]),
+                            "limit_ceiling_px": limit_ceiling_px,
                         }
                     )
                 pending_t1_buys = queued
@@ -1443,9 +1510,14 @@ def run_pack_backtest_simulation(
         nav_curve.append(
             {
                 "trade_date": td,
+                "cash": round_half_up(state["cash"], 2),
+                "market_value": eod_mv,
                 "equity": eod_eq,
+                "exposure_pct": round_half_up((eod_mv / eod_eq) * 100.0, 2) if eod_eq > 0 else 0.0,
                 "unit_nav": round_half_up(unit_nav_exact, 4),
                 "drawdown_pct": round_half_up(global_dd_ratio * 100.0, 2),
+                "cycle_drawdown_pct": round_half_up(cycle_dd_ratio * 100.0, 2),
+                "global_drawdown_pct": round_half_up(global_dd_ratio * 100.0, 2),
                 "sentiment": round_half_up(sentiment_score, 1),
                 "market_regime": regime_code_today,
                 "positions": len(state["positions"]),
@@ -1482,7 +1554,9 @@ def run_pack_backtest_simulation(
         "trading_days_count": len(sim_indices),
         "initial_capital": round_half_up(initial_capital, 2),
         "entry_mode": entry_mode,
+        "exit_mode": eff_exit_mode,
         "drawdown_mode": drawdown_mode,
+        "open_limit_blocked_count": open_limit_blocked_count,
         "benchmark_code": benchmark_code,
         "benchmark_name": bench_name,
         "final_equity": last_row["equity"],
@@ -1552,6 +1626,7 @@ def run_backtest_simulation(
     benchmark_code: str = "000001",
     score_benchmark_code: str = "000001",
     entry_mode: str = "close_t",
+    exit_mode: str | None = None,
     drawdown_mode: str = "cooldown",
     account_cfg: Mapping[str, Any] | None = None,
     settings_cfg: Mapping[str, Any] | None = None,
@@ -1576,6 +1651,7 @@ def run_backtest_simulation(
         initial_capital=initial_capital,
         benchmark_code=benchmark_code,
         entry_mode=entry_mode,
+        exit_mode=exit_mode,
         drawdown_mode=drawdown_mode,
         account_cfg=account_cfg,
         settings_cfg=settings_cfg,

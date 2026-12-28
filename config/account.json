@@ -17,11 +17,22 @@
     "st_limit_change_date": "2026-07-06"
   },
   "risk": {
+    "sizing_mode": "small_cap_monotonic",
     "elastic_single_lot_max_equity_pct": 0.65,
+    "normal_single_position_max_pct": 0.65,
+    "defensive_max_total_exposure_pct": 0.50,
+    "defensive_max_single_position_pct": 0.50,
     "caution_drawdown_pct": 0.08,
     "max_drawdown_pause_pct": 0.15,
     "cooldown_trading_days": 10,
     "resume_min_sentiment": 50.0,
-    "resume_require_attack_regime": true
+    "resume_require_attack_regime": true,
+    "risk_budget_pct_per_trade": 0.01,
+    "risk_budget_tiers": [
+      {"max_dd_exclusive": 0.05, "max_total_exposure_pct": 0.80, "max_single_position_pct": 0.30},
+      {"max_dd_exclusive": 0.08, "max_total_exposure_pct": 0.60, "max_single_position_pct": 0.25},
+      {"max_dd_exclusive": 0.12, "max_total_exposure_pct": 0.30, "max_single_position_pct": 0.15},
+      {"max_dd_exclusive": 0.1500001, "max_total_exposure_pct": 0.15, "max_single_position_pct": 0.10}
+    ]
   }
 }

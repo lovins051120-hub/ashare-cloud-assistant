@@ -160,6 +160,19 @@ def _install_mock_sources(
         ),
     )
     monkeypatch.setattr(
+        rs.market_src,
+        "fetch_full_day_m1_ohlcv",
+        lambda code, expected_trade_date="", **kw: {
+            "ok": True,
+            "code": str(code)[-6:],
+            "trade_date": expected_trade_date or target_date,
+            "fetched_at_bj": f"{expected_trade_date or target_date} 20:30:00",
+            "complete": False,
+            "missing_hhmms": [],
+            "bars": [],
+        },
+    )
+    monkeypatch.setattr(
         rs.boards_src,
         "fetch_em_board_rankings",
         lambda **kw: {

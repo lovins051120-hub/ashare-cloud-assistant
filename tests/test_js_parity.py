@@ -263,6 +263,8 @@ def test_multiday_replay_error_gap_day_untracked_vs_suspended_and_validation() -
           badSchemaOk: badSchema.ok,
           stillIntactCash: stillIntact.cash,
           settledDates: replayed.settledDates,
+          blockedReason: replayed.blockedReason,
+          blockedDate: replayed.blockedDate,
           positions: replayed.account.positions,
           tradesCount: replayed.account.trades.length,
         }}));
@@ -275,8 +277,10 @@ def test_multiday_replay_error_gap_day_untracked_vs_suspended_and_validation() -
     assert js_out["badBackupOk"] is False
     assert js_out["badSchemaOk"] is False
     assert js_out["stillIntactCash"] == 20000.0
-    # T+2 (12-24 error gap) skipped cleanly; T+1 (12-23) and T+3 (12-25) settled in order!
-    assert js_out["settledDates"] == ["2026-12-23", "2026-12-25"]
+    # Strict calendar gap halt: missing T+2 (12-24 eod_settlement=null) stops cleanly at D1 (12-23) without skipping!
+    assert js_out["settledDates"] == ["2026-12-23"]
+    assert js_out["blockedReason"] == "MISSING_HISTORY_DAY"
+    assert js_out["blockedDate"] == "2026-12-24"
     pos_by_code = {p["code"]: p for p in js_out["positions"]}
     assert "600100" not in pos_by_code  # Auto stop-loss sold on 12-23
     assert pos_by_code["600777"]["trackingStatus"] == "suspended"
@@ -548,8 +552,10 @@ def test_midday_js_parity_toggle_anti_washout_pending_deduction_and_no_lookahead
     assert any("午盘" in r for r in js_out["midOffBlocked"])
     assert js_out["midSellCodes"] == ["600102"]
     assert js_out["clsAfterMidCodes"] == ["600502"]
-    assert js_out["settledPosCodes"] == ["600501"]
+    # Strictly causal: neither midday 600501 nor close_decision 600502 is retroactively voided by 15:00 close < ma5!
+    assert js_out["settledPosCodes"] == ["600501", "600502"]
     assert ["600501", "midday"] in js_out["settledTriggers"]
+    assert ["600502", "close_decision"] in js_out["settledTriggers"]
 
 
 def test_backtest_js_shard_merge_and_full_python_parity() -> None:
@@ -936,7 +942,7 @@ def test_task3_local_account_trailing_ma10_defensive_and_cooldown_js_parity() ->
     assert js_out["d2PosLen"] == 0
     assert js_out["d2Trigger"] == "trailing_profit"
     assert js_out["defBuyCodes"] == ["600201"]
-    assert js_out["defBuyShares"] == 800  # Full cash ~9000 -> 800 shares @ 10.21 (Option B, NO 50% cap!)
+    assert js_out["defBuyShares"] == 400  # Revised Option A: 10% drawdown caps total & single exposure at 50% (~4500 -> 400 shares @ 10.21)
     assert js_out["cautBuyCodes"] == []
     assert js_out["pausedDay0"] == 0
     assert js_out["pausedAfter9"] is True
@@ -1996,9 +2002,9 @@ def test_etf_quant_model_parity_and_diagnose() -> None:
     assert buy["sizing"]["eligible"] is True
     assert buy["sizing"]["shares"] >= 100
     assert buy["sizing"]["rt_fee_pct"] < 0.0012  # free-5 & zero stamp duty -> ~0.10% roundtrip
-    # Default min-5 commission on ~4940 RMB ETF = 10 RMB roundtrip (~0.20%), strictly lower than stock w/ 0.05% stamp duty (~0.25%)
+    # Default min-5 commission on 5000 RMB 2-slot 65% cap (~3211 RMB ETF = 10 RMB roundtrip ~0.31%), strictly lower than stock w/ stamp duty
     assert js_out["diagEtfBuyMin5"]["sizing"]["eligible"] is True
-    assert 0.0019 < js_out["diagEtfBuyMin5"]["sizing"]["rt_fee_pct"] < 0.0022
+    assert 0.0028 < js_out["diagEtfBuyMin5"]["sizing"]["rt_fee_pct"] < 0.0035
 
     assert js_out["diagEtfMidday"]["assetType"] == "etf"
     assert js_out["diagEtfMidday"]["scoreThreshold"] == 76

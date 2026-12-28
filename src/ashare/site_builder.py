@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 from pathlib import Path
 from typing import Any, Mapping
 
 from ashare.account.paper import PUBLIC_BENCHMARK_CODES
 from ashare.calendar import TradingCalendar
-from ashare.config import SITE_DATA_DIR
+from ashare.config import SITE_DATA_DIR, now_beijing
 from ashare.engine.reporting import assert_no_ai_cliches, build_slot_summary_card
 from ashare.sources.market import is_main_board_stock
 
@@ -39,7 +41,9 @@ def _read_json_safe(path: Path) -> dict[str, Any]:
 def _write_json(path: Path, obj: Mapping[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
-    path.write_text(text, encoding="utf-8")
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    tmp_path.write_text(text, encoding="utf-8")
+    os.replace(tmp_path, path)
     return path
 
 
@@ -98,8 +102,12 @@ def _compact_public_track_payload(
             "trade_date": str(row.get("trade_date", "")),
             "unit_nav": float(row.get("unit_nav") or 1.0),
             "drawdown_pct": float(row.get("drawdown_pct") or 0.0),
+            "cycle_drawdown_pct": float(row.get("cycle_drawdown_pct") or row.get("drawdown_pct") or 0.0),
+            "global_drawdown_pct": float(row.get("global_drawdown_pct") or row.get("drawdown_pct") or 0.0),
+            "exposure_pct": float(row.get("exposure_pct") or 0.0),
             "positions_count": int(float(row.get("positions_count") or 0)),
             "buy_paused": str(row.get("buy_paused", "")).lower() == "true",
+            "strategy_rule_version": str(row.get("strategy_rule_version") or ""),
             "benchmarks": {},
         }
         for bcode in PUBLIC_BENCHMARK_CODES:
@@ -112,7 +120,10 @@ def _compact_public_track_payload(
     recent_trades = [
         {
             "trade_id": str(t.get("trade_id", "")),
+            "order_id": str(t.get("order_id", "")),
+            "round_id": str(t.get("round_id", "")),
             "trade_date": str(t.get("trade_date", "")),
+            "exec_time_bj": str(t.get("exec_time_bj", "")),
             "side": str(t.get("side", "")),
             "code": str(t.get("code", "")),
             "name": str(t.get("name", "")),
@@ -120,6 +131,9 @@ def _compact_public_track_payload(
             "exec_price": float(t.get("exec_price") or 0.0),
             "realized_return_pct": float(t.get("realized_return_pct") or 0.0),
             "trigger_source": str(t.get("trigger_source", "")),
+            "pricing_basis": str(t.get("pricing_basis", "")),
+            "path_ambiguous": str(t.get("path_ambiguous", "")).lower() == "true",
+            "strategy_rule_version": str(t.get("strategy_rule_version", "")),
             "reason": str(t.get("reason", "")),
         }
         for t in public_track_trades[-50:]
@@ -166,12 +180,16 @@ def _compact_public_track_payload(
         ],
         "pending_orders": [
             {
+                "order_id": str(o.get("order_id", "")),
                 "trade_date": str(o.get("trade_date", "")),
                 "side": str(o.get("side", "")),
                 "source_slot": str(o.get("source_slot") or "close_decision"),
                 "code": str(o.get("code", "")),
                 "name": str(o.get("name", "")),
                 "ref_price": round(float(o.get("ref_price") or 0.0), 2),
+                "effective_start_ts": str(o.get("effective_start_ts") or ""),
+                "exec_end_ts": str(o.get("exec_end_ts") or ""),
+                "public_exec_basis": str(o.get("public_exec_basis") or "assumed_latency_sim"),
                 "reason": str(o.get("reason", "")),
             }
             for o in (public_track_state.get("pending_orders") or [])
@@ -243,6 +261,18 @@ def _upsert_today_feed(
     return feed_obj
 
 
+def _prune_minute_dirs(minute_root: Path, *, keep_days: int = 60) -> None:
+    if not minute_root.exists():
+        return
+    dirs = sorted(
+        (p for p in minute_root.iterdir() if p.is_dir() and _DATE_RE.match(p.name)),
+        key=lambda p: p.name,
+    )
+    if len(dirs) > keep_days:
+        for old_d in dirs[:-keep_days]:
+            shutil.rmtree(old_d, ignore_errors=True)
+
+
 def _build_manifest(
     *,
     updated_at_bj: str,
@@ -257,13 +287,29 @@ def _build_manifest(
     settings_cfg: Mapping[str, Any],
     news_updated_at_bj: str = "",
     news_status: str = "ok",
+    run_start_time_bj: str = "",
+    compute_done_time_bj: str = "",
+    artifact_generated_time_bj: str = "",
+    published_at_bj: str = "",
+    batch_id: str = "",
+    batch_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     val_cfg = settings_cfg.get("validation") or {}
     bench_cfg = settings_cfg.get("benchmark") or {}
     supported = bench_cfg.get("supported") or {}
+    eff_compute = compute_done_time_bj or updated_at_bj
+    eff_start = run_start_time_bj or eff_compute
+    eff_artifact = artifact_generated_time_bj or updated_at_bj
     return {
         "schema_version": SCHEMA_VERSION,
+        "batch_id": batch_id,
+        "batch_manifest": dict(batch_manifest or {}),
         "updated_at_bj": updated_at_bj,
+        "run_start_time_bj": eff_start,
+        "compute_done_time_bj": eff_compute,
+        "artifact_generated_time_bj": eff_artifact,
+        "published_at_bj": published_at_bj,
+        "published_status": "published" if published_at_bj else "pending_deploy",
         "news_updated_at_bj": news_updated_at_bj or updated_at_bj,
         "news_status": news_status,
         "latest_trade_date": latest_trade_date,
@@ -355,19 +401,37 @@ def publish_slot_success(
     verification_status: Mapping[str, Any],
     calendar_renewal_warning: str,
     settings_cfg: Mapping[str, Any],
+    run_start_time_bj: str = "",
+    compute_done_time_bj: str = "",
+    artifact_generated_time_bj: str = "",
+    published_at_bj: str = "",
+    batch_id: str = "",
+    trading_calendar_days: list[str] | None = None,
+    minute_bars_by_code: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Path]:
     """Build and write all public JSON artifacts for a successful slot run."""
     _ = snapshots_dir
     keep_days = int((settings_cfg.get("site") or {}).get("history_keep_days", 60))
     summary = build_slot_summary_card(slot, slot_payload)
 
+    eff_compute_done = compute_done_time_bj or run_time_bj
+    eff_run_start = run_start_time_bj or eff_compute_done
+    eff_artifact_gen = artifact_generated_time_bj or now_beijing().strftime("%Y-%m-%d %H:%M:%S")
+    eff_batch_id = batch_id or f"{target_trade_date}_{slot}_{eff_compute_done.replace('-', '').replace(':', '').replace(' ', 'T')}"
+
     latest_obj: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "batch_id": eff_batch_id,
         "status": "ok",
         "slot": slot,
         "target_trade_date": target_trade_date,
-        "run_time_bj": run_time_bj,
-        "data_time": str(slot_payload.get("data_time") or run_time_bj),
+        "run_time_bj": eff_compute_done,
+        "run_start_time_bj": eff_run_start,
+        "compute_done_time_bj": eff_compute_done,
+        "artifact_generated_time_bj": eff_artifact_gen,
+        "published_at_bj": published_at_bj,
+        "published_status": "published" if published_at_bj else "pending_deploy",
+        "data_time": str(slot_payload.get("data_time") or eff_compute_done),
         "delayed": bool(slot_payload.get("delayed", False)),
         "degraded_notes": list(slot_payload.get("degraded_notes") or []),
         "summary": summary,
@@ -435,9 +499,48 @@ def publish_slot_success(
         settings_cfg=settings_cfg,
     )
     if tracked_quotes is not None:
-        written["tracked_quotes"] = _write_json(site_data_dir / "tracked_quotes.json", tracked_quotes)
+        tq_out = dict(tracked_quotes)
+        tq_out.setdefault("batch_id", eff_batch_id)
+        written["tracked_quotes"] = _write_json(site_data_dir / "tracked_quotes.json", tq_out)
 
-    # Upsert rolling 60-day history archive (embed eod_settlement on afterhours)
+    # Write independent trading_calendar.json for browser multi-day catchup gap detection
+    if trading_calendar_days:
+        written["trading_calendar"] = _write_json(
+            site_data_dir / "trading_calendar.json",
+            {
+                "schema_version": SCHEMA_VERSION,
+                "batch_id": eff_batch_id,
+                "updated_at_bj": eff_artifact_gen,
+                "days": list(trading_calendar_days),
+            },
+        )
+
+    # Write lazy per-stock minute/<date>/<code6>.json archives bound to unified batch_id
+    minute_written_codes: list[str] = []
+    if minute_bars_by_code:
+        minute_day_dir = site_data_dir / "minute" / target_trade_date
+        for m_code, m_obj in sorted(minute_bars_by_code.items()):
+            bars_list = list((m_obj or {}).get("bars") or [])
+            if not bars_list:
+                continue
+            code6 = str(m_code).strip()[-6:]
+            _write_json(
+                minute_day_dir / f"{code6}.json",
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "batch_id": eff_batch_id,
+                    "trade_date": target_trade_date,
+                    "code": code6,
+                    "fetched_at_bj": str((m_obj or {}).get("fetched_at_bj") or eff_compute_done),
+                    "complete": bool((m_obj or {}).get("complete", False)),
+                    "missing_hhmms": list((m_obj or {}).get("missing_hhmms") or []),
+                    "bars": bars_list,
+                },
+            )
+            minute_written_codes.append(code6)
+        _prune_minute_dirs(site_data_dir / "minute", keep_days=keep_days)
+
+    # Upsert rolling 60-day history archive (embed eod_settlement with unified batch_id on afterhours)
     hist_dir = site_data_dir / "history"
     hist_path = hist_dir / f"{target_trade_date}.json"
     prev_hist = _read_json_safe(hist_path)
@@ -446,29 +549,44 @@ def publish_slot_success(
             "slot": it.get("slot"),
             "status": it.get("status"),
             "run_time_bj": it.get("run_time_bj"),
+            "compute_done_time_bj": it.get("compute_done_time_bj") or it.get("run_time_bj"),
             "data_time": it.get("data_time"),
             "summary": it.get("summary"),
             "sentiment_score": (it.get("sentiment") or {}).get("score"),
         }
         for it in feed_obj["items"]
     ]
+    eod_out: dict[str, Any] | None = None
+    if eod_settlement is not None:
+        eod_out = dict(eod_settlement)
+        eod_out["batch_id"] = eff_batch_id
+        eod_out["minute_codes"] = minute_written_codes
     hist_doc: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "batch_id": eff_batch_id,
         "trade_date": target_trade_date,
-        "updated_at_bj": run_time_bj,
+        "updated_at_bj": eff_compute_done,
         "slots": hist_slots,
         "market_regime": latest_obj["market_regime"] if latest_obj["market_regime"] else prev_hist.get("market_regime", {}),
         "sentiment": latest_obj["sentiment"] if slot in ("midday", "close_decision", "afterhours") else prev_hist.get("sentiment", {}),
         "top_boards": latest_obj["drilled_boards"][:8] if latest_obj["drilled_boards"] else prev_hist.get("top_boards", []),
         "candidates": latest_obj["candidates"][:10] if latest_obj["candidates"] else prev_hist.get("candidates", []),
-        "eod_settlement": eod_settlement if eod_settlement is not None else prev_hist.get("eod_settlement"),
+        "eod_settlement": eod_out if eod_out is not None else prev_hist.get("eod_settlement"),
     }
     written["history"] = _write_json(hist_path, hist_doc)
 
     available_dates, settled_dates = _scan_history_dates(hist_dir, keep_days=keep_days)
     prev_manifest = _read_json_safe(site_data_dir / "manifest.json")
+    batch_manifest_obj: dict[str, Any] = {
+        "batch_id": eff_batch_id,
+        "trade_date": target_trade_date,
+        "slot": slot,
+        "calendar_file": "trading_calendar.json" if trading_calendar_days else str((prev_manifest.get("batch_manifest") or {}).get("calendar_file") or ""),
+        "minute_dir": f"minute/{target_trade_date}" if minute_written_codes else "",
+        "minute_codes": minute_written_codes,
+    }
     manifest_obj = _build_manifest(
-        updated_at_bj=run_time_bj,
+        updated_at_bj=eff_compute_done,
         latest_trade_date=target_trade_date,
         latest_slot=slot,
         latest_status="ok",
@@ -478,8 +596,14 @@ def publish_slot_success(
         available_dates=available_dates,
         settled_dates=settled_dates,
         settings_cfg=settings_cfg,
-        news_updated_at_bj=run_time_bj if news_status_out is not None else str(prev_manifest.get("news_updated_at_bj") or run_time_bj),
+        news_updated_at_bj=eff_compute_done if news_status_out is not None else str(prev_manifest.get("news_updated_at_bj") or eff_compute_done),
         news_status=news_status_out if news_status_out is not None else str(prev_manifest.get("news_status") or "ok"),
+        run_start_time_bj=eff_run_start,
+        compute_done_time_bj=eff_compute_done,
+        artifact_generated_time_bj=eff_artifact_gen,
+        published_at_bj=published_at_bj,
+        batch_id=eff_batch_id,
+        batch_manifest=batch_manifest_obj,
     )
     written["manifest"] = _write_json(site_data_dir / "manifest.json", manifest_obj)
     return written

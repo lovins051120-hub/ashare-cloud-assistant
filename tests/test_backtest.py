@@ -203,7 +203,8 @@ def test_consecutive_limit_down_rollover_open_t1_and_5_benchmark_report() -> Non
     ld25 = round(ld24 * 0.90, 2)
     ds.raw_bars["600100"][days[23]].update({"preclose": c22, "open": ld23, "high": ld23, "low": ld23, "close": ld23})
     ds.raw_bars["600100"][days[24]].update({"preclose": ld23, "open": ld24, "high": ld24, "low": ld24, "close": ld24})
-    ds.raw_bars["600100"][days[25]].update({"preclose": ld24, "open": ld25, "high": round(ld25 * 1.03, 2), "low": ld25, "close": round(ld25 * 1.02, 2)})
+    # Day 25 opens 1 tick above limit-down (unsealed at 09:30!) so rollover_sell fills at open clamped >= ld25
+    ds.raw_bars["600100"][days[25]].update({"preclose": ld24, "open": round(ld25 + 0.01, 2), "high": round(ld25 * 1.03, 2), "low": ld25, "close": round(ld25 * 1.02, 2)})
     for d_k, px_k in ((days[23], ld23), (days[24], ld24), (days[25], round(ld25 * 1.02, 2))):
         ds.hfq_bars["600100"][d_k].update({"close": round(px_k * 2.0, 2)})
 
