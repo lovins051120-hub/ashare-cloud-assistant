@@ -1,0 +1,211 @@
+{
+  "meta": {
+    "slot": "auction",
+    "target_trade_date": "2026-12-28",
+    "run_time_bj": "2026-12-28 16:23:57",
+    "data_time": "2026-12-28 16:14:57",
+    "delayed": true,
+    "degraded_notes": [],
+    "verification_status": {
+      "verified": false,
+      "tag": "【未验证】",
+      "earliest_date": "2026-12-25",
+      "span_days": 3,
+      "snapshot_days": 2
+    }
+  },
+  "market_summary": {
+    "indices": {
+      "000001": {
+        "code": "000001",
+        "name": "上证指数",
+        "price": 3553.67,
+        "prev_close": 3557.74,
+        "pct_chg": -0.11,
+        "amount_yuan": 520528460000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 16:14:27"
+      },
+      "000300": {
+        "code": "000300",
+        "name": "沪深300",
+        "price": 3899.96,
+        "prev_close": 3902.84,
+        "pct_chg": -0.07,
+        "amount_yuan": 308338440000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 16:14:09"
+      },
+      "399001": {
+        "code": "399001",
+        "name": "深证成指",
+        "price": 10274.88,
+        "prev_close": 10310.05,
+        "pct_chg": -0.34,
+        "amount_yuan": 614082720000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 16:14:33"
+      },
+      "399006": {
+        "code": "399006",
+        "name": "创业板指",
+        "price": 2194.4,
+        "prev_close": 2189.33,
+        "pct_chg": 0.23,
+        "amount_yuan": 275816280000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 16:14:48"
+      },
+      "000688": {
+        "code": "000688",
+        "name": "科创50",
+        "price": 1212.07,
+        "prev_close": 1234.62,
+        "pct_chg": -1.83,
+        "amount_yuan": 61125310000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 16:14:09"
+      }
+    },
+    "breadth": {},
+    "avg_20d_turnover_yuan": 0.0,
+    "zt_count": null,
+    "dt_count": null,
+    "zb_count": null,
+    "zt_codes": []
+  },
+  "sentiment": {},
+  "market_regime": {},
+  "top_boards": [],
+  "candidates": [],
+  "decision_gates": {},
+  "etf_panel": {
+    "ok": false,
+    "items": []
+  },
+  "top_news": [
+    {
+      "title": "2025年中国版权产业增加值占GDP7.48%",
+      "summary": "【2025年中国版权产业增加值占GDP7.48%】国家版权局指导中国新闻出版研究院完成“2025年中国版权产业经济贡献”的调研报告。调研显示：2025年，中国版权产业的行业增加值为10.49万亿元人民币，同比增长4.22%；占GDP的比重为7.48%，比上年提高0.02个百分点。其中，核心版权产业的行业增加值为6.65万亿元人民币，同比增长4.53%，占GDP的比重为4.75%。版权产业在国民经济中的地位稳步提升。",
+      "time_bj": "2026-12-28 16:03:43",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 24,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [
+        "同比增长"
+      ],
+      "analysis_note": "命中同比增长信号，偏暖提振大盘风险偏好，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.3,
+      "rank_score": 45.6
+    },
+    {
+      "title": "两部门明确契税有关事项 是否会对企业和百姓产生影响？",
+      "summary": "【两部门明确契税有关事项，是否会对企业和百姓产生影响？】财政部、税务总局12月28日对外发布公告，根据《中华人民共和国契税法》相关规定，进一步明确土地出让环节契税有关规定，增强契税政策确定性。此次公告出台，是否会对企业和百姓产生影响？",
+      "time_bj": "2026-12-28 16:18:25",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 0,
+      "direction": "neutral",
+      "direction_label": "中性",
+      "impact_level": "弱",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [],
+      "analysis_note": "属常规宏观动态，多空方向偏中性，继续观察盘面量能变化。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.1,
+      "rank_score": 18.0
+    },
+    {
+      "title": "12月28日港股收盘：恒指跌1.38% 恒生科技指数跌3.48%",
+      "summary": "【12月28日港股收盘：恒指跌1.38% 恒生科技指数跌3.48%】恒生指数收报22383.55点，跌313.86点，跌幅1.38%；恒生科技指数收报3495.72点，跌126.06点，跌幅3.48%。恒生指数成分股中新奥能源、中国联通、中国电信涨幅居前，华虹宏力、中芯国际、小米集团-W跌幅靠前。",
+      "time_bj": "2026-12-28 16:10:20",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 0,
+      "direction": "neutral",
+      "direction_label": "中性",
+      "impact_level": "弱",
+      "scope": "大盘宏观",
+      "affected_sectors": [
+        "通信6G"
+      ],
+      "matched_signals": [],
+      "analysis_note": "涉及通信6G方向，多空信号偏中性，看下个交易日资金是否买账。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.2,
+      "rank_score": 18.0
+    },
+    {
+      "title": "财政部、税务总局明确契税有关事项",
+      "summary": "【财政部、税务总局明确契税有关事项】土地使用权出让的，契税计税依据不包括依法依规减免的城市基础设施配套费。因不再符合减免条件需补缴已减免城市基础设施配套费的，纳税人应就其补缴的城市基础设施配套费缴纳契税。纳税人缴纳城市基础设施配套费后，按规定不再需要办理土地权属登记的，应自征收部门缴费通知发出之日起90日内申报缴纳契税。",
+      "time_bj": "2026-12-28 16:03:17",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 0,
+      "direction": "neutral",
+      "direction_label": "中性",
+      "impact_level": "弱",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [],
+      "analysis_note": "属常规宏观动态，多空方向偏中性，继续观察盘面量能变化。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.3,
+      "rank_score": 18.0
+    },
+    {
+      "title": "美官员已与古巴沟通",
+      "summary": "【美官员已与古巴沟通】当地时间28日，美国打击古巴。美国政府官员向美媒证实，美军实施针对古巴进攻性导弹及无人机的打击行动，目标是摧毁相关军事设施。特朗普政府官员已与古巴方面进行沟通，解释此次打击行动仅针对局部目标。",
+      "time_bj": "2026-12-28 16:13:13",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 0,
+      "direction": "neutral",
+      "direction_label": "中性",
+      "impact_level": "弱",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "军工航天"
+      ],
+      "matched_signals": [],
+      "analysis_note": "涉及军工航天方向，多空信号偏中性，看下个交易日资金是否买账。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.2,
+      "rank_score": 10.0
+    },
+    {
+      "title": "欧洲芯片股开盘普跌",
+      "summary": "【欧洲芯片股开盘普跌】欧洲芯片股开盘普跌，跌幅0.1%至2.5%，阿斯麦、英飞凌、意法半导体在列。",
+      "time_bj": "2026-12-28 16:06:14",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 0,
+      "direction": "neutral",
+      "direction_label": "中性",
+      "impact_level": "弱",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "半导体"
+      ],
+      "matched_signals": [],
+      "analysis_note": "涉及半导体方向，多空信号偏中性，看下个交易日资金是否买账。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.3,
+      "rank_score": 10.0
+    }
+  ],
+  "hot_list_hash": "566f865bf24638b8"
+}
