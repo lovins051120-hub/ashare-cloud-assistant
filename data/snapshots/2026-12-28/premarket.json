@@ -1,0 +1,224 @@
+{
+  "meta": {
+    "slot": "premarket",
+    "target_trade_date": "2026-12-28",
+    "run_time_bj": "2026-12-28 14:57:52",
+    "data_time": "2026-12-28 14:57:03",
+    "delayed": true,
+    "degraded_notes": [],
+    "verification_status": {
+      "verified": false,
+      "tag": "【未验证】",
+      "earliest_date": "2026-12-25",
+      "span_days": 3,
+      "snapshot_days": 2
+    }
+  },
+  "market_summary": {
+    "indices": {
+      "000001": {
+        "code": "000001",
+        "name": "上证指数",
+        "price": 3551.33,
+        "prev_close": 3557.74,
+        "pct_chg": -0.18,
+        "amount_yuan": 514155090000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 14:57:03"
+      },
+      "000300": {
+        "code": "000300",
+        "name": "沪深300",
+        "price": 3898.22,
+        "prev_close": 3902.84,
+        "pct_chg": -0.12,
+        "amount_yuan": 304123490000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 14:57:03"
+      },
+      "399001": {
+        "code": "399001",
+        "name": "深证成指",
+        "price": 10281.67,
+        "prev_close": 10310.05,
+        "pct_chg": -0.28,
+        "amount_yuan": 607963030000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 14:57:03"
+      },
+      "399006": {
+        "code": "399006",
+        "name": "创业板指",
+        "price": 2195.1,
+        "prev_close": 2189.33,
+        "pct_chg": 0.26,
+        "amount_yuan": 273064770000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 14:57:03"
+      },
+      "000688": {
+        "code": "000688",
+        "name": "科创50",
+        "price": 1209.9,
+        "prev_close": 1234.62,
+        "pct_chg": -2.0,
+        "amount_yuan": 60233300000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 14:57:03"
+      }
+    },
+    "breadth": {},
+    "avg_20d_turnover_yuan": 0.0,
+    "zt_count": null,
+    "dt_count": null,
+    "zb_count": null,
+    "zt_codes": []
+  },
+  "sentiment": {},
+  "market_regime": {},
+  "top_boards": [],
+  "candidates": [],
+  "decision_gates": {},
+  "etf_panel": {
+    "ok": false,
+    "items": []
+  },
+  "top_news": [
+    {
+      "title": "港股中科闻歌一度涨超50%",
+      "summary": "【港股中科闻歌一度涨超50%】中科闻歌(01956.HK)午后异动拉升，盘中一度涨超50%，最高触及53.2港元，现涨约35%报47.42港元，成交超1.7亿港元。消息面上，公司旗下磐石·智研ScienceOra上线两月余，累计用户突破10万。临时股东大会日前审议通过H股回购一般授权议案，授权董事会回购不超过已发行H股总数10%的股份。",
+      "time_bj": "2026-12-28 14:27:57",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 64,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "强",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [
+        "股份回购",
+        "关键突破",
+        "产品落地"
+      ],
+      "analysis_note": "命中股份回购、关键突破信号，偏暖提振大盘风险偏好，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.5,
+      "rank_score": 91.6
+    },
+    {
+      "title": "快手年内回购金额跻身港股公司前五 叠加分红合计金额占市值近7%",
+      "summary": "【快手年内回购金额跻身港股公司前五 叠加分红合计金额占市值近7%】日前，据第三方机构统计，截至12月21日，快手年内累计回购金额达37.30亿港元，位列港股上市公司第五，仅次于腾讯控股、友邦保险、小米集团及中国宏桥。",
+      "time_bj": "2026-12-28 13:59:18",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 52,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "强",
+      "scope": "大盘宏观",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "股份回购",
+        "现金分红"
+      ],
+      "analysis_note": "命中股份回购、现金分红信号，偏暖提振大盘风险偏好，顺带催化大金融，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 1.0,
+      "rank_score": 77.8
+    },
+    {
+      "title": "企业涨价上瘾！“新美联储通讯社”圣诞发文：美联储恐迎残酷二选一？",
+      "summary": "【企业涨价上瘾！“新美联储通讯社”圣诞发文：美联储恐迎残酷二选一？】素有“新美联储通讯社”之称的著名记者Nick Timiraos，上周末在社交媒体上发出了一则颇为令人揪心的警告——2027年美联储面临的通胀风险，可能已不再源于传统意义上的劳动力市场，而是转移到了产品市场上。",
+      "time_bj": "2026-12-28 14:54:37",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 33,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "强",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [
+        "行业涨价"
+      ],
+      "analysis_note": "命中行业涨价信号，偏暖提振大盘风险偏好，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.1,
+      "rank_score": 55.95
+    },
+    {
+      "title": "港股大模型股持续下挫 智谱跌超15%",
+      "summary": "港股大模型股持续下挫，智谱跌超15%，MiniMax跌超7%。",
+      "time_bj": "2026-12-28 14:24:36",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": -32,
+      "direction": "bearish",
+      "direction_label": "利空",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "算力AI"
+      ],
+      "matched_signals": [
+        "价格下挫"
+      ],
+      "analysis_note": "出现价格下挫扰动，利空算力AI方向，短期回避该板块弱势补跌股。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.6,
+      "rank_score": 54.8
+    },
+    {
+      "title": "沪深两市成交额突破1万亿 较上一日此时缩量近700亿",
+      "summary": "沪深两市成交额突破1万亿，较上一日此时缩量近700亿，预计全天成交金额超1.1万亿。",
+      "time_bj": "2026-12-28 14:31:26",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 26,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [
+        "关键突破"
+      ],
+      "analysis_note": "命中关键突破信号，偏暖提振大盘风险偏好，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.4,
+      "rank_score": 47.9
+    },
+    {
+      "title": "全球亿万富翁人数首次突破3000人！他们明年计划投资这些领域",
+      "summary": "【全球亿万富翁人数首次突破3000人！他们明年计划投资这些领域】人工智能正在快速造“富”。据瑞银集团发布的一份最新报告，今年全球新增300名亿万富翁（billionaires），使得亿万富翁人数首次超过3000人。瑞银自2017年开始发布年度亿万富翁报告，当时全球的亿万富翁总人数为2158人，这意味着九年时间亿万富翁净增53%。",
+      "time_bj": "2026-12-28 14:01:06",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 20,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "算力AI"
+      ],
+      "matched_signals": [
+        "关键突破"
+      ],
+      "analysis_note": "触发关键突破催化，利多算力AI方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.9,
+      "rank_score": 33.0
+    }
+  ],
+  "hot_list_hash": ""
+}
