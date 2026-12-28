@@ -243,12 +243,12 @@ def test_mobile_backtest_ui_charts_cross_year_sw_v6_and_scoped_guards() -> None:
     """
     proc2 = subprocess.run(["node", "--input-type=module", "-e", bv_script], capture_output=True, text=True, encoding="utf-8", check=True)
     bv_out = json.loads(proc2.stdout.strip())
-    assert ">实盘验证<" in bv_out["tabsHtml"] and ">历史回测<" in bv_out["tabsHtml"]
+    assert ">前向模拟验证<" in bv_out["tabsHtml"] and ">历史回测<" in bv_out["tabsHtml"]
     assert "（" not in bv_out["tabsHtml"] and "(" not in bv_out["tabsHtml"]
     assert 'id="backtest-form"' in bv_out["formHtml"]
     assert 'id="backtest-capital-input"' in bv_out["formHtml"]
     assert "<details" in bv_out["formHtml"]
-    assert ">当天尾盘<" in bv_out["formHtml"] and ">次日开盘<" in bv_out["formHtml"]
+    assert ">次日开盘<" in bv_out["formHtml"] and ">收盘对照<" in bv_out["formHtml"]
     assert "东财板块四阶段" in bv_out["formHtml"] and "11:35" in bv_out["formHtml"]
 
     # Verify app.js uses dedicated shard loader & guards number inputs from change-triggered renderAll

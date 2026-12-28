@@ -319,7 +319,8 @@ function syncBacktestFormFromAccountSettings({ overwriteCapital = true } = {}) {
     commissionRate: String(rate),
     free5: Number(s.commissionMin ?? 5.0) <= 0,
     maxPositions: Number(s.maxPositions) === 1 ? 1 : 2,
-    entryMode: prev.entryMode === "open_t1" ? "open_t1" : "close_t",
+    entryMode: prev.entryMode === "close_t" ? "close_t" : "open_t1",
+    exitMode: prev.exitMode === "close_t" ? "close_t" : "open_t1",
     drawdownMode: prev.drawdownMode === "lock" ? "lock" : prev.drawdownMode === "off" ? "off" : "cooldown",
   };
 }
@@ -479,7 +480,8 @@ async function runLocalBacktest({ resetShowAll = true, skipLoadingToggle = false
       initialCapital: capCheck.value,
       benchmarkCode: f.benchmark || "000001",
       benchmarkNames: benchNames,
-      entryMode: f.entryMode === "open_t1" ? "open_t1" : "close_t",
+      entryMode: f.entryMode === "close_t" ? "close_t" : "open_t1",
+      exitMode: f.exitMode === "close_t" ? "close_t" : "open_t1",
       drawdownMode: f.drawdownMode === "lock" ? "lock" : f.drawdownMode === "off" ? "off" : "cooldown",
       userSettings: {
         benchmark: f.benchmark || "000001",
@@ -1615,7 +1617,7 @@ function renderAccountTab() {
       ${excessPct < 0 ? `<div class="signal-foot down">提示：当前累计收益跑输${esc(benchName)}（${fmtPct(excessPct)}），注意控制出手频率。</div>` : ""}
       <div class="signal-foot num" style="margin-top:8px;">本轮回撤 ${ddPct.toFixed(2)}% / 15% 熔断线 · 全程回撤 ${globalDdPct.toFixed(2)}%</div>
       <div class="progress-track"><div class="progress-fill ${ddPct > 15 ? "danger" : ""}" style="width:${Math.min(100, (ddPct / 15) * 100).toFixed(1)}%"></div></div>
-      ${evalRes.defensiveSingleSlot && !acct.buyPaused ? `<div class="signal-foot up">8%回撤预警：本轮回撤达8%，新买缩至最多1只（单只可全仓）。</div>` : ""}
+      ${evalRes.defensiveSingleSlot && !acct.buyPaused ? `<div class="signal-foot up">8%回撤预警：本轮回撤达8%，新买缩至最多1只且总仓与单股双封顶50%。</div>` : ""}
       ${acct.buyPaused ? `<div class="signal-foot up">已冷静 ${coolDays}/10 交易日：满10交易日且大盘回归进攻期、情绪≥50自动重启，也可点击下方提前复盘解锁。</div>` : ""}
       <div class="signal-actions" style="flex-wrap:wrap;">
         <button class="btn btn-ghost btn-sm" id="btn-deposit" type="button">追加本金</button>
@@ -1703,11 +1705,30 @@ function renderVerifyTab() {
 
   const verifyRegimeBadge = formatRegimeBadge(getActiveCard()?.market_regime || state.latest?.market_regime);
 
+  const ptMetrics = pt.full_metrics || null;
+  const ptStrict = ptMetrics?.strict_ledger || null;
+  const ptStrictHaltHtml = ptStrict?.halted
+    ? `<div class="alert-banner warn" style="margin:8px 0 0;">严格前向模拟账暂停累计：${esc(ptStrict.halt_reason || "")}</div>`
+    : "";
+  const ptVerProg = ptMetrics?.current_version_progress || null;
+  const ptAllProg = ptMetrics?.all_account_progress || null;
+  const thresholdLabel = esc(ptVerProg?.threshold_label || ver.threshold_label || (ver.verified ? "达到最低统计样本门槛" : "未达到最低统计样本门槛"));
+  const ptMetricsSummaryHtml = ptMetrics
+    ? `<div class="signal-foot num" style="margin-top:6px;">
+        全期指标：累计 ${fmtPct(ptMetrics.cumulative_return_pct)} · 全程最大回撤 ${Number(ptMetrics.global_max_drawdown_pct || 0).toFixed(2)}% · 均值仓位 ${Number(ptMetrics.avg_exposure_pct || 0).toFixed(1)}% · 已平仓 ${ptMetrics.closed_rounds_count} 回合${ptMetrics.sharpe_ratio !== null ? ` · 夏普 ${Number(ptMetrics.sharpe_ratio).toFixed(2)}` : ""}
+      </div>`
+    : "";
+  const versionProgHtml = ptVerProg
+    ? `<div class="signal-foot num" style="margin-top:4px;">
+        当前规则版本(${esc(ptVerProg.strategy_rule_version || "--")})：${ptVerProg.span_days}/${ptVerProg.min_days}自然日 · ${ptVerProg.snapshot_days}/${ptVerProg.min_snapshots}快照 · ${ptVerProg.closed_rounds}/${ptVerProg.min_rounds}回合（${thresholdLabel}）${ptAllProg ? ` ｜ 全账累计 ${ptAllProg.closed_rounds} 回合` : ""}
+      </div>`
+    : "";
+
   return `
     ${segTabs}
     <div class="card">
       <div class="card-header">
-        <span class="card-title">公开策略验证档案 ${ver.tag ? `<span class="badge badge-warn">${esc(ver.tag)}</span>` : `<span class="badge badge-green">已验证</span>`}</span>
+        <span class="card-title">前向模拟验证档案 ${ver.tag ? `<span class="badge badge-warn">${esc(ver.tag)}</span>` : `<span class="badge badge-green">${thresholdLabel}</span>`}</span>
         <select id="verify-bench-select" style="width:auto;padding:4px 8px;border-radius:8px;border:1px solid var(--border);background:var(--surface-alt);color:var(--text);font-size:12px;">${benchOptions}</select>
       </div>
       ${verifyRegimeBadge ? `<div style="margin-bottom:8px;">${verifyRegimeBadge}</div>` : ""}
@@ -1716,12 +1737,15 @@ function renderVerifyTab() {
         <div class="metric-box"><div class="metric-label">本轮 / 全程回撤</div><div class="metric-val">${Number(pt.drawdown_pct || 0).toFixed(2)}% / ${ptGlobalDd.toFixed(2)}%</div></div>
         <div class="metric-box"><div class="metric-label">相对${esc(benchName)}</div><div class="metric-val ${pctClass(excess)}">${fmtPct(excess)}</div></div>
       </div>
+      ${ptStrictHaltHtml}
       ${ptPauseHtml}
       ${ptPositionsHtml}
       <div style="margin-top:10px;">${svg}</div>
+      ${ptMetricsSummaryHtml}
       <div class="signal-foot">${esc(pt.fee_note || "")}</div>
       <div style="margin-top:10px;">
-        <div class="signal-foot num">验证跨度进度：${ver.span_days} / ${ver.min_days} 自然日 · ${ver.snapshot_days} / ${ver.min_snapshots} 有效交易快照</div>
+        <div class="signal-foot num">验证跨度进度：${ver.span_days} / ${ver.min_days} 自然日 · ${ver.snapshot_days} / ${ver.min_snapshots} 有效交易快照 · ${thresholdLabel}</div>
+        ${versionProgHtml}
         <div class="progress-track"><div class="progress-fill" style="width:${Math.min(100, (ver.snapshot_days / Math.max(ver.min_snapshots, 1)) * 100).toFixed(1)}%"></div></div>
       </div>
     </div>
@@ -1739,7 +1763,7 @@ function renderVerifyTab() {
       <div class="signal-foot">1. <strong>标的池</strong>：仅沪深主板（60/00开头），剔除 ST、上市不足60交易日、停牌、近5日均额不足1亿、换手不足1.5%、近30天减持/立案/退市、未来30天解禁≥2%与最新预亏。</div>
       <div class="signal-foot">2. <strong>四指数趋势与情绪板块</strong>：上证、沪深300、创业板指、科创50 至少 2/4 站上 20 日线为进攻期，低于 2/4 暂停新开仓；大盘情绪 0–100，东财板块四阶段互斥判定（退潮 &gt; 过热 &gt; 走强 &gt; 刚启动）。</div>
       <div class="signal-foot">3. <strong>11:35 午盘 + 14:30 尾盘协同 &amp; 阶梯移动止盈</strong>：初始止损收窄至 -6%~-3%，取消固定 +8% 封顶与 10 天硬退；盘后按最高价自动阶梯抬高保护线（+6% 保本，+10% 移动止盈，+20% 高位锁利），收盘跌破 10 日线离场。</div>
-      <div class="signal-foot">4. <strong>弹性分仓与冷静期重启</strong>：单槽允许全仓，双槽 50% 参考线放宽至 65% 不强拆；本轮回撤达 8% 缩至最多 1 只（单只可全仓），超 15% 暂停新买并进入 10 交易日冷静期，满期且大盘回归进攻期、情绪≥50 自动重启，全程最高净值永不重置。</div>
+      <div class="signal-foot">4. <strong>单调防守分仓与冷静期重启</strong>：正常进攻期单槽允许全仓、双槽单股封顶 65%；本轮回撤达 8% 预警缩至最多 1 只且总仓与单股双封顶 50%，超 15% 暂停新买并进入 10 交易日冷静期，满期且大盘回归进攻期、情绪≥50 自动重启，全程最高净值永不重置。</div>
     </div>
   `;
 }
@@ -1771,7 +1795,7 @@ function openGuideModal() {
       · <strong>今日</strong>：当前时段结论、大盘情绪分、热门主线与龙虎榜、买卖建议 / 观察股与量化快讯。<br/>
       · <strong>诊股</strong>：输入任意 6 位股票代码，手机直连行情/K线/排雷/龙虎榜，按实盘 100% 同源模型做打分体检并算好条件单与可买股数。<br/>
       · <strong>账本</strong>：你自己的本地模拟持仓、止损止盈线、交易流水、追加/转出本金与 JSON 导出备份。<br/>
-      · <strong>验证</strong>：包含「实盘验证」（公开策略长期单位净值曲线、近 60 天回看，跑满 180 天且 ≥120 个交易日前始终标注【未验证】）与「历史回测」（填任意本金与起止日期，手机本地按月分片秒跑离线日线代理压测）。</div>
+      · <strong>验证</strong>：包含「前向模拟验证」（公开策略长期单位净值曲线、分版本全期指标与近 60 天回看，达到最低统计样本门槛前始终标注【未验证】）与「历史回测」（填任意本金与起止日期，默认次日开盘买卖，手机本地按月分片秒跑离线日线代理压测）。</div>
     <div class="guide-step"><strong>四、选股硬边界</strong><br/>只选沪深主板（60、00 开头），绝不推创业板(30)、科创板(68)、北交所；自动剔除 ST、次新(&lt;60交易日)、停牌、低成交、近期减持/解禁/立案/预亏股。</div>
   `);
 }
@@ -2415,6 +2439,7 @@ function wireEvents() {
       id === "backtest-end-date" ||
       id === "backtest-bench-select" ||
       id === "backtest-entry-select" ||
+      id === "backtest-exit-select" ||
       id === "backtest-free5" ||
       id === "backtest-maxpos-select" ||
       id === "backtest-drawdown-select"
@@ -2430,7 +2455,9 @@ function wireEvents() {
       } else if (id === "backtest-bench-select") {
         state.backtestForm.benchmark = e.target.value;
       } else if (id === "backtest-entry-select") {
-        state.backtestForm.entryMode = e.target.value === "open_t1" ? "open_t1" : "close_t";
+        state.backtestForm.entryMode = e.target.value === "close_t" ? "close_t" : "open_t1";
+      } else if (id === "backtest-exit-select") {
+        state.backtestForm.exitMode = e.target.value === "close_t" ? "close_t" : "open_t1";
       } else if (id === "backtest-free5") {
         state.backtestForm.free5 = Boolean(e.target.checked);
       } else if (id === "backtest-maxpos-select") {

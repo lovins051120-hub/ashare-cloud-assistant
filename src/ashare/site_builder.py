@@ -12,6 +12,7 @@ from typing import Any, Mapping
 from ashare.account.paper import PUBLIC_BENCHMARK_CODES
 from ashare.calendar import TradingCalendar
 from ashare.config import SITE_DATA_DIR, now_beijing
+from ashare.engine.metrics import compute_full_ledger_metrics
 from ashare.engine.reporting import assert_no_ai_cliches, build_slot_summary_card
 from ashare.sources.market import is_main_board_stock
 
@@ -94,7 +95,25 @@ def _compact_public_track_payload(
     public_track_nav_rows: list[dict[str, Any]],
     public_track_trades: list[dict[str, Any]],
     settings_cfg: Mapping[str, Any],
+    verification_status: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    val_cfg = settings_cfg.get("validation") or {}
+    cur_rule_ver = str(
+        public_track_state.get("strategy_rule_version")
+        or (verification_status or {}).get("current_strategy_rule_version")
+        or ""
+    )
+    # Strictly compute full-ledger versioned metrics BEFORE [-180:] / [-50:] display truncation!
+    full_metrics = compute_full_ledger_metrics(
+        public_track_nav_rows,
+        public_track_trades,
+        positions=public_track_state.get("positions") or [],
+        current_strategy_rule_version=cur_rule_ver,
+        snapshot_verification=verification_status,
+        min_verified_days=int(val_cfg.get("min_verified_days", 180)),
+        min_verified_snapshots=int(val_cfg.get("min_verified_trading_snapshots", 120)),
+        min_verified_rounds=int(val_cfg.get("min_verified_closed_rounds", 30)),
+    )
     bench_meta = (settings_cfg.get("benchmark") or {}).get("supported") or {}
     nav_history: list[dict[str, Any]] = []
     for row in public_track_nav_rows[-180:]:
@@ -196,6 +215,8 @@ def _compact_public_track_payload(
         ],
         "recent_trades": recent_trades,
         "nav_history": nav_history,
+        "full_metrics": full_metrics,
+        "strategy_rule_version": cur_rule_ver,
         "benchmarks_meta": {
             bcode: {"name": str((bench_meta.get(bcode) or {}).get("name") or bcode)}
             for bcode in PUBLIC_BENCHMARK_CODES
@@ -319,11 +340,17 @@ def _build_manifest(
         "verification": {
             "verified": bool(verification_status.get("verified", False)),
             "tag": str(verification_status.get("tag", "【未验证】")),
+            "threshold_label": str(verification_status.get("threshold_label") or ("达到最低统计样本门槛" if verification_status.get("verified") else "未达到最低统计样本门槛")),
             "earliest_date": str(verification_status.get("earliest_date", "")),
             "span_days": int(verification_status.get("span_days", 0)),
             "snapshot_days": int(verification_status.get("snapshot_days", 0)),
+            "current_strategy_rule_version": str(verification_status.get("current_strategy_rule_version", "")),
+            "current_version_span_days": int(verification_status.get("current_version_span_days", 0)),
+            "current_version_snapshot_days": int(verification_status.get("current_version_snapshot_days", 0)),
+            "invalid_or_error_days": int(verification_status.get("invalid_or_error_days", 0)),
             "min_days": int(val_cfg.get("min_verified_days", 180)),
             "min_snapshots": int(val_cfg.get("min_verified_trading_snapshots", 120)),
+            "min_rounds": int(val_cfg.get("min_verified_closed_rounds", 30)),
         },
         "calendar_renewal_warning": calendar_renewal_warning,
         "available_dates": available_dates,
@@ -374,6 +401,7 @@ def publish_public_track_only(
     public_track_nav_rows: list[dict[str, Any]],
     public_track_trades: list[dict[str, Any]],
     settings_cfg: Mapping[str, Any],
+    verification_status: Mapping[str, Any] | None = None,
 ) -> Path:
     """Republish only site/data/public_track.json (e.g. after maintainer drawdown unlock)."""
     payload = _compact_public_track_payload(
@@ -381,6 +409,7 @@ def publish_public_track_only(
         public_track_nav_rows,
         public_track_trades,
         settings_cfg,
+        verification_status=verification_status,
     )
     return _write_json(site_data_dir / "public_track.json", payload)
 
@@ -497,6 +526,7 @@ def publish_slot_success(
         public_track_nav_rows=public_track_nav_rows,
         public_track_trades=public_track_trades,
         settings_cfg=settings_cfg,
+        verification_status=verification_status,
     )
     if tracked_quotes is not None:
         tq_out = dict(tracked_quotes)

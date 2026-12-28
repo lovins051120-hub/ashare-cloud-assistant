@@ -166,6 +166,9 @@ POLARITY_LEXICON: tuple[tuple[str, float, str], ...] = (
     ("不加息", 24.0, "暂不加息"),
     ("扩产整体放缓", 0.0, ""),
     ("扩产放缓", 0.0, ""),
+    ("逆回购", 0.0, ""),
+    ("正回购", 0.0, ""),
+    ("中标利率", 0.0, ""),
     ("暂停IPO", 35.0, "放缓IPO"),
     ("阶段性收紧IPO", 32.0, "放缓IPO"),
     ("出口管制", -44.0, "出口管制"),
@@ -343,12 +346,30 @@ def _normalize_title_key(title: str) -> str:
     return NORM_TITLE_RE.sub("", str(title or "").strip()).lower()[:40]
 
 
+_SECTOR_NOISE_ENTITIES: tuple[str, ...] = (
+    "中国人民银行",
+    "证券时报",
+    "中国证券报",
+    "上海证券报",
+    "证券日报",
+)
+
+
+def _strip_sector_noise_entities(text: str) -> str:
+    cleaned = str(text or "")
+    for ent in _SECTOR_NOISE_ENTITIES:
+        cleaned = cleaned.replace(ent, "")
+    return cleaned
+
+
 def _extract_sectors(title: str, summary: str, *, pure_macro_title: bool = False) -> list[str]:
+    clean_title = _strip_sector_noise_entities(title)
+    clean_summary = _strip_sector_noise_entities(summary)
     title_hits: list[tuple[int, str]] = []
     body_hits: list[tuple[int, str]] = []
     for sector, kws in SECTOR_KEYWORDS:
-        t_cnt = sum(1 for kw in kws if kw in title)
-        b_cnt = sum(1 for kw in kws if kw in summary)
+        t_cnt = sum(1 for kw in kws if kw in clean_title)
+        b_cnt = sum(1 for kw in kws if kw in clean_summary)
         if t_cnt > 0:
             title_hits.append((t_cnt * 3 + b_cnt, sector))
         elif b_cnt > 0:

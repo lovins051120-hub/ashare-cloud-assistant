@@ -68,6 +68,7 @@ from ashare.engine.screener import (  # noqa: E402
     stage2_screen_and_rank,
 )
 from ashare.engine.sentiment import compute_market_sentiment  # noqa: E402
+from ashare.engine.versioning import compute_strategy_rule_version  # noqa: E402
 from ashare.git_ops import GitPushError, git_commit_and_push  # noqa: E402
 from ashare.site_builder import (  # noqa: E402
     collect_tracked_codes,
@@ -883,12 +884,15 @@ def run_slot(
         return last_now_dt
 
     target_date = explicit_date.strip()[:10] if explicit_date else now_dt.strftime("%Y-%m-%d")
+    ver_info = compute_strategy_rule_version(settings, load_account_config())
+    cur_rule_ver = str(ver_info["strategy_rule_version"])
     ver_status = check_verification_status(
         snapshots_dir,
         target_date,
         min_verified_days=int(val_cfg.get("min_verified_days", 180)),
         min_verified_trading_snapshots=int(val_cfg.get("min_verified_trading_snapshots", 120)),
         unverified_tag=str(val_cfg.get("unverified_tag", "【未验证】")),
+        current_strategy_rule_version=cur_rule_ver,
     )
     renewal_warn = ""
 
@@ -974,6 +978,7 @@ def run_slot(
             min_verified_days=int(val_cfg.get("min_verified_days", 180)),
             min_verified_trading_snapshots=int(val_cfg.get("min_verified_trading_snapshots", 120)),
             unverified_tag=str(val_cfg.get("unverified_tag", "【未验证】")),
+            current_strategy_rule_version=cur_rule_ver,
         )
         if cal.needs_renewal_warning(target_date, threshold_days=30):
             renewal_warn = f"交易日历仅剩{cal.days_until_expiry(target_date)}天到期（截至{cal.max_day}），请及时更新data/calendar.json"
@@ -1693,9 +1698,15 @@ def run_slot(
     }
 
     snapshot_obj: dict[str, Any] = {
+        "status": "ok",
+        "target_trade_date": target_date,
+        "data_time": data_time,
+        "strategy_rule_version": cur_rule_ver,
         "meta": {
+            "status": "ok",
             "slot": slot,
             "target_trade_date": target_date,
+            "strategy_rule_version": cur_rule_ver,
             "batch_id": batch_id,
             "run_time_bj": run_time_bj,
             "run_start_time_bj": run_start_time_bj,
@@ -1758,6 +1769,7 @@ def run_slot(
             min_verified_days=int(val_cfg.get("min_verified_days", 180)),
             min_verified_trading_snapshots=int(val_cfg.get("min_verified_trading_snapshots", 120)),
             unverified_tag=str(val_cfg.get("unverified_tag", "【未验证】")),
+            current_strategy_rule_version=cur_rule_ver,
         )
 
         # Best-effort daily refresh of compact A-share name/pinyin index before publishing afterhours payload

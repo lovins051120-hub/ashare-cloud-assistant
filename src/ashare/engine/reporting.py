@@ -29,6 +29,33 @@ def assert_no_ai_cliches(text: str) -> None:
         raise ValueError(f"简报命中禁用AI腔词汇: {', '.join(found)}")
 
 
+def _validate_snapshot_doc(data: Any, expected_date: str) -> tuple[bool, str]:
+    """Validate snapshot JSON integrity (status != error, target_trade_date == dir date, non-empty data_time).
+
+    Deliberate flat days (status=='ok' with empty candidates/buy_signals) are strictly valid!
+    """
+    if not isinstance(data, dict) or not data:
+        return False, ""
+    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    status = str(data.get("status") or meta.get("status") or "").strip().lower()
+    if status == "error":
+        return False, ""
+    td = str(data.get("target_trade_date") or meta.get("target_trade_date") or "").strip()[:10]
+    if td != expected_date:
+        return False, ""
+    data_time = str(
+        data.get("data_time")
+        or meta.get("data_time")
+        or data.get("run_time_bj")
+        or meta.get("run_time_bj")
+        or ""
+    ).strip()
+    if not data_time:
+        return False, ""
+    ver = str(data.get("strategy_rule_version") or meta.get("strategy_rule_version") or "").strip()
+    return True, ver
+
+
 def check_verification_status(
     snapshots_dir: Path,
     target_date: str,
@@ -36,49 +63,92 @@ def check_verification_status(
     min_verified_days: int = 180,
     min_verified_trading_snapshots: int = 120,
     unverified_tag: str = "【未验证】",
+    current_strategy_rule_version: str = "",
 ) -> dict[str, Any]:
-    """Verify forward snapshot history meets BOTH >=180 natural-day span AND >=120 valid trading snapshots."""
+    """Verify forward snapshot history meets BOTH >=180 natural-day span AND >=120 valid trading snapshots.
+
+    Validates date, status (error snapshots excluded; deliberate flat days included), data_time, and strategy_rule_version.
+    """
     valid_dates: list[str] = []
+    cur_ver_dates: list[str] = []
+    version_counts: dict[str, int] = {}
+    invalid_or_error_days = 0
+    cur_ver = str(current_strategy_rule_version or "").strip()
+
     if snapshots_dir.exists():
         for child in sorted(snapshots_dir.iterdir()):
             if not child.is_dir() or not _DATE_DIR_RE.match(child.name):
                 continue
             if child.name > target_date:
                 continue
+            saw_candidate_file = False
             has_valid = False
+            matched_ver = ""
             for fname in ("close_decision.json", "afterhours.json"):
                 fp = child / fname
                 if not fp.exists():
                     continue
+                saw_candidate_file = True
                 try:
                     data = json.loads(fp.read_text(encoding="utf-8"))
-                    if isinstance(data, dict) and data:
+                    ok, ver = _validate_snapshot_doc(data, child.name)
+                    if ok:
                         has_valid = True
-                        break
+                        if ver:
+                            matched_ver = ver
+                        if not cur_ver or ver == cur_ver:
+                            break
                 except Exception:  # noqa: BLE001
                     continue
             if has_valid:
                 valid_dates.append(child.name)
+                if matched_ver:
+                    version_counts[matched_ver] = version_counts.get(matched_ver, 0) + 1
+                if cur_ver and matched_ver == cur_ver:
+                    cur_ver_dates.append(child.name)
+            elif saw_candidate_file:
+                invalid_or_error_days += 1
 
     if not valid_dates:
         return {
             "verified": False,
             "tag": unverified_tag,
+            "threshold_label": "未达到最低统计样本门槛",
             "earliest_date": "",
             "span_days": 0,
             "snapshot_days": 0,
+            "invalid_or_error_days": invalid_or_error_days,
+            "current_strategy_rule_version": cur_ver,
+            "current_version_earliest_date": "",
+            "current_version_span_days": 0,
+            "current_version_snapshot_days": 0,
+            "version_snapshot_counts": version_counts,
         }
 
     earliest = valid_dates[0]
     span_days = (date.fromisoformat(target_date) - date.fromisoformat(earliest)).days
     snapshot_days = len(valid_dates)
-    verified = span_days >= min_verified_days and snapshot_days >= min_verified_trading_snapshots
+    cur_earliest = cur_ver_dates[0] if cur_ver_dates else ""
+    cur_span_days = (date.fromisoformat(target_date) - date.fromisoformat(cur_earliest)).days if cur_earliest else 0
+    cur_snap_days = len(cur_ver_dates)
+
+    if cur_ver:
+        verified = cur_span_days >= min_verified_days and cur_snap_days >= min_verified_trading_snapshots
+    else:
+        verified = span_days >= min_verified_days and snapshot_days >= min_verified_trading_snapshots
     return {
         "verified": verified,
         "tag": "" if verified else unverified_tag,
+        "threshold_label": "达到最低统计样本门槛" if verified else "未达到最低统计样本门槛",
         "earliest_date": earliest,
         "span_days": span_days,
         "snapshot_days": snapshot_days,
+        "invalid_or_error_days": invalid_or_error_days,
+        "current_strategy_rule_version": cur_ver,
+        "current_version_earliest_date": cur_earliest,
+        "current_version_span_days": cur_span_days,
+        "current_version_snapshot_days": cur_snap_days,
+        "version_snapshot_counts": version_counts,
     }
 
 

@@ -4211,3 +4211,340 @@ export function diagnoseSingleStock({
     },
   };
 }
+
+// =====================================================================
+// Pre-truncation full-ledger versioned metrics & strict gap-halt mirror
+// (100% numeric parity with Python src/ashare/engine/metrics.py)
+// =====================================================================
+
+const APPROX_PRICING_BASES = new Set(["daily_approx", "approx", "missing_minute_approx", "close_approx"]);
+
+function _mFloat(val, fallback = 0) {
+  if (val === null || val === undefined || val === "") return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function _mBool(val) {
+  if (typeof val === "boolean") return val;
+  const s = String(val ?? "").trim().toLowerCase();
+  return s === "true" || s === "1" || s === "yes";
+}
+
+function _mDate(row) {
+  return String(row?.trade_date || row?.tradeDate || row?.date || "").slice(0, 10);
+}
+
+function _mVer(row) {
+  return String(row?.strategy_rule_version || row?.strategyRuleVersion || "").trim();
+}
+
+function _mCalDayDiff(dEnd, dStart) {
+  if (!dEnd || !dStart) return 0;
+  const a = Date.parse(`${dEnd}T00:00:00Z`);
+  const b = Date.parse(`${dStart}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
+  return Math.max(0, Math.round((a - b) / (24 * 3600 * 1000)));
+}
+
+function _aggregateClosedRoundsJs(trades) {
+  const byRound = new Map();
+  const order = [];
+  for (let i = 0; i < trades.length; i += 1) {
+    const t = trades[i];
+    if (String(t?.side || "").toUpperCase() !== "SELL") continue;
+    const rid = String(t?.round_id || t?.roundId || "").trim() || String(t?.trade_id || t?.tradeId || `LEGACY-${i}`);
+    const td = _mDate(t);
+    const ver = _mVer(t);
+    let w = _mFloat(t?.slot_weight !== undefined ? t.slot_weight : t?.shares, 1.0);
+    if (w <= 0) w = 1.0;
+    const retPct = _mFloat(
+      t?.realized_return_pct !== undefined
+        ? t.realized_return_pct
+        : t?.return_pct !== undefined
+        ? t.return_pct
+        : t?.returnPct,
+      0.0
+    );
+    const pnl = _mFloat(t?.realized_pnl !== undefined ? t.realized_pnl : t?.realizedPnl, 0.0);
+    const fee = _mFloat(t?.fee_total !== undefined ? t.fee_total : t?.feeTotal, 0.0);
+    const amb = _mBool(t?.path_ambiguous !== undefined ? t.path_ambiguous : t?.pathAmbiguous);
+
+    if (!byRound.has(rid)) {
+      byRound.set(rid, {
+        round_id: rid,
+        close_date: td,
+        code: String(t?.code || ""),
+        strategy_rule_version: ver,
+        weight_sum: 0,
+        weighted_ret_sum: 0,
+        realized_pnl: 0,
+        fee_total: 0,
+        path_ambiguous: false,
+      });
+      order.push(rid);
+    }
+    const rec = byRound.get(rid);
+    if (td > rec.close_date) rec.close_date = td;
+    if (ver && !rec.strategy_rule_version) rec.strategy_rule_version = ver;
+    rec.weight_sum += w;
+    rec.weighted_ret_sum += w * retPct;
+    rec.realized_pnl += pnl;
+    rec.fee_total += fee;
+    if (amb) rec.path_ambiguous = true;
+  }
+
+  const rounds = order.map(rid => {
+    const rec = byRound.get(rid);
+    const ret = rec.weight_sum > 0 ? rec.weighted_ret_sum / rec.weight_sum : 0;
+    return {
+      round_id: rid,
+      close_date: rec.close_date,
+      code: rec.code,
+      strategy_rule_version: rec.strategy_rule_version,
+      return_pct: Number(ret.toFixed(4)),
+      realized_pnl: Number(rec.realized_pnl.toFixed(2)),
+      fee_total: Number(rec.fee_total.toFixed(2)),
+      path_ambiguous: rec.path_ambiguous,
+    };
+  });
+  rounds.sort((a, b) => (a.close_date !== b.close_date ? a.close_date.localeCompare(b.close_date) : a.round_id.localeCompare(b.round_id)));
+  return rounds;
+}
+
+export function computeFullLedgerMetrics(navRows = [], trades = [], options = {}) {
+  const sortedNav = (navRows || [])
+    .filter(r => _mDate(r))
+    .map(r => ({ ...r }))
+    .sort((a, b) => _mDate(a).localeCompare(_mDate(b)));
+  const sortedTrades = (trades || [])
+    .map(t => ({ ...t }))
+    .sort((a, b) => {
+      const da = _mDate(a);
+      const db = _mDate(b);
+      if (da !== db) return da.localeCompare(db);
+      return String(a.exec_time_bj || a.trade_id || "").localeCompare(String(b.exec_time_bj || b.trade_id || ""));
+    });
+
+  const curVer = String(options.currentStrategyRuleVersion || options.current_strategy_rule_version || "").trim();
+  const minDays = Number(options.minVerifiedDays ?? options.min_verified_days ?? 180);
+  const minSnaps = Number(options.minVerifiedSnapshots ?? options.min_verified_snapshots ?? 120);
+  const minRounds = Number(options.minVerifiedRounds ?? options.min_verified_rounds ?? 30);
+  const initialCapital = Number(options.initialCapital ?? options.initial_capital ?? 0);
+  const positions = Array.isArray(options.positions) ? options.positions : [];
+  const sv = options.snapshotVerification || options.snapshot_verification || {};
+
+  const navDaysCount = sortedNav.length;
+  const navVals = sortedNav.map(r => _mFloat(r.unit_nav !== undefined ? r.unit_nav : r.unitNav, 1.0));
+  const navDates = sortedNav.map(_mDate);
+
+  let cumulativeReturnPct = null;
+  let annualizedReturnPct = null;
+  let spanCalDays = 0;
+  if (navDaysCount >= 1) {
+    const endNav = navVals[navVals.length - 1];
+    cumulativeReturnPct = Number(((endNav - 1.0) * 100.0).toFixed(2));
+    if (navDaysCount >= 2) {
+      spanCalDays = _mCalDayDiff(navDates[navDates.length - 1], navDates[0]);
+      if (spanCalDays >= 60 && endNav > 0) {
+        annualizedReturnPct = Number(((Math.pow(endNav, 365.0 / spanCalDays) - 1.0) * 100.0).toFixed(2));
+      }
+    }
+  }
+
+  let allPeak = 1.0;
+  let globalMaxDdPct = 0.0;
+  let cycleMaxDdPct = 0.0;
+  let currentCycleDdPct = 0.0;
+  const exposures = [];
+  const regimeDailyRets = {};
+  const dailyRets = [];
+  let prevNav = 1.0;
+
+  for (let i = 0; i < sortedNav.length; i += 1) {
+    const row = sortedNav[i];
+    const nv = navVals[i];
+    if (nv > allPeak) allPeak = nv;
+    const gdd = allPeak > 0 ? ((allPeak - nv) / allPeak) * 100.0 : 0.0;
+    const recGdd = _mFloat(row.global_drawdown_pct !== undefined ? row.global_drawdown_pct : row.globalDrawdownPct, 0.0);
+    const effGdd = Math.max(gdd, recGdd);
+    if (effGdd > globalMaxDdPct) globalMaxDdPct = effGdd;
+
+    const cdd = _mFloat(
+      row.cycle_drawdown_pct !== undefined
+        ? row.cycle_drawdown_pct
+        : row.drawdown_pct !== undefined
+        ? row.drawdown_pct
+        : row.drawdownPct,
+      gdd
+    );
+    if (cdd > cycleMaxDdPct) cycleMaxDdPct = cdd;
+    currentCycleDdPct = cdd;
+
+    exposures.push(_mFloat(row.exposure_pct !== undefined ? row.exposure_pct : row.exposurePct, 0.0));
+    if (i > 0 && prevNav > 0) {
+      const rDay = nv / prevNav - 1.0;
+      dailyRets.push(rDay);
+      const reg = String(row.market_regime || row.marketRegime || "unknown").trim().toLowerCase() || "unknown";
+      if (!regimeDailyRets[reg]) regimeDailyRets[reg] = [];
+      regimeDailyRets[reg].push(rDay);
+    }
+    prevNav = nv;
+  }
+
+  globalMaxDdPct = Number(globalMaxDdPct.toFixed(2));
+  cycleMaxDdPct = Number(cycleMaxDdPct.toFixed(2));
+  currentCycleDdPct = Number(currentCycleDdPct.toFixed(2));
+
+  let sharpeRatio = null;
+  if (dailyRets.length >= 2) {
+    const meanR = dailyRets.reduce((a, b) => a + b, 0) / dailyRets.length;
+    const varR = dailyRets.reduce((acc, r) => acc + (r - meanR) ** 2, 0) / (dailyRets.length - 1);
+    const stdR = varR > 0 ? Math.sqrt(varR) : 0;
+    if (stdR > 1e-12) {
+      sharpeRatio = Number(((meanR / stdR) * Math.sqrt(252.0)).toFixed(3));
+    }
+  }
+
+  const calmarRatio =
+    annualizedReturnPct !== null && globalMaxDdPct > 1e-9 ? Number((annualizedReturnPct / globalMaxDdPct).toFixed(3)) : null;
+
+  const avgExposurePct = exposures.length > 0 ? Number((exposures.reduce((a, b) => a + b, 0) / exposures.length).toFixed(2)) : 0.0;
+
+  const regimeSplitReturns = {};
+  for (const reg of Object.keys(regimeDailyRets).sort()) {
+    const rlist = regimeDailyRets[reg];
+    const comp = rlist.reduce((acc, r) => acc * (1.0 + r), 1.0);
+    regimeSplitReturns[reg] = {
+      days: rlist.length,
+      compounded_return_pct: Number(((comp - 1.0) * 100.0).toFixed(2)),
+    };
+  }
+
+  const closedRounds = _aggregateClosedRoundsJs(sortedTrades);
+  const closedCount = closedRounds.length;
+  const wins = closedRounds.filter(r => r.return_pct > 0).map(r => r.return_pct);
+  const losses = closedRounds.filter(r => r.return_pct <= 0).map(r => r.return_pct);
+  const winRatePct = closedCount > 0 ? Number(((wins.length / closedCount) * 100.0).toFixed(2)) : null;
+  const avgWin = wins.length > 0 ? wins.reduce((a, b) => a + b, 0) / wins.length : null;
+  const avgLoss = losses.length > 0 ? losses.reduce((a, b) => a + b, 0) / losses.length : null;
+  const profitLossRatio =
+    avgWin !== null && avgLoss !== null && Math.abs(avgLoss) > 1e-12 ? Number((avgWin / Math.abs(avgLoss)).toFixed(3)) : null;
+  const expectancyPct =
+    closedCount > 0 ? Number((closedRounds.reduce((a, r) => a + r.return_pct, 0) / closedCount).toFixed(3)) : null;
+
+  let maxConsecLosses = 0;
+  let curConsec = 0;
+  for (const r of closedRounds) {
+    if (r.return_pct <= 0) {
+      curConsec += 1;
+      if (curConsec > maxConsecLosses) maxConsecLosses = curConsec;
+    } else {
+      curConsec = 0;
+    }
+  }
+
+  const execTrades = sortedTrades.filter(t => {
+    const s = String(t?.side || "").toUpperCase();
+    return s === "BUY" || s === "SELL";
+  });
+  const pathAmbCount = execTrades.filter(t => _mBool(t.path_ambiguous !== undefined ? t.path_ambiguous : t.pathAmbiguous)).length;
+  const pathAmbSharePct = execTrades.length > 0 ? Number(((pathAmbCount / execTrades.length) * 100.0).toFixed(2)) : 0.0;
+  const totalFeeYuan = Number(
+    execTrades.reduce((acc, t) => acc + _mFloat(t.fee_total !== undefined ? t.fee_total : t.feeTotal, 0), 0).toFixed(2)
+  );
+  const totalFeeRatePct = Number(
+    execTrades.reduce((acc, t) => acc + _mFloat(t.fee_rate_pct !== undefined ? t.fee_rate_pct : t.feeRatePct, 0), 0).toFixed(4)
+  );
+  const feeDragPct = initialCapital > 0 ? Number(((totalFeeYuan / initialCapital) * 100.0).toFixed(3)) : Number(totalFeeRatePct.toFixed(3));
+
+  // Strict ledger gap detection
+  const gapDates = [];
+  for (const t of sortedTrades) {
+    const pb = String(t.pricing_basis || t.pricingBasis || "").trim().toLowerCase();
+    if (APPROX_PRICING_BASES.has(pb) && _mDate(t)) gapDates.push(_mDate(t));
+  }
+  for (const r of sortedNav) {
+    const pb = String(r.pricing_basis || r.pricingBasis || "").trim().toLowerCase();
+    if ((APPROX_PRICING_BASES.has(pb) || _mBool(r.strict_gap)) && _mDate(r)) gapDates.push(_mDate(r));
+  }
+  gapDates.sort();
+  const haltDate = gapDates.length > 0 ? gapDates[0] : "";
+  const strictHalted = Boolean(haltDate);
+  const strictNav = strictHalted ? sortedNav.filter(r => _mDate(r) < haltDate) : sortedNav;
+  const strictTrades = strictHalted ? sortedTrades.filter(t => _mDate(t) < haltDate) : sortedTrades;
+  const strictRounds = _aggregateClosedRoundsJs(strictTrades);
+
+  const allSpanDays = Number(sv.span_days ?? spanCalDays);
+  const allSnapDays = Number(sv.snapshot_days ?? strictNav.length);
+  const curStrictNav = curVer ? strictNav.filter(r => _mVer(r) === curVer) : strictNav;
+  const curStrictRounds = curVer ? strictRounds.filter(r => r.strategy_rule_version === curVer) : strictRounds;
+  const curNavSpan = curStrictNav.length >= 2 ? _mCalDayDiff(_mDate(curStrictNav[curStrictNav.length - 1]), _mDate(curStrictNav[0])) : 0;
+  const curSpanDays = Number(sv.current_version_span_days ?? curNavSpan);
+  const curSnapDays = Number(sv.current_version_snapshot_days ?? curStrictNav.length);
+
+  const allReached = !strictHalted && allSpanDays >= minDays && allSnapDays >= minSnaps && strictRounds.length >= minRounds;
+  const curReached = !strictHalted && curSpanDays >= minDays && curSnapDays >= minSnaps && curStrictRounds.length >= minRounds;
+
+  const crossVersionOpen = positions
+    .filter(p => curVer && _mVer(p) && _mVer(p) !== curVer)
+    .map(p => ({
+      code: String(p.code || ""),
+      name: String(p.name || ""),
+      buy_date: String(p.buy_date || p.buyDate || ""),
+      strategy_rule_version: _mVer(p),
+    }));
+
+  return {
+    nav_days_count: navDaysCount,
+    span_cal_days: spanCalDays,
+    cumulative_return_pct: cumulativeReturnPct,
+    annualized_return_pct: annualizedReturnPct,
+    global_max_drawdown_pct: globalMaxDdPct,
+    cycle_max_drawdown_pct: cycleMaxDdPct,
+    current_cycle_drawdown_pct: currentCycleDdPct,
+    sharpe_ratio: sharpeRatio,
+    calmar_ratio: calmarRatio,
+    closed_rounds_count: closedCount,
+    win_rate_pct: winRatePct,
+    profit_loss_ratio: profitLossRatio,
+    expectancy_pct: expectancyPct,
+    max_consecutive_losses: maxConsecLosses,
+    avg_exposure_pct: avgExposurePct,
+    total_fee_yuan: totalFeeYuan,
+    fee_drag_pct: feeDragPct,
+    regime_split_returns: regimeSplitReturns,
+    exec_trades_count: execTrades.length,
+    path_ambiguous_count: pathAmbCount,
+    path_ambiguous_share_pct: pathAmbSharePct,
+    strict_ledger: {
+      halted: strictHalted,
+      halt_date: haltDate,
+      halt_reason: strictHalted ? `缺分钟行情走近似撮合分支，严格模拟验证账停在 ${haltDate} 之前停止累计严格样本，待补齐数据并从缺口前重算后恢复` : "",
+      strict_sample_days: strictNav.length,
+      strict_closed_rounds: strictRounds.length,
+    },
+    all_account_progress: {
+      span_days: allSpanDays,
+      min_days: minDays,
+      snapshot_days: allSnapDays,
+      min_snapshots: minSnaps,
+      closed_rounds: strictRounds.length,
+      min_rounds: minRounds,
+      reached_min_sample_threshold: allReached,
+      threshold_label: allReached ? "达到最低统计样本门槛" : "未达到最低统计样本门槛",
+    },
+    current_version_progress: {
+      strategy_rule_version: curVer,
+      span_days: curSpanDays,
+      min_days: minDays,
+      snapshot_days: curSnapDays,
+      min_snapshots: minSnaps,
+      closed_rounds: curStrictRounds.length,
+      min_rounds: minRounds,
+      reached_min_sample_threshold: curReached,
+      threshold_label: curReached ? "达到最低统计样本门槛" : "未达到最低统计样本门槛",
+    },
+    cross_version_open_positions: crossVersionOpen,
+  };
+}

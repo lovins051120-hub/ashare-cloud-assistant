@@ -828,6 +828,7 @@ def run_pack_backtest_simulation(
     resume_req_attack = bool(risk_cfg.get("resume_require_attack_regime", True))
     ma10_exit_enabled = bool(strategy_cfg.get("ma10_exit_enabled", True))
     st_change_date = str(pack_strategy.get("st_limit_change_date") or rules_cfg.get("st_limit_change_date") or "2026-07-06")
+    enforce_price_limits = bool(rules_cfg.get("enforce_price_limits", True))
     a_min = calc_min_economic_amount(fees_cfg)
 
     sentiments: list[float] = list(pack.get("sentiment") or [])
@@ -1023,7 +1024,11 @@ def run_pack_backtest_simulation(
             pc = float(bar[5]) or float(pos["last_close"])
             # Strictly bit 1 (BAR_FLAG_LIMIT_ST_5PCT) ONLY; NEVER apply 5% ST limit to RISK_UNKNOWN!
             is_st_pos = bool(flags & BAR_FLAG_LIMIT_ST_5PCT)
-            ld, lu = calc_limit_prices(pc, code, is_st=is_st_pos, trade_date=td, st_change_date=st_change_date)
+            ld, lu = (
+                calc_limit_prices(pc, code, is_st=is_st_pos, trade_date=td, st_change_date=st_change_date)
+                if enforce_price_limits
+                else (0.0, 0.0)
+            )
             # Strictly 09:30 open-only limit-down check (NEVER peek at afternoon high_p!)
             open_ld = ld > 0 and open_p <= ld + 1e-6
 
@@ -1087,7 +1092,11 @@ def run_pack_backtest_simulation(
                 open_p = float(bar[1])
                 close_p = float(bar[4])
                 pc = float(bar[5]) or open_p
-                ld, lu = calc_limit_prices(pc, code, is_st=False, trade_date=td, st_change_date=st_change_date)
+                ld, lu = (
+                    calc_limit_prices(pc, code, is_st=False, trade_date=td, st_change_date=st_change_date)
+                    if enforce_price_limits
+                    else (0.0, 0.0)
+                )
                 # Strictly 09:30 open-only limit-up check (NEVER peek at afternoon low_p!)
                 if lu > 0 and open_p >= lu - 1e-6:
                     open_limit_blocked_count += 1
@@ -1246,7 +1255,11 @@ def run_pack_backtest_simulation(
             pc = float(bar[5]) or float(pos["last_close"])
             raw_ma10_equiv = float(bar[6])
             is_st_pos = bool(flags & BAR_FLAG_LIMIT_ST_5PCT)
-            ld, lu = calc_limit_prices(pc, code, is_st=is_st_pos, trade_date=td, st_change_date=st_change_date)
+            ld, lu = (
+                calc_limit_prices(pc, code, is_st=is_st_pos, trade_date=td, st_change_date=st_change_date)
+                if enforce_price_limits
+                else (0.0, 0.0)
+            )
             one_word_ld = ld > 0 and high_p <= ld + 1e-6
             closed_ld = ld > 0 and close_p <= ld + 1e-6
 
@@ -1339,7 +1352,11 @@ def run_pack_backtest_simulation(
                         raise ValueError(f"回测数据包缺失候选股行情: {code} @ {td}")
                     raw_close = float(bar[4])
                     raw_pc = float(bar[5]) or raw_close
-                    _, lu = calc_limit_prices(raw_pc, code, is_st=False, trade_date=td, st_change_date=st_change_date)
+                    _, lu = (
+                        calc_limit_prices(raw_pc, code, is_st=False, trade_date=td, st_change_date=st_change_date)
+                        if enforce_price_limits
+                        else (0.0, 0.0)
+                    )
 
                     sizing = calc_single_order_size(
                         raw_close,

@@ -153,7 +153,7 @@ export function renderVerifySegmentedTabs(activeSubTab = "live") {
   const isLive = activeSubTab !== "backtest";
   return `
     <div class="segmented-tabs" role="tablist" aria-label="验证视角切换">
-      <button type="button" role="tab" aria-selected="${isLive}" class="seg-btn ${isLive ? "active" : ""}" data-verify-subtab="live">实盘验证</button>
+      <button type="button" role="tab" aria-selected="${isLive}" class="seg-btn ${isLive ? "active" : ""}" data-verify-subtab="live">前向模拟验证</button>
       <button type="button" role="tab" aria-selected="${!isLive}" class="seg-btn ${!isLive ? "active" : ""}" data-verify-subtab="backtest">历史回测</button>
     </div>
   `;
@@ -181,7 +181,7 @@ export function renderBacktestSubTab({
 
   const disclaimerCard = `
     <div class="alert-banner warn" style="margin:0;">
-      离线日线量价代理压测：不含东财板块四阶段筛选、不含 11:35 午盘引擎、不含同花顺热榜、盘中炸板率、主力资金流、公告排雷与历史逐日摘帽表；仅用于检验仓位、手续费与风控机制，不替代 180 天实盘前向验证，也不摘除【未验证】标签。
+      离线日线量价代理压测：不含东财板块四阶段筛选、不含 11:35 午盘引擎、不含同花顺热榜、盘中炸板率、主力资金流与公告排雷；默认采用次日开盘买卖作为可执行基准，收盘对照仅作研究参考，不替代 180 天前向模拟验证，也不摘除【未验证】标签。
     </div>
   `;
 
@@ -220,14 +220,18 @@ export function renderBacktestSubTab({
   const f = form || {};
   const benchCode = f.benchmark || "000001";
   const benchName = getBenchName(benchCode);
-  const entryLabel = f.entryMode === "open_t1" ? "次日开盘" : "当天尾盘";
+  const entryMode = f.entryMode === "close_t" ? "close_t" : "open_t1";
+  const exitMode = f.exitMode === "close_t" ? "close_t" : "open_t1";
+  const entryLabel = entryMode === "open_t1" ? "次日开盘" : "收盘对照";
+  const exitLabel = exitMode === "open_t1" ? "次日开盘" : "收盘对照";
   const rateNum = Number(f.commissionRate ?? 0.0005);
   const wanStr = Number.isFinite(rateNum) ? `万${(rateNum * 10000).toFixed(1).replace(/\.0$/, "")}` : "万5";
   const minFeeStr = f.free5 ? "免5" : "5元起";
   const maxPos = Number(f.maxPositions) === 1 ? 1 : 2;
   const drawdownMode = f.drawdownMode === "lock" ? "lock" : f.drawdownMode === "off" ? "off" : "cooldown";
   const ddLabel = DRAWDOWN_MODE_LABELS[drawdownMode] || "冷静期重启";
-  const advSummary = `${benchName} · ${entryLabel} · ${wanStr} · ${minFeeStr} · 最多${maxPos}只 · ${ddLabel}`;
+  const timingSummary = entryMode === exitMode ? `${entryLabel}买卖` : `买${entryLabel}·卖${exitLabel}`;
+  const advSummary = `${benchName} · ${timingSummary} · ${wanStr} · ${minFeeStr} · 最多${maxPos}只 · ${ddLabel}`;
 
   const presetItems = [
     { key: "1m", label: "近1月" },
@@ -315,21 +319,24 @@ export function renderBacktestSubTab({
           <div class="bt-advanced-body">
             <div class="bt-two-col">
               <div class="field">
-                <label for="backtest-bench-select">对比基准</label>
-                <select id="backtest-bench-select" name="benchmark">${benchOptions}</select>
-              </div>
-              <div class="field">
                 <label for="backtest-entry-select">入场方式</label>
                 <select id="backtest-entry-select" name="entryMode">
-                  <option value="close_t" ${f.entryMode !== "open_t1" ? "selected" : ""}>当天尾盘</option>
-                  <option value="open_t1" ${f.entryMode === "open_t1" ? "selected" : ""}>次日开盘</option>
+                  <option value="open_t1" ${entryMode === "open_t1" ? "selected" : ""}>次日开盘</option>
+                  <option value="close_t" ${entryMode === "close_t" ? "selected" : ""}>收盘对照</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="backtest-exit-select">出场方式</label>
+                <select id="backtest-exit-select" name="exitMode">
+                  <option value="open_t1" ${exitMode === "open_t1" ? "selected" : ""}>次日开盘</option>
+                  <option value="close_t" ${exitMode === "close_t" ? "selected" : ""}>收盘对照</option>
                 </select>
               </div>
             </div>
             <div class="bt-two-col">
               <div class="field">
-                <label for="backtest-rate-input">佣金率</label>
-                <input id="backtest-rate-input" name="commissionRate" type="number" inputmode="decimal" step="0.0001" min="0" max="0.003" value="${esc(f.commissionRate ?? "0.0005")}" />
+                <label for="backtest-bench-select">对比基准</label>
+                <select id="backtest-bench-select" name="benchmark">${benchOptions}</select>
               </div>
               <div class="field">
                 <label for="backtest-maxpos-select">最多持仓</label>
@@ -341,6 +348,10 @@ export function renderBacktestSubTab({
             </div>
             <div class="bt-two-col">
               <div class="field">
+                <label for="backtest-rate-input">佣金率</label>
+                <input id="backtest-rate-input" name="commissionRate" type="number" inputmode="decimal" step="0.0001" min="0" max="0.003" value="${esc(f.commissionRate ?? "0.0005")}" />
+              </div>
+              <div class="field">
                 <label for="backtest-drawdown-select">风控熔断</label>
                 <select id="backtest-drawdown-select" name="drawdownMode">
                   <option value="cooldown" ${drawdownMode === "cooldown" ? "selected" : ""}>冷静期重启</option>
@@ -348,11 +359,11 @@ export function renderBacktestSubTab({
                   <option value="off" ${drawdownMode === "off" ? "selected" : ""}>关闭熔断</option>
                 </select>
               </div>
-              <div class="field" style="display:flex;align-items:flex-end;">
-                <div class="row-inline" style="padding:8px 0;">
-                  <input id="backtest-free5" name="free5" type="checkbox" ${f.free5 ? "checked" : ""} style="width:auto;" />
-                  <label for="backtest-free5" style="margin:0;">免5佣金</label>
-                </div>
+            </div>
+            <div class="field" style="display:flex;align-items:flex-end;">
+              <div class="row-inline" style="padding:4px 0;">
+                <input id="backtest-free5" name="free5" type="checkbox" ${f.free5 ? "checked" : ""} style="width:auto;" />
+                <label for="backtest-free5" style="margin:0;">免5佣金</label>
               </div>
             </div>
             <div class="signal-foot">四指数20日线与深熊60日线趋势门控、阶梯移动止盈与10日线趋势离场均按实盘规则同步锁定，防止过度调参。</div>
@@ -403,6 +414,11 @@ export function renderBacktestSubTab({
   } else {
     const s = result.summary;
     const alerts = [];
+    if (s.entry_mode === "close_t" || s.exit_mode === "close_t") {
+      alerts.push(
+        `<div class="alert-banner warn" style="margin:0 0 8px;">研究对照提示：当前包含收盘决策按同收盘价成交，仅作研究对照，不代表实盘可执行收益；可执行口径请选用次日开盘买卖。</div>`
+      );
+    }
     const pauseCnt = Number(s.pause_events_count ?? (s.triggered_drawdown_pause ? 1 : 0));
     const resumeCnt = Number(s.resume_events_count ?? 0);
     if (pauseCnt > 0) {

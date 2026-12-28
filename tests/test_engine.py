@@ -490,7 +490,7 @@ def test_verification_dual_gate_trimming_6_slots_and_no_ai_cliches(tmp_path: Pat
         d = (start + timedelta(days=i * 4)).isoformat()
         p = snap_dir / d / "afterhours.json"
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"ok": True}), encoding="utf-8")
+        p.write_text(json.dumps({"status": "ok", "target_trade_date": d, "data_time": f"{d} 20:30:00"}), encoding="utf-8")
     v_sparse = check_verification_status(snap_dir, "2026-08-01")
     assert v_sparse["verified"] is False
     assert v_sparse["tag"] == "【未验证】"
@@ -500,7 +500,7 @@ def test_verification_dual_gate_trimming_6_slots_and_no_ai_cliches(tmp_path: Pat
         d = (start + timedelta(days=i * 2)).isoformat()
         p = snap_dir / d / "close_decision.json"
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"ok": True}), encoding="utf-8")
+        p.write_text(json.dumps({"status": "ok", "target_trade_date": d, "data_time": f"{d} 14:30:00"}), encoding="utf-8")
     v_full = check_verification_status(snap_dir, "2026-12-25")
     assert v_full["verified"] is True
     assert v_full["tag"] == ""

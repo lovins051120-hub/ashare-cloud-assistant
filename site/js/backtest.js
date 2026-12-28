@@ -414,6 +414,7 @@ export function runBacktestFromPack(
   const packStrategy = { ...DEFAULT_STRATEGY_CFG, ...(pack.strategy || {}) };
   const ma10ExitEnabled = packStrategy.ma10_exit_enabled !== false;
   const stChangeDate = String(packStrategy.st_limit_change_date || (cfg.rules || {}).st_limit_change_date || "2026-07-06");
+  const enforcePriceLimits = (cfg.rules || {}).enforce_price_limits !== false;
   const aMin = calcMinEconomicAmount(feesCfg);
 
   const sentiments = pack.sentiment || [];
@@ -616,7 +617,9 @@ export function runBacktestFromPack(
       const pc = Number(bar[5]) || pos.last_close;
       // Strictly bit 1 (BAR_FLAG_LIMIT_ST_5PCT) ONLY; NEVER apply 5% ST limit to RISK_UNKNOWN!
       const isStPos = Boolean(flags & BAR_FLAG_LIMIT_ST_5PCT);
-      const { limitDown: ld, limitUp: lu } = calcLimitPrices(pc, code, isStPos, td, stChangeDate);
+      const { limitDown: ld, limitUp: lu } = enforcePriceLimits
+        ? calcLimitPrices(pc, code, isStPos, td, stChangeDate)
+        : { limitDown: 0, limitUp: 0 };
       // Strictly 09:30 open-only limit-down check (NEVER peek at afternoon highP!)
       const openLd = ld > 0 && openP <= ld + 1e-6;
 
@@ -678,7 +681,9 @@ export function runBacktestFromPack(
         const openP = Number(bar[1]);
         const closeP = Number(bar[4]);
         const pc = Number(bar[5]) || openP;
-        const { limitUp: lu } = calcLimitPrices(pc, code, false, td, stChangeDate);
+        const { limitUp: lu } = enforcePriceLimits
+          ? calcLimitPrices(pc, code, false, td, stChangeDate)
+          : { limitUp: 0 };
         // Strictly 09:30 open-only limit-up check (NEVER peek at afternoon lowP!)
         if (lu > 0 && openP >= lu - 1e-6) {
           openLimitBlockedCount += 1;
@@ -831,7 +836,9 @@ export function runBacktestFromPack(
       const pc = Number(bar[5]) || pos.last_close;
       const rawMa10 = Number(bar[6]);
       const isStPos = Boolean(flags & BAR_FLAG_LIMIT_ST_5PCT);
-      const { limitDown: ld, limitUp: lu } = calcLimitPrices(pc, code, isStPos, td, stChangeDate);
+      const { limitDown: ld, limitUp: lu } = enforcePriceLimits
+        ? calcLimitPrices(pc, code, isStPos, td, stChangeDate)
+        : { limitDown: 0, limitUp: 0 };
       const oneWordLd = ld > 0 && highP <= ld + 1e-6;
       const closedLd = ld > 0 && closeP <= ld + 1e-6;
 
@@ -927,7 +934,9 @@ export function runBacktestFromPack(
           }
           const rawClose = Number(bar[4]);
           const rawPc = Number(bar[5]) || rawClose;
-          const { limitUp: lu } = calcLimitPrices(rawPc, code, false, td, stChangeDate);
+          const { limitUp: lu } = enforcePriceLimits
+            ? calcLimitPrices(rawPc, code, false, td, stChangeDate)
+            : { limitUp: 0 };
 
           const sizing = calcSingleOrderSize(rawClose, {
             remainingCash: remCash,
