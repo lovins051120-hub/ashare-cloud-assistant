@@ -14,6 +14,7 @@ from ashare.calendar import (
     TradingCalendar,
     assert_fresh_trade_date,
     check_slot_schedule_gate,
+    resolve_auto_slot,
 )
 from ashare.config import BEIJING_TZ
 from ashare.sources.etf import fetch_star_etf_panel
@@ -108,6 +109,37 @@ def test_calendar_min_day_listed_days_renewal_and_slot_gate() -> None:
     )
     assert ok_weekend is True
     assert td_weekend == "2027-01-04"
+
+    # Delayed Sunday weekend job crossing midnight into Monday pre-open MUST still target Monday (not Tuesday!)
+    ok_wk_late, td_wk_late, _ = check_slot_schedule_gate(
+        "weekend", cal, now_dt=datetime(2026, 12, 28, 1, 36, tzinfo=BEIJING_TZ)
+    )
+    assert ok_wk_late is True
+    assert td_wk_late == "2026-12-28"
+
+    # Friday after-hours weekend manual trigger still targets next trading day (Monday)
+    ok_wk_fri, td_wk_fri, _ = check_slot_schedule_gate(
+        "weekend", cal, now_dt=datetime(2026, 12, 25, 20, 0, tzinfo=BEIJING_TZ)
+    )
+    assert ok_wk_fri is True
+    assert td_wk_fri == "2026-12-28"
+
+    # Auto-slot routing across trading day, weekend, and weekday holiday
+    assert resolve_auto_slot(datetime(2026, 12, 28, 8, 25, tzinfo=BEIJING_TZ), cal) == "premarket"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 9, 25, tzinfo=BEIJING_TZ), cal) == "auction"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 9, 55, tzinfo=BEIJING_TZ), cal) == "news_refresh_intraday"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 10, 15, tzinfo=BEIJING_TZ), cal) == "news_refresh_intraday"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 11, 35, tzinfo=BEIJING_TZ), cal) == "midday"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 12, 55, tzinfo=BEIJING_TZ), cal) == "midday"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 13, 30, tzinfo=BEIJING_TZ), cal) == "news_refresh_intraday"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 14, 25, tzinfo=BEIJING_TZ), cal) == "close_decision"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 14, 55, tzinfo=BEIJING_TZ), cal) == "close_decision"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 20, 30, tzinfo=BEIJING_TZ), cal) == "afterhours"
+    assert resolve_auto_slot(datetime(2026, 12, 27, 20, 0, tzinfo=BEIJING_TZ), cal) == "weekend"
+    assert resolve_auto_slot(datetime(2026, 12, 27, 9, 0, tzinfo=BEIJING_TZ), cal) == "news_refresh"
+    assert resolve_auto_slot(datetime(2026, 12, 27, 21, 0, tzinfo=BEIJING_TZ), cal) == "news_refresh"
+    assert resolve_auto_slot(datetime(2026, 12, 26, 20, 0, tzinfo=BEIJING_TZ), cal) == "news_refresh"
+    assert resolve_auto_slot(datetime(2027, 1, 1, 14, 25, tzinfo=BEIJING_TZ), cal) == "news_refresh"
 
     # Freshness guard
     assert_fresh_trade_date("2027-01-04", "2027-01-04", "test")

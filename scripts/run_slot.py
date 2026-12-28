@@ -45,6 +45,7 @@ from ashare.calendar import (  # noqa: E402
     CalendarExpiredError,
     TradingCalendar,
     check_slot_schedule_gate,
+    resolve_auto_slot,
 )
 from ashare.config import (  # noqa: E402
     DATA_DIR,
@@ -1767,9 +1768,89 @@ def run_slot(
     }
 
 
+def run_auto_slot(
+    *,
+    explicit_date: str = "",
+    dry_run: bool = False,
+    git_push: bool = False,
+    force: bool = False,
+    refresh_news_on_holiday: bool = True,
+    data_dir: Path = DATA_DIR,
+    site_data_dir: Path = SITE_DATA_DIR,
+    repo_root: Path = REPO_ROOT,
+    calendar_path: Path | None = None,
+    now_fn: Callable[[], datetime] = now_beijing,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    git_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> dict[str, Any]:
+    """Resolve current Beijing time to the matching slot and execute it safely."""
+    now_dt = now_fn()
+    try:
+        cal = TradingCalendar.load(calendar_path) if calendar_path is not None else TradingCalendar.load()
+        if explicit_date:
+            d_obj = datetime.strptime(explicit_date.strip()[:10], "%Y-%m-%d")
+            gate_dt = now_dt.replace(year=d_obj.year, month=d_obj.month, day=d_obj.day)
+        else:
+            gate_dt = now_dt
+        resolved = resolve_auto_slot(gate_dt, cal)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "exit_code": EXIT_DATA_ERROR,
+            "action": "auto_slot",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    if resolved == "news_refresh":
+        res = run_news_refresh(
+            dry_run=dry_run,
+            git_push=git_push,
+            trading_day_only=False,
+            site_data_dir=site_data_dir,
+            repo_root=repo_root,
+            calendar_path=calendar_path,
+            now_fn=now_fn,
+            sleep_fn=sleep_fn,
+            git_runner=git_runner,
+        )
+    elif resolved == "news_refresh_intraday":
+        res = run_news_refresh(
+            dry_run=dry_run,
+            git_push=git_push,
+            trading_day_only=True,
+            site_data_dir=site_data_dir,
+            repo_root=repo_root,
+            calendar_path=calendar_path,
+            now_fn=now_fn,
+            sleep_fn=sleep_fn,
+            git_runner=git_runner,
+        )
+    else:
+        res = run_slot(
+            resolved,
+            explicit_date=explicit_date,
+            dry_run=dry_run,
+            git_push=git_push,
+            force=force,
+            refresh_news_on_holiday=refresh_news_on_holiday and resolved in ("premarket", "afterhours"),
+            data_dir=data_dir,
+            site_data_dir=site_data_dir,
+            repo_root=repo_root,
+            calendar_path=calendar_path,
+            now_fn=now_fn,
+            sleep_fn=sleep_fn,
+            git_runner=git_runner,
+        )
+
+    out = dict(res)
+    out["resolved_slot"] = resolved
+    return out
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="A 股开源看盘选股助手云端调度与公开数据发布")
     parser.add_argument("--slot", choices=sorted(VALID_SLOTS), default="", help="运行时段槽位")
+    parser.add_argument("--auto-slot", action="store_true", help="按当前北京时间与交易日历自动匹配最合适时段")
     parser.add_argument("--date", default="", help="可选：指定日期 YYYY-MM-DD（默认北京时间今日）")
     parser.add_argument("--dry-run", action="store_true", help="演练模式（不写盘、不推送）")
     parser.add_argument("--git-push", action="store_true", help="落盘后自动 commit、pull --rebase 并 push")
@@ -1801,9 +1882,19 @@ def main(argv: list[str] | None = None) -> int:
             trading_day_only=args.trading_day_only,
             site_data_dir=args.site_data_dir,
         )
+    elif args.auto_slot:
+        result = run_auto_slot(
+            explicit_date=args.date,
+            dry_run=args.dry_run,
+            git_push=args.git_push,
+            force=args.force,
+            refresh_news_on_holiday=args.refresh_news_on_holiday,
+            data_dir=args.data_dir,
+            site_data_dir=args.site_data_dir,
+        )
     else:
         if not args.slot:
-            print("必须指定 --slot、--refresh-news 或 --unlock-public-track", file=sys.stderr)
+            print("必须指定 --slot、--auto-slot、--refresh-news 或 --unlock-public-track", file=sys.stderr)
             return EXIT_DATA_ERROR
         result = run_slot(
             args.slot,

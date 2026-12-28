@@ -174,7 +174,9 @@ def check_slot_schedule_gate(
 
     - Validates slot against VALID_SLOTS.
     - Weekday trading slots silently skip on holidays/weekends.
-    - Weekend slot runs on Sunday (or manual invocation) and targets next trading day.
+    - Weekend slot runs on Sunday (or manual invocation) and targets next trading day;
+      if a delayed Sunday job crosses midnight into a trading morning before 09:15 BJ,
+      it still targets that same trading day instead of jumping to the day after.
     """
     if slot not in VALID_SLOTS:
         raise ValueError(f"非法槽位 '{slot}'，允许值为: {sorted(VALID_SLOTS)}")
@@ -182,12 +184,44 @@ def check_slot_schedule_gate(
     dt = now_dt or now_beijing()
     today_str = dt.strftime("%Y-%m-%d")
     if slot == "weekend":
-        target = cal.next_trading_day(today_str)
+        if cal.is_trading_day(today_str) and dt.strftime("%H:%M:%S") < "09:15:00":
+            target = today_str
+        else:
+            target = cal.next_trading_day(today_str)
         return True, target, f"周末要闻汇总，面向下一交易日 {target}"
 
     if not cal.is_trading_day(today_str):
         return False, "", f"{SKIP_NON_TRADING_DAY}: {today_str} 非 A 股交易日，静默退出"
     return True, today_str, f"{today_str} 为交易日，正常执行"
+
+
+def resolve_auto_slot(
+    now_dt: datetime | None,
+    cal: TradingCalendar,
+) -> str:
+    """Deterministically map a Beijing timestamp to the right schedule slot."""
+    dt = now_dt or now_beijing()
+    today_str = dt.strftime("%Y-%m-%d")
+    hhmm = dt.strftime("%H:%M")
+
+    if not cal.is_trading_day(today_str):
+        if dt.weekday() == 6 and "19:30" <= hhmm < "20:45":
+            return "weekend"
+        return "news_refresh"
+
+    if hhmm < "09:15":
+        return "premarket"
+    if hhmm < "09:40":
+        return "auction"
+    if hhmm < "11:25":
+        return "news_refresh_intraday"
+    if hhmm < "13:05":
+        return "midday"
+    if hhmm < "14:15":
+        return "news_refresh_intraday"
+    if hhmm < "15:05":
+        return "close_decision"
+    return "afterhours"
 
 
 def assert_fresh_trade_date(

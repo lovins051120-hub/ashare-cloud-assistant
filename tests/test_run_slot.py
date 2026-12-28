@@ -591,7 +591,14 @@ def test_github_pages_workflow_contract() -> None:
     assert "--refresh-news" in text
     assert "--trading-day-only" in text
     assert "--refresh-news-on-holiday" in text
+    assert "--auto-slot" in text
     assert "news_refresh" in text
+    assert "news_refresh_intraday" in text
+    on_cfg = doc.get("on") or doc.get(True)
+    slot_input = on_cfg["workflow_dispatch"]["inputs"]["slot"]
+    assert slot_input["default"] == "auto"
+    assert "auto" in slot_input["options"]
+    assert "news_refresh_intraday" in slot_input["options"]
 
     assert "pages: write" in text
     assert "id-token: write" in text
@@ -981,6 +988,68 @@ def test_refresh_news_mode_holiday_guard_error_handling_and_afterhours_enrichmen
     nf_err = json.loads((site_data / "news_feed.json").read_text(encoding="utf-8"))
     assert nf_err["status"] == "error"
     assert nf_err["items"] == []
+
+
+def test_auto_slot_routing_and_forbid_before_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data_dir = tmp_path / "data"
+    site_data = tmp_path / "site" / "data"
+    _install_mock_sources(monkeypatch, target_date="2026-12-28", quote_time="2026-12-28 09:55:00")
+
+    # 1. Calling close_decision live at 09:55 without force MUST fail forbid_before_bj and NOT create close_decision.json
+    r_early_cls = rs.run_slot(
+        "close_decision",
+        data_dir=data_dir,
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 28, 9, 55, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_early_cls["exit_code"] == 2 and r_early_cls["ok"] is False
+    assert "14:15:00" in r_early_cls["error"]
+    assert not (data_dir / "snapshots" / "2026-12-28" / "close_decision.json").exists()
+
+    # 2. Calling afterhours live at 11:35 without force MUST fail forbid_before_bj and NOT create afterhours.json
+    r_early_ah = rs.run_slot(
+        "afterhours",
+        data_dir=data_dir,
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 28, 11, 35, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_early_ah["exit_code"] == 2 and r_early_ah["ok"] is False
+    assert "15:05:00" in r_early_ah["error"]
+    assert not (data_dir / "snapshots" / "2026-12-28" / "afterhours.json").exists()
+
+    # 3. run_auto_slot at 09:55 on a trading day routes safely to news_refresh_intraday (does not touch snapshots)
+    r_auto_news = rs.run_auto_slot(
+        data_dir=data_dir,
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 28, 9, 55, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_auto_news["exit_code"] == 0 and r_auto_news["ok"] is True
+    assert r_auto_news["resolved_slot"] == "news_refresh_intraday"
+    assert not (data_dir / "snapshots" / "2026-12-28" / "close_decision.json").exists()
+
+    # 4. run_auto_slot at 14:30 on a trading day routes to close_decision
+    _install_mock_sources(monkeypatch, target_date="2026-12-28", quote_time="2026-12-28 14:30:00")
+    r_auto_cls = rs.run_auto_slot(
+        data_dir=data_dir,
+        site_data_dir=site_data,
+        repo_root=tmp_path,
+        now_fn=lambda: datetime(2026, 12, 28, 14, 30, 0, tzinfo=BEIJING_TZ),
+        sleep_fn=lambda _: None,
+    )
+    assert r_auto_cls["exit_code"] == 0 and r_auto_cls["ok"] is True
+    assert r_auto_cls["resolved_slot"] == "close_decision"
+    assert (data_dir / "snapshots" / "2026-12-28" / "close_decision.json").exists()
+
+    # 5. CLI parser accepts --auto-slot cleanly
+    parsed = rs.parse_args(["--auto-slot", "--dry-run"])
+    assert parsed.auto_slot is True and parsed.dry_run is True
+
 
 
 

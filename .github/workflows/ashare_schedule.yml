@@ -30,11 +30,12 @@ on:
   workflow_dispatch:
     inputs:
       slot:
-        description: "手动运行的时段槽位"
+        description: "手动/外部定时运行的时段槽位（默认 auto 按北京时间自动匹配）"
         required: false
-        default: "close_decision"
+        default: "auto"
         type: choice
         options:
+          - auto
           - premarket
           - auction
           - midday
@@ -42,6 +43,7 @@ on:
           - afterhours
           - weekend
           - news_refresh
+          - news_refresh_intraday
       date:
         description: "可选：指定日期 YYYY-MM-DD（留空按北京时间今日）"
         required: false
@@ -128,7 +130,7 @@ jobs:
             fi
           else
             if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              SLOT="${INPUT_SLOT:-close_decision}"
+              SLOT="${INPUT_SLOT:-auto}"
             else
               case "$EVENT_SCHEDULE" in
                 "25 0 * * 1-5")       SLOT="premarket" ;;
@@ -148,7 +150,15 @@ jobs:
               esac
             fi
 
-            if [ "$SLOT" = "news_refresh" ]; then
+            if [ "$SLOT" = "auto" ]; then
+              ARGS=(--auto-slot --refresh-news-on-holiday --git-push)
+              if [ -n "$INPUT_DATE" ]; then
+                ARGS+=(--date "$INPUT_DATE")
+              fi
+              if [ "$INPUT_FORCE" = "true" ]; then
+                ARGS+=(--force)
+              fi
+            elif [ "$SLOT" = "news_refresh" ]; then
               ARGS=(--refresh-news --git-push)
             elif [ "$SLOT" = "news_refresh_intraday" ]; then
               ARGS=(--refresh-news --trading-day-only --git-push)
