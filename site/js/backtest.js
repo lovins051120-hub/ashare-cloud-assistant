@@ -612,6 +612,7 @@ export function runBacktestFromPack(
         afterOpenPositions.push(pos);
         continue;
       }
+      pos.pending_review = false;
 
       const openP = Number(bar[1]);
       const pc = Number(bar[5]) || pos.last_close;
@@ -829,6 +830,7 @@ export function runBacktestFromPack(
         remainingPositions.push(pos);
         continue;
       }
+      pos.pending_review = false;
 
       const highP = Number(bar[2]);
       const lowP = Number(bar[3]);

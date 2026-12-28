@@ -485,6 +485,9 @@ def filter_purged_training_samples(
         lk = str(s.get("label_known_at") or "").strip()
         if not lk:
             continue
+        # Reject date-only label_known_at on same day as intraday fit_at (assume EOD 20:30:00 if time omitted!)
+        if len(lk) == 10:
+            lk = f"{lk} 20:30:00"
         if lk <= fit_s:
             kept_ts.append(s)
     return kept_ts
@@ -1280,7 +1283,6 @@ def run_purged_walkforward_audit(
         val_starts = [horizon + 6 + step * k for k in range(fold_count)]
         val_starts = [s for s in val_starts if s < len(dev_days) - 2]
 
-    arm_vote_ics: dict[str, list[float]] = {a: [] for a in ARM_NAMES}
     for fi, vs in enumerate(val_starts):
         ve = val_starts[fi + 1] if fi + 1 < len(val_starts) else len(dev_days)
         val_days = dev_days[vs:ve]
@@ -1298,9 +1300,6 @@ def run_purged_walkforward_audit(
         val_ic = _compute_daily_rank_ic_series(
             val_days, scored, score_key=sel_arm, days_all=days, forward_bars=fwd_bars, horizon=horizon
         )
-        for a in ARM_NAMES:
-            if train_ics.get(a) is not None:
-                arm_vote_ics[a].append(float(train_ics[a]))
         folds.append(
             {
                 "fold": fi + 1,
@@ -1498,8 +1497,8 @@ def format_factor_audit_markdown(
         ]
     )
     for b_label, b_obj in (
-        ("池内重排(≥72分内随机, 100种子)", ablation["baselines"]["in_pool_shuffle"]),
-        ("评分前全主板池随机(100种子)", ablation["baselines"]["prefilter_random"]),
+        (f"池内重排(≥72分内随机, {ablation['baselines']['in_pool_shuffle']['seeds']}种子)", ablation["baselines"]["in_pool_shuffle"]),
+        (f"评分前全主板池随机({ablation['baselines']['prefilter_random']['seeds']}种子)", ablation["baselines"]["prefilter_random"]),
     ):
         fm = b_obj["fixed_horizon_mean_pct"]
         tm = b_obj["actual_tradable_mean_pct"]

@@ -1022,7 +1022,14 @@ export function evaluateUserSignals({
       : Number(pos.lastClose || pos.avgCost);
     liveMv += Number(pos.shares) * livePrice;
 
-    const sellable = pos.buyDate < targetDate ? Number(pos.shares) : Number(pos.sellableShares || 0);
+    const rawSellable =
+      pos.lastBuyDate && pos.lastBuyDate >= targetDate
+        ? Number(pos.sellableShares || 0)
+        : pos.buyDate < targetDate
+        ? Number(pos.shares)
+        : Number(pos.sellableShares || 0);
+    const frozenSell = hasAccount ? getFrozenSellShares(localAccount, pos.code) : 0;
+    const sellable = Math.max(0, rawSellable - frozenSell);
     if (isTradingSlot && sellable > 0 && !suspended && !gates.sell_cutoff_hit && !sameDayPendingSellCodes.has(pos.code)) {
       let reason = "";
       let actionLabel = "卖出";
@@ -1868,8 +1875,9 @@ export function simulatePositionDayM1(
     const execEnd = String(o.execEndTs || (o.sourceSlot === "midday" ? "13:15:00" : "14:56:00"));
     const startH = firstEligibleContinuousHhmm(effStart);
     const endH = lastEligibleContinuousHhmm(execEnd);
-    const reqSh = parseInt(o.remainingShares ?? o.shares, 10) || remSellable;
-    if (startH === null || startH > endH || reqSh <= 0) continue;
+    const rawShVal = o.remainingShares !== undefined && o.remainingShares !== null ? o.remainingShares : o.shares;
+    const reqSh = rawShVal !== undefined && rawShVal !== null ? parseInt(rawShVal, 10) : remSellable;
+    if (startH === null || startH > endH || !Number.isFinite(reqSh) || reqSh <= 0) continue;
     activeOrders.push({
       orderId: String(o.orderId || `SELL_ORD_${i + 1}`),
       sourceSlot: String(o.sourceSlot || "close_decision"),
@@ -1894,7 +1902,7 @@ export function simulatePositionDayM1(
     const op0 = Number(b0[1]);
     const hi0 = Number(b0[2]);
     const vol0 = Math.round(Number(b0[5]));
-    const reqLots = Math.max(1, Math.floor(remSellable / 100));
+    const reqLots = Math.max(1, Math.ceil(remSellable / 100));
     const lockedLd0 = limitDown > 0 && op0 <= limitDown + 1e-6 && hi0 <= limitDown + 1e-6;
     if (!lockedLd0 && vol0 >= reqLots) {
       fills.push({
@@ -1936,8 +1944,8 @@ export function simulatePositionDayM1(
         continue;
       }
 
-      if (pendingSellRollover && rolloverNext && remSellable > 0) {
-        const reqLots = Math.max(1, Math.floor(remSellable / 100));
+      if (rolloverNext && remSellable > 0) {
+        const reqLots = Math.max(1, Math.ceil(remSellable / 100));
         if (vol >= reqLots) {
           fills.push({
             orderId: "ROLLOVER_CONT",
@@ -1947,8 +1955,8 @@ export function simulatePositionDayM1(
             rawPrice: op,
             execPrice: clampSell(op),
             shares: remSellable,
-            triggerSource: "rollover_sell",
-            reason: rolloverReason || "开盘顺延连续竞价卖出",
+            triggerSource: pendingSellRollover ? "rollover_sell" : "stop_loss",
+            reason: pendingSellRollover ? (rolloverReason || "开盘顺延连续竞价卖出") : (rolloverWhyNext || "跌停打开后顺延止损卖出"),
             pathAmbiguous: false,
             pricingBasis: "minute_sim",
           });
@@ -1965,7 +1973,7 @@ export function simulatePositionDayM1(
       const hitTp = takeProfit > 0 && hi >= takeProfit - 1e-6;
 
       if (hitSl) {
-        const reqLots = Math.max(1, Math.floor(remSellable / 100));
+        const reqLots = Math.max(1, Math.ceil(remSellable / 100));
         if (vol >= reqLots) {
           const isGap = h === "0931" && op <= stopLoss + 1e-6;
           const rawPx = op <= stopLoss + 1e-6 ? op : stopLoss;
@@ -1989,7 +1997,7 @@ export function simulatePositionDayM1(
           break;
         }
       } else if (hitTp) {
-        const reqLots = Math.max(1, Math.floor(remSellable / 100));
+        const reqLots = Math.max(1, Math.ceil(remSellable / 100));
         if (vol >= reqLots) {
           const rawPx = op >= takeProfit - 1e-6 ? op : takeProfit;
           fills.push({
@@ -2018,7 +2026,7 @@ export function simulatePositionDayM1(
         if (ordObj.remainingShares <= 0) continue;
         if (h < ordObj.startHhmm || h > ordObj.endHhmm) continue;
         const sh = Math.min(ordObj.remainingShares, remSellable);
-        const reqLots = Math.max(1, Math.floor(sh / 100));
+        const reqLots = Math.max(1, Math.ceil(sh / 100));
         if (volLeft < reqLots) continue;
         ordObj.fillCount += 1;
         ordObj.remainingShares -= sh;
@@ -2347,7 +2355,7 @@ export function settleLocalAccountDay(
     let execPrice = 0;
     let pricingBasis = "daily_approx";
 
-    if (Array.isArray(q.m1_bars) && q.m1_bars.length > 0) {
+    if (isM1DayComplete(q.m1_bars)) {
       const slotStart = orderSlot === "midday" ? "13:00:00" : "14:30:00";
       const effStart = maxTimeBj(slotStart, order.effectiveStartTs, order.signalVisibleTimeBj, order.confirmedAtBj);
       const effEnd = String(order.execEndTs || (orderSlot === "midday" ? "13:15:00" : "14:56:00"));
@@ -4217,7 +4225,13 @@ export function diagnoseSingleStock({
 // (100% numeric parity with Python src/ashare/engine/metrics.py)
 // =====================================================================
 
-const APPROX_PRICING_BASES = new Set(["daily_approx", "approx", "missing_minute_approx", "close_approx"]);
+const APPROX_PRICING_BASES = new Set([
+  "daily_approx",
+  "approx",
+  "missing_minute_approx",
+  "close_approx",
+  "insufficient_evidence",
+]);
 
 function _mFloat(val, fallback = 0) {
   if (val === null || val === undefined || val === "") return fallback;
@@ -4475,13 +4489,14 @@ export function computeFullLedgerMetrics(navRows = [], trades = [], options = {}
   const strictTrades = strictHalted ? sortedTrades.filter(t => _mDate(t) < haltDate) : sortedTrades;
   const strictRounds = _aggregateClosedRoundsJs(strictTrades);
 
-  const allSpanDays = Number(sv.span_days ?? spanCalDays);
-  const allSnapDays = Number(sv.snapshot_days ?? strictNav.length);
+  const strictAllSpan = strictNav.length >= 2 ? _mCalDayDiff(_mDate(strictNav[strictNav.length - 1]), _mDate(strictNav[0])) : 0;
+  const allSpanDays = strictHalted ? strictAllSpan : Number(sv.span_days ?? spanCalDays);
+  const allSnapDays = strictHalted ? strictNav.length : Number(sv.snapshot_days ?? strictNav.length);
   const curStrictNav = curVer ? strictNav.filter(r => _mVer(r) === curVer) : strictNav;
   const curStrictRounds = curVer ? strictRounds.filter(r => r.strategy_rule_version === curVer) : strictRounds;
   const curNavSpan = curStrictNav.length >= 2 ? _mCalDayDiff(_mDate(curStrictNav[curStrictNav.length - 1]), _mDate(curStrictNav[0])) : 0;
-  const curSpanDays = Number(sv.current_version_span_days ?? curNavSpan);
-  const curSnapDays = Number(sv.current_version_snapshot_days ?? curStrictNav.length);
+  const curSpanDays = strictHalted ? curNavSpan : Number(sv.current_version_span_days ?? curNavSpan);
+  const curSnapDays = strictHalted ? curStrictNav.length : Number(sv.current_version_snapshot_days ?? curStrictNav.length);
 
   const allReached = !strictHalted && allSpanDays >= minDays && allSnapDays >= minSnaps && strictRounds.length >= minRounds;
   const curReached = !strictHalted && curSpanDays >= minDays && curSnapDays >= minSnaps && curStrictRounds.length >= minRounds;

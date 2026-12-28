@@ -7,7 +7,7 @@ from datetime import date
 from typing import Any, Mapping, Sequence
 
 APPROX_PRICING_BASES: frozenset[str] = frozenset(
-    {"daily_approx", "approx", "missing_minute_approx", "close_approx"}
+    {"daily_approx", "approx", "missing_minute_approx", "close_approx", "insufficient_evidence"}
 )
 
 
@@ -302,8 +302,13 @@ def compute_full_ledger_metrics(
 
     # 4. All-account progress vs Current strategy_rule_version progress + Cross-version open positions
     sv = snapshot_verification or {}
-    all_span_days = int(sv.get("span_days", span_cal_days))
-    all_snap_days = int(sv.get("snapshot_days", len(strict_nav)))
+    strict_all_span = (
+        max(0, (date.fromisoformat(_row_date(strict_nav[-1])) - date.fromisoformat(_row_date(strict_nav[0]))).days)
+        if len(strict_nav) >= 2
+        else 0
+    )
+    all_span_days = strict_all_span if strict_halted else int(sv.get("span_days", span_cal_days))
+    all_snap_days = len(strict_nav) if strict_halted else int(sv.get("snapshot_days", len(strict_nav)))
     all_rounds_strict = len(strict_rounds)
 
     if cur_ver:
@@ -316,8 +321,8 @@ def compute_full_ledger_metrics(
     cur_nav_span = 0
     if len(cur_strict_nav) >= 2:
         cur_nav_span = max(0, (date.fromisoformat(_row_date(cur_strict_nav[-1])) - date.fromisoformat(_row_date(cur_strict_nav[0]))).days)
-    cur_span_days = int(sv.get("current_version_span_days", cur_nav_span))
-    cur_snap_days = int(sv.get("current_version_snapshot_days", len(cur_strict_nav)))
+    cur_span_days = cur_nav_span if strict_halted else int(sv.get("current_version_span_days", cur_nav_span))
+    cur_snap_days = len(cur_strict_nav) if strict_halted else int(sv.get("current_version_snapshot_days", len(cur_strict_nav)))
     cur_rounds_count = len(cur_strict_rounds)
 
     all_reached = (

@@ -155,11 +155,13 @@ jobs:
           name: backtest-shards
           path: /tmp/staged_backtest
 
-      - name: 执行父版本 CAS 校验并原子切换 index.json（保留上一代版本目录）
+      - name: 同步最新远端 main 并执行父版本 CAS 校验与原子切换 index.json（保留上一代版本目录）
         env:
           EXPECTED_PARENT: ${{ needs.build.outputs.parent_build_id }}
           NEW_BUILD_ID: ${{ needs.build.outputs.build_id }}
         run: |
+          git fetch origin main
+          git reset --hard origin/main
           python3 - <<'PY'
           import json, os, pathlib, shutil, sys
           repo_bt = pathlib.Path("site/data/backtest")
@@ -171,6 +173,9 @@ jobs:
               print(f"CAS 冲突中止：远端 index.json build_id={cur_id!r} != expected_parent={exp_parent!r}", file=sys.stderr)
               sys.exit(2)
           new_id = os.environ["NEW_BUILD_ID"]
+          if new_id == cur_id:
+              print(f"CAS 冲突中止：新 build_id={new_id!r} 与现有版本冲突", file=sys.stderr)
+              sys.exit(2)
           src_ver = staged_bt / "v" / new_id
           dst_ver = repo_bt / "v" / new_id
           if src_ver.exists():
@@ -198,11 +203,22 @@ jobs:
           print(f"CAS publish succeeded: {exp_parent!r} -> {new_id!r}")
           PY
 
-      - name: 使用共享 git_commit_and_push 原子提交并推送
+      - name: 校验远端最新 parent_build_id 未被并发更新后提交推送
         env:
+          EXPECTED_PARENT: ${{ needs.build.outputs.parent_build_id }}
           TARGET_END_DATE: ${{ needs.build.outputs.end_date }}
           NEW_BUILD_ID: ${{ needs.build.outputs.build_id }}
         run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          subprocess.run(["git", "fetch", "origin", "main"], check=True)
+          out = subprocess.check_output(["git", "show", "origin/main:site/data/backtest/index.json"], text=True)
+          remote_id = json.loads(out).get("build_id", "")
+          exp_parent = os.environ.get("EXPECTED_PARENT", "")
+          if remote_id != exp_parent:
+              print(f"推送前二次 CAS 冲突中止：origin/main build_id={remote_id!r} != {exp_parent!r}", file=sys.stderr)
+              sys.exit(2)
+          PY
           python3 -c "
           import sys
           sys.path.insert(0, 'src')

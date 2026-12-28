@@ -375,7 +375,8 @@ def simulate_position_day_m1(
         if start_h is None or start_h > end_h:
             continue
         oid = str(o.get("order_id") or f"SELL_ORD_{idx + 1}")
-        req_sh = int(o.get("shares") or rem_sellable)
+        raw_sh = o.get("shares")
+        req_sh = int(raw_sh) if raw_sh is not None else rem_sellable
         if req_sh <= 0:
             continue
         active_orders.append(
@@ -414,7 +415,7 @@ def simulate_position_day_m1(
     if pending_sell_rollover and rem_sellable > 0:
         b0 = by_hhmm["0930"]
         op0, hi0, vol0 = float(b0[1]), float(b0[2]), int(b0[5])
-        req_lots = max(1, rem_sellable // 100) if rem_sellable >= 100 else 1
+        req_lots = max(1, (rem_sellable + 99) // 100)
         locked_ld0 = limit_down > 0 and op0 <= limit_down + 1e-6 and hi0 <= limit_down + 1e-6
         if not locked_ld0 and vol0 >= req_lots:
             fills.append(
@@ -454,9 +455,9 @@ def simulate_position_day_m1(
                     rollover_why_next = rollover_why_next or "盘中跌停封死卖不出顺延"
                 continue
 
-            # If rollover failed at 0930, retry at first tradable continuous bar
-            if pending_sell_rollover and rollover_next and rem_sellable > 0:
-                req_lots = max(1, rem_sellable // 100) if rem_sellable >= 100 else 1
+            # If rollover failed at 0930 OR an intraday stop-loss fired while locked at limit-down, retry immediately on unlock!
+            if rollover_next and rem_sellable > 0:
+                req_lots = max(1, (rem_sellable + 99) // 100)
                 if vol >= req_lots:
                     fills.append(
                         {
@@ -467,8 +468,8 @@ def simulate_position_day_m1(
                             "raw_price": op,
                             "exec_price": _clamp_sell(op),
                             "shares": rem_sellable,
-                            "trigger_source": "rollover_sell",
-                            "reason": rollover_reason or "开盘顺延连续竞价卖出",
+                            "trigger_source": "rollover_sell" if pending_sell_rollover else "stop_loss",
+                            "reason": rollover_reason if pending_sell_rollover else (rollover_why_next or "跌停打开后顺延止损卖出"),
                             "path_ambiguous": False,
                             "pricing_basis": "minute_sim",
                         }
@@ -484,7 +485,7 @@ def simulate_position_day_m1(
             hit_tp = take_profit > 0 and hi >= take_profit - 1e-6
 
             if hit_sl:
-                req_lots = max(1, rem_sellable // 100) if rem_sellable >= 100 else 1
+                req_lots = max(1, (rem_sellable + 99) // 100)
                 if vol >= req_lots:
                     is_gap = h == "0931" and op <= stop_loss + 1e-6
                     raw_px = op if op <= stop_loss + 1e-6 else stop_loss
@@ -509,7 +510,7 @@ def simulate_position_day_m1(
                     active_orders = []
                     break
             elif hit_tp:
-                req_lots = max(1, rem_sellable // 100) if rem_sellable >= 100 else 1
+                req_lots = max(1, (rem_sellable + 99) // 100)
                 if vol >= req_lots:
                     raw_px = op if op >= take_profit - 1e-6 else take_profit
                     fills.append(
@@ -542,7 +543,7 @@ def simulate_position_day_m1(
                 if not (ord_obj["start_hhmm"] <= h <= ord_obj["end_hhmm"]):
                     continue
                 sh = min(ord_obj["remaining_shares"], rem_sellable)
-                req_lots = max(1, sh // 100) if sh >= 100 else 1
+                req_lots = max(1, (sh + 99) // 100)
                 if vol_left < req_lots:
                     continue
                 ord_obj["fill_count"] += 1

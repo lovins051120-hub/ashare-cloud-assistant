@@ -535,13 +535,15 @@ def publish_slot_success(
 
     # Write independent trading_calendar.json for browser multi-day catchup gap detection
     if trading_calendar_days:
+        cal_list = list(trading_calendar_days)
         written["trading_calendar"] = _write_json(
             site_data_dir / "trading_calendar.json",
             {
                 "schema_version": SCHEMA_VERSION,
                 "batch_id": eff_batch_id,
                 "updated_at_bj": eff_artifact_gen,
-                "days": list(trading_calendar_days),
+                "trading_days": cal_list,
+                "days": cal_list,
             },
         )
 
@@ -591,6 +593,12 @@ def publish_slot_success(
         eod_out = dict(eod_settlement)
         eod_out["batch_id"] = eff_batch_id
         eod_out["minute_codes"] = minute_written_codes
+        if isinstance(eod_out.get("quotes_by_code"), dict) and minute_written_codes:
+            qbc = {k: (dict(v) if isinstance(v, dict) else v) for k, v in eod_out["quotes_by_code"].items()}
+            for mc in minute_written_codes:
+                if mc in qbc and isinstance(qbc[mc], dict):
+                    qbc[mc]["has_m1"] = True
+            eod_out["quotes_by_code"] = qbc
     hist_doc: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "batch_id": eff_batch_id,

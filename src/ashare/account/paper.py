@@ -718,6 +718,7 @@ def settle_afterhours(
     a_min = calc_min_economic_amount(fees_cfg)
     st_change_date = str((cfg.get("rules") or {}).get("st_limit_change_date") or "2026-07-06")
     default_bench = str((settings.get("benchmark") or {}).get("default") or "000001")
+    rule_ver = str(compute_strategy_rule_version(settings, cfg)["strategy_rule_version"])
 
     _ensure_account_risk_fields(state)
     for pos in state.get("positions") or []:
@@ -749,13 +750,12 @@ def settle_afterhours(
     trades_today.extend(div_rows)
 
     pending_orders = list(state.get("pending_orders") or [])
-    pending_sell_by_code = {
-        str(o["code"]): o
-        for o in pending_orders
-        if str(o.get("side", "")).upper() == "SELL"
-    }
+    pending_sells_by_code: dict[str, list[dict[str, Any]]] = {}
+    for o in pending_orders:
+        if str(o.get("side", "")).upper() == "SELL":
+            pending_sells_by_code.setdefault(str(o["code"]), []).append(o)
 
-    # 1. Settle ALL SELLs strictly BEFORE BUYs
+    # 1. Settle ALL SELLs strictly BEFORE BUYs (supports full-day m1_bars & multiple order_id sells per stock)
     remaining_positions: list[dict[str, Any]] = []
     suspended_codes: list[str] = []
     eod_high_close_by_code: dict[str, tuple[float, float]] = {}
@@ -764,6 +764,8 @@ def settle_afterhours(
         code = str(pos["code"])
         shares = int(pos["shares"])
         sellable = int(pos.get("sellable_shares", 0))
+        pos_round_id = str(pos.get("round_id") or f"R:{pos.get('buy_date', target_trade_date)}:{code}")
+        pos["round_id"] = pos_round_id
         bar = daily_bars_by_code.get(code)
 
         # Explicit suspension detection: missing bar or zero volume/amount -> keep at last_close, never Fatal.
@@ -794,21 +796,65 @@ def settle_afterhours(
 
         stop_loss = float(pos.get("stop_loss") or 0.0)
         take_profit = float(pos.get("take_profit") or 0.0)
-        sell_order = pending_sell_by_code.get(code)
+        sell_orders_for_code = list(pending_sells_by_code.get(code) or [])
+        m1_bars = bar.get("m1_bars")
 
-        raw_sell_price: float | None = None
-        trigger_source = ""
-        sell_reason = ""
-
-        if sellable > 0:
+        sell_fills: list[dict[str, Any]] = []
+        if sellable > 0 and is_m1_day_complete(m1_bars):
+            sim = simulate_position_day_m1(
+                m1_bars,
+                sellable_shares=sellable,
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                trailing_stage=str(pos.get("trailing_stage") or "initial"),
+                pending_sell_rollover=bool(pos.get("pending_sell_rollover")),
+                rollover_reason=str(pos.get("rollover_reason") or ""),
+                sell_orders=sell_orders_for_code,
+                limit_down=limit_down,
+                limit_up=limit_up,
+                slip=slip,
+            )
+            for f in sim["fills"]:
+                sell_fills.append(
+                    {
+                        "order_id": str(f["order_id"]),
+                        "fill_index": int(f.get("fill_index", 1)),
+                        "shares": int(f["shares"]),
+                        "raw_price": float(f["raw_price"]),
+                        "exec_price": float(f["exec_price"]),
+                        "exec_time_bj": f"{target_trade_date} {f['exec_time_bj']}",
+                        "trigger_source": str(f["trigger_source"]),
+                        "reason": str(f["reason"]),
+                        "pricing_basis": str(f.get("pricing_basis") or "minute_sim"),
+                        "path_ambiguous": bool(f.get("path_ambiguous", False)),
+                    }
+                )
+            rem_after_m1 = int(sim["remaining_sellable_shares"])
+            if sim["pending_sell_rollover_next"]:
+                pos["pending_sell_rollover"] = True
+                pos["rollover_reason"] = str(sim["rollover_reason_next"] or pos.get("rollover_reason") or "盘中跌停顺延")
+            elif rem_after_m1 > 0 and ma10_exit_enabled and float(bar.get("ma10") or 0.0) > 0 and close_p < float(bar["ma10"]):
+                ma10_v = float(bar["ma10"])
+                pos["pending_sell_rollover"] = True
+                pos["rollover_reason"] = (
+                    f"收盘{close_p:.2f}跌破10日线{ma10_v:.2f}，封跌停顺延"
+                    if closed_limit_down
+                    else f"收盘{close_p:.2f}跌破10日线{ma10_v:.2f}，次日开盘集合竞价卖出"
+                )
+            elif rem_after_m1 == 0:
+                pos["pending_sell_rollover"] = False
+                pos["rollover_reason"] = ""
+        elif sellable > 0:
+            raw_sell_price: float | None = None
+            trigger_source = ""
+            sell_reason = ""
             if one_word_limit_down:
-                # Cannot sell during all-day sealed limit-down -> persist rollover for next trading day
                 hit_ma10_ld = ma10_exit_enabled and float(bar.get("ma10") or 0.0) > 0 and close_p < float(bar["ma10"])
-                if pos.get("pending_sell_rollover") or sell_order is not None or (stop_loss > 0 and open_p <= stop_loss) or hit_ma10_ld:
+                if pos.get("pending_sell_rollover") or sell_orders_for_code or (stop_loss > 0 and open_p <= stop_loss) or hit_ma10_ld:
                     pos["pending_sell_rollover"] = True
                     if not pos.get("rollover_reason"):
-                        if sell_order:
-                            pos["rollover_reason"] = str(sell_order["reason"])
+                        if sell_orders_for_code:
+                            pos["rollover_reason"] = str(sell_orders_for_code[0].get("reason") or "卖单因一字跌停顺延")
                         elif stop_loss > 0 and open_p <= stop_loss:
                             pos["rollover_reason"] = f"一字跌停卖不出(止损{stop_loss:.2f})顺延"
                         else:
@@ -826,7 +872,6 @@ def settle_afterhours(
                 trigger_source = "take_profit"
                 sell_reason = f"高开越过止盈({open_p:.2f}>=止盈{take_profit:.2f})开盘止盈"
             elif stop_loss > 0 and low_p <= stop_loss:
-                # Conservative rule: if both stop_loss and take_profit touched intraday, stop_loss triggers first.
                 raw_sell_price = stop_loss
                 trigger_source, base_reason = classify_stop_exit(str(pos.get("trailing_stage") or "initial"), is_gap_open=False)
                 sell_reason = f"{base_reason}(最低{low_p:.2f}<=触发线{stop_loss:.2f})"
@@ -834,15 +879,41 @@ def settle_afterhours(
                 raw_sell_price = take_profit
                 trigger_source = "take_profit"
                 sell_reason = f"盘中最高{high_p:.2f}触及止盈价{take_profit:.2f}"
-            elif sell_order is not None:
+            elif sell_orders_for_code:
                 if closed_limit_down:
-                    # Persist rollover in position so clearing pending_orders never loses the sell intent
                     pos["pending_sell_rollover"] = True
-                    pos["rollover_reason"] = str(sell_order.get("reason") or "14:30卖出挂单因收盘封死跌停顺延")
+                    pos["rollover_reason"] = str(sell_orders_for_code[0].get("reason") or "14:30卖出挂单因收盘封死跌停顺延")
                 else:
-                    raw_sell_price = float(sell_order["ref_price"])
-                    trigger_source = "close_decision"
-                    sell_reason = str(sell_order.get("reason") or "14:30尾盘信号卖出")
+                    rem_s = sellable
+                    for s_idx, so in enumerate(sell_orders_for_code, 1):
+                        if rem_s <= 0:
+                            break
+                        raw_sh_v = so.get("shares")
+                        req_sh = int(raw_sh_v) if raw_sh_v is not None else rem_s
+                        if req_sh <= 0:
+                            continue
+                        exec_sh = min(req_sh, rem_s)
+                        raw_px = float(so["ref_price"])
+                        px = round_half_up(raw_px * (1.0 - slip), 2)
+                        if limit_down > 0:
+                            px = max(px, limit_down)
+                        if limit_up > 0:
+                            px = min(px, limit_up)
+                        sell_fills.append(
+                            {
+                                "order_id": str(so.get("order_id") or f"{target_trade_date}:SELL:{code}:O{s_idx:02d}"),
+                                "fill_index": s_idx,
+                                "shares": exec_sh,
+                                "raw_price": raw_px,
+                                "exec_price": px,
+                                "exec_time_bj": f"{target_trade_date} 14:32:00",
+                                "trigger_source": str(so.get("source_slot") or "close_decision"),
+                                "reason": str(so.get("reason") or "14:30尾盘信号卖出"),
+                                "pricing_basis": "daily_approx",
+                                "path_ambiguous": False,
+                            }
+                        )
+                        rem_s -= exec_sh
             elif ma10_exit_enabled and float(bar.get("ma10") or 0.0) > 0 and close_p < float(bar["ma10"]):
                 ma10_v = float(bar["ma10"])
                 pos["pending_sell_rollover"] = True
@@ -852,47 +923,88 @@ def settle_afterhours(
                     else f"收盘{close_p:.2f}跌破10日线{ma10_v:.2f}，次日开盘集合竞价卖出"
                 )
 
-        if raw_sell_price is not None:
-            slipped = round_half_up(raw_sell_price * (1.0 - slip), 2)
-            exec_price = slipped
-            if limit_down > 0:
-                exec_price = max(exec_price, limit_down)
-            if limit_up > 0:
-                exec_price = min(exec_price, limit_up)
-            gross = round_half_up(sellable * exec_price, 2)
-            fees = calc_sell_fee(gross, fees_cfg)
-            net_amount = round_half_up(gross - fees["total"], 2)
-            slippage_cost = round_half_up(abs(raw_sell_price - exec_price) * sellable, 2)
-            realized_pnl = round_half_up(net_amount - float(pos["avg_cost"]) * sellable, 2)
+            if raw_sell_price is not None:
+                slipped = round_half_up(raw_sell_price * (1.0 - slip), 2)
+                exec_price = slipped
+                if limit_down > 0:
+                    exec_price = max(exec_price, limit_down)
+                if limit_up > 0:
+                    exec_price = min(exec_price, limit_up)
+                sell_fills.append(
+                    {
+                        "order_id": f"SYS_{trigger_source.upper()}",
+                        "fill_index": 1,
+                        "shares": sellable,
+                        "raw_price": raw_sell_price,
+                        "exec_price": exec_price,
+                        "exec_time_bj": f"{target_trade_date} 09:25:00" if trigger_source == "rollover_sell" else f"{target_trade_date} 14:55:00",
+                        "trigger_source": trigger_source,
+                        "reason": sell_reason,
+                        "pricing_basis": "daily_approx",
+                        "path_ambiguous": bool(stop_loss > 0 and take_profit > 0 and low_p <= stop_loss and high_p >= take_profit),
+                    }
+                )
 
-            state["cash"] = round_half_up(float(state["cash"]) + net_amount, 2)
-            trades_today.append(
-                {
-                    "trade_id": f"{target_trade_date}:SELL:{code}",
-                    "trade_date": target_trade_date,
-                    "side": "SELL",
-                    "code": code,
-                    "name": str(pos.get("name") or code),
-                    "shares": sellable,
-                    "exec_price": exec_price,
-                    "gross_amount": gross,
-                    "commission": fees["commission"],
-                    "transfer_fee": fees["transfer_fee"],
-                    "stamp_duty": fees["stamp_duty"],
-                    "slippage_cost": slippage_cost,
-                    "net_amount": net_amount,
-                    "realized_pnl": realized_pnl,
-                    "trigger_source": trigger_source,
-                    "reason": sell_reason,
-                }
-            )
-            leftover = shares - sellable
+        if sell_fills:
+            sold_total = 0
+            multi_fills = len(sell_fills) > 1
+            for f_i, sf in enumerate(sell_fills, 1):
+                f_sh = int(sf["shares"])
+                if f_sh <= 0:
+                    continue
+                exec_price = float(sf["exec_price"])
+                raw_px = float(sf["raw_price"])
+                gross = round_half_up(f_sh * exec_price, 2)
+                fees = calc_sell_fee(gross, fees_cfg)
+                net_amount = round_half_up(gross - fees["total"], 2)
+                slippage_cost = round_half_up(abs(raw_px - exec_price) * f_sh, 2)
+                realized_pnl = round_half_up(net_amount - float(pos["avg_cost"]) * f_sh, 2)
+                state["cash"] = round_half_up(float(state["cash"]) + net_amount, 2)
+                tid = (
+                    f"{target_trade_date}:SELL:{code}:{sf['order_id']}:{f_i}"
+                    if multi_fills
+                    else f"{target_trade_date}:SELL:{code}"
+                )
+                trades_today.append(
+                    {
+                        "trade_id": tid,
+                        "order_id": str(sf["order_id"]),
+                        "round_id": pos_round_id,
+                        "trade_date": target_trade_date,
+                        "exec_time_bj": str(sf["exec_time_bj"]),
+                        "known_at_bj": f"{target_trade_date} 20:30:00",
+                        "side": "SELL",
+                        "code": code,
+                        "name": str(pos.get("name") or code),
+                        "shares": f_sh,
+                        "exec_price": exec_price,
+                        "gross_amount": gross,
+                        "commission": fees["commission"],
+                        "transfer_fee": fees["transfer_fee"],
+                        "stamp_duty": fees["stamp_duty"],
+                        "fee_total": fees["total"],
+                        "slippage_cost": slippage_cost,
+                        "net_amount": net_amount,
+                        "realized_pnl": realized_pnl,
+                        "order_status": "FILLED",
+                        "pricing_basis": str(sf["pricing_basis"]),
+                        "path_ambiguous": bool(sf["path_ambiguous"]),
+                        "strategy_rule_version": rule_ver,
+                        "trigger_source": str(sf["trigger_source"]),
+                        "reason": str(sf["reason"]),
+                        "legacy_status": "current",
+                    }
+                )
+                sold_total += f_sh
+            leftover = shares - sold_total
             if leftover > 0:
                 pos["shares"] = leftover
-                pos["sellable_shares"] = 0
-                pos["pending_sell_rollover"] = False
-                pos["rollover_reason"] = ""
+                pos["sellable_shares"] = max(0, sellable - sold_total)
+                if pos["sellable_shares"] == 0:
+                    pos["pending_sell_rollover"] = False
+                    pos["rollover_reason"] = ""
                 pos["last_close"] = round_half_up(close_p, 2)
+                eod_high_close_by_code[code] = (high_p, close_p)
                 remaining_positions.append(pos)
         else:
             pos["last_close"] = round_half_up(close_p, 2)
@@ -937,25 +1049,65 @@ def settle_afterhours(
         max_buy_price = float(order.get("max_buy_price") or 0.0)
         order_ma5 = float(order.get("ma5") or 0.0)
 
-        sealed_limit_up = limit_up > 0 and (code in zt_set) and (
-            float(bar.get("low") or close_p) >= limit_up - 1e-6 or float(order["ref_price"]) >= limit_up - 1e-6
-        )
-        if sealed_limit_up:
-            voided_orders.append({"order_id": order.get("order_id"), "code": code, "order_status": "LIMIT_UP_LOCKED", "reason": "一字涨停或已封死涨停买不进"})
-            continue
-
-        raw_buy_price = float(order["ref_price"])
-        slipped = round_half_up(raw_buy_price * (1.0 + slip), 2)
-        exec_price = slipped
-        if limit_up > 0:
-            exec_price = min(exec_price, limit_up)
-        if limit_down > 0:
-            exec_price = max(exec_price, limit_down)
-        if max_buy_price > 0 and exec_price > max_buy_price + 1e-6:
-            voided_orders.append(
-                {"order_id": order.get("order_id"), "code": code, "reason": f"含滑点买价{exec_price:.2f}超过追高上限{max_buy_price:.2f}"}
+        order_slot = str(order.get("source_slot") or "close_decision")
+        ord_id = str(order.get("order_id") or f"{target_trade_date}:BUY:{code}:O01")
+        m1_bars = bar.get("m1_bars")
+        buy_pricing_basis = "daily_approx"
+        buy_exec_time_bj = f"{target_trade_date} {'13:01:00' if order_slot == 'midday' else '14:32:00'}"
+        if is_m1_day_complete(m1_bars):
+            eff_start = str(
+                order.get("effective_start_ts")
+                or ("13:00:00" if order_slot == "midday" else "14:32:00")
             )
-            continue
+            eff_end = str(
+                order.get("exec_end_ts")
+                or ("13:15:00" if order_slot == "midday" else "14:56:00")
+            )
+            fill_res = resolve_order_fill_from_m1(
+                m1_bars,
+                side="BUY",
+                effective_start_ts=eff_start,
+                exec_end_ts=eff_end,
+                order_shares=int(order.get("shares") or 0),
+                max_buy_price=max_buy_price,
+                limit_down=limit_down,
+                limit_up=limit_up,
+                slip=slip,
+            )
+            if fill_res["order_status"] != "FILLED":
+                voided_orders.append(
+                    {
+                        "order_id": ord_id,
+                        "code": code,
+                        "order_status": fill_res["order_status"],
+                        "reason": fill_res["reason"],
+                    }
+                )
+                continue
+            raw_buy_price = float(fill_res["raw_price"])
+            exec_price = float(fill_res["exec_price"])
+            buy_exec_time_bj = f"{target_trade_date} {fill_res['exec_time_bj']}"
+            buy_pricing_basis = str(fill_res["pricing_basis"])
+        else:
+            sealed_limit_up = limit_up > 0 and (code in zt_set) and (
+                float(bar.get("low") or close_p) >= limit_up - 1e-6 or float(order["ref_price"]) >= limit_up - 1e-6
+            )
+            if sealed_limit_up:
+                voided_orders.append({"order_id": ord_id, "code": code, "order_status": "LIMIT_UP_LOCKED", "reason": "一字涨停或已封死涨停买不进"})
+                continue
+
+            raw_buy_price = float(order["ref_price"])
+            slipped = round_half_up(raw_buy_price * (1.0 + slip), 2)
+            exec_price = slipped
+            if limit_up > 0:
+                exec_price = min(exec_price, limit_up)
+            if limit_down > 0:
+                exec_price = max(exec_price, limit_down)
+            if max_buy_price > 0 and exec_price > max_buy_price + 1e-6:
+                voided_orders.append(
+                    {"order_id": ord_id, "code": code, "reason": f"含滑点买价{exec_price:.2f}超过追高上限{max_buy_price:.2f}"}
+                )
+                continue
 
         shares = int(order["shares"])
         # Auto step down by 100 shares if slight cash shortfall occurs
@@ -998,12 +1150,15 @@ def settle_afterhours(
             current_stage="initial",
             strategy_cfg=strategy_cfg,
         )
+        buy_round_id = f"R:{target_trade_date}:{code}:{ord_id}"
         state["positions"].append(
             {
                 "code": code,
                 "name": str(order.get("name") or code),
                 "board_code": str(order.get("board_code") or ""),
                 "board_name": str(order.get("board_name") or ""),
+                "round_id": buy_round_id,
+                "strategy_rule_version": rule_ver,
                 "shares": shares,
                 "sellable_shares": 0,  # Strictly T+1 locked on buy date
                 "avg_cost": avg_cost,
@@ -1021,7 +1176,11 @@ def settle_afterhours(
         trades_today.append(
             {
                 "trade_id": f"{target_trade_date}:BUY:{code}",
+                "order_id": ord_id,
+                "round_id": buy_round_id,
                 "trade_date": target_trade_date,
+                "exec_time_bj": buy_exec_time_bj,
+                "known_at_bj": f"{target_trade_date} 20:30:00",
                 "side": "BUY",
                 "code": code,
                 "name": str(order.get("name") or code),
@@ -1031,11 +1190,17 @@ def settle_afterhours(
                 "commission": fees["commission"],
                 "transfer_fee": fees["transfer_fee"],
                 "stamp_duty": 0.0,
+                "fee_total": fees["total"],
                 "slippage_cost": slippage_cost,
                 "net_amount": net_amount,
                 "realized_pnl": 0.0,
-                "trigger_source": "close_decision",
+                "order_status": "FILLED",
+                "pricing_basis": buy_pricing_basis,
+                "path_ambiguous": False,
+                "strategy_rule_version": rule_ver,
+                "trigger_source": order_slot,
                 "reason": str(order.get("reason") or "14:30尾盘信号买入"),
+                "legacy_status": "current",
             }
         )
 
@@ -1142,20 +1307,30 @@ def settle_afterhours(
     state["last_slot"] = "afterhours"
     state["last_run_id"] = f"{target_trade_date}:afterhours"
 
+    exp_pct = round((float(metrics["market_value"]) / float(metrics["total_equity"])) * 100.0, 2) if float(metrics["total_equity"]) > 0 else 0.0
+    cycle_dd_pct = round(metrics["drawdown_pct"] * 100.0, 2)
+    global_dd_pct = round(float(state.get("global_drawdown_pct", metrics["drawdown_pct"])) * 100.0, 2)
     nav_row = {
         "trade_date": target_trade_date,
         "cash": metrics["cash"],
+        "ledger_cash": metrics["cash"],
+        "frozen_cash": 0.0,
+        "available_cash": metrics["cash"],
         "market_value": metrics["market_value"],
+        "exposure_pct": exp_pct,
         "total_equity": metrics["total_equity"],
         "total_units": round(float(state["total_shares_units"]), 4),
         "unit_nav": round(metrics["unit_nav"], 4),
         "peak_unit_nav": round(metrics["peak_unit_nav"], 4),
-        "drawdown_pct": round(metrics["drawdown_pct"] * 100.0, 2),
+        "drawdown_pct": cycle_dd_pct,
+        "cycle_drawdown_pct": cycle_dd_pct,
+        "global_drawdown_pct": global_dd_pct,
         "benchmark_code": default_bench,
         "benchmark_nav": round(benchmark_nav, 4),
         "excess_return_pct": excess_return_pct,
         "positions_count": len(state["positions"]),
         "buy_paused": state["buy_paused"],
+        "strategy_rule_version": rule_ver,
     }
 
     if account_dir is not None:
@@ -1835,7 +2010,13 @@ def select_public_track_orders(
 
     def _order_still_active_and_frozen(o: Mapping[str, Any]) -> bool:
         """Knowledge-time blindness guard: unconfirmed earlier orders stay frozen until known_at_bj <= cutoff."""
-        known_at = str(o.get("known_at_bj") or "").strip()[:8]
+        raw_known = str(o.get("known_at_bj") or "").strip()
+        if " " in raw_known:
+            known_at = raw_known.split()[-1][:8]
+        elif "T" in raw_known:
+            known_at = raw_known.split("T")[-1][:8]
+        else:
+            known_at = raw_known[:8]
         if known_at and known_at <= midday_known_cutoff:
             known_st = str(o.get("known_status") or o.get("actual_outcome_hidden") or "").upper().strip()
             if known_st and known_st not in ("PENDING", "PENDING_UNCONFIRMED", "FILLED"):
@@ -2346,7 +2527,7 @@ def settle_public_verification_track(
         max_buy_price = float(order.get("max_buy_price") or 0.0)
         m1_bars = bar.get("m1_bars")
 
-        if m1_bars:
+        if is_m1_day_complete(m1_bars):
             eff_start = str(
                 order.get("effective_start_ts")
                 or ("13:00:00" if order_slot == "midday" else "14:32:00")

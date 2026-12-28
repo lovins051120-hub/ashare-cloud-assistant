@@ -562,6 +562,7 @@ async function runMultiDayCatchup() {
   try {
     const calDoc = await fetchJson("./data/trading_calendar.json");
     if (Array.isArray(calDoc?.trading_days)) tradingCalendar = calDoc.trading_days;
+    else if (Array.isArray(calDoc?.days)) tradingCalendar = calDoc.days;
     else if (Array.isArray(calDoc)) tradingCalendar = calDoc;
   } catch {
     tradingCalendar = null;
@@ -585,9 +586,10 @@ async function runMultiDayCatchup() {
           ...(state.account.positions || []).map(p => p.code),
           ...(state.account.pendingOrders || []).filter(o => o.tradeDate <= d).map(o => o.code),
         ]);
+        const minuteSet = new Set(Array.isArray(eod.minute_codes) ? eod.minute_codes.map(String) : []);
         for (const code of neededCodes) {
           const q = eod.quotes_by_code[code];
-          if (!q || q.m1_bars || !q.has_m1) continue;
+          if (!q || q.m1_bars || (!q.has_m1 && !minuteSet.has(code))) continue;
           try {
             const bq = eod.batch_id ? `?b=${encodeURIComponent(eod.batch_id)}` : "";
             const mDoc = await fetchJson(`./data/minute/${d}/${code}.json${bq}`);

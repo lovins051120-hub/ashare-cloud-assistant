@@ -730,8 +730,9 @@ class HttpBacktestDataLoader:
                     f"拉取未复权日线存在缺失 ({len(failed_codes)}/{len(all_codes)}): {failed_codes[:8]}，按红线中止"
                 )
 
-            # 3.5 Fetch market-wide CNINFO 3-flag risk-warning announcements (degrades cleanly to RISK_UNKNOWN on currently-ST stocks if unreachable)
+            # 3.5 Fetch market-wide CNINFO 3-flag risk-warning announcements (degrades fail-closed to RISK_UNKNOWN on outage)
             cninfo_events_by_code: dict[str, list[dict[str, Any]]] = {}
+            cninfo_available = True
             if fetch_cninfo_events:
                 try:
                     cninfo_cache = self.cache_dir / f"cninfo_risk_events_{start_date}_{end_date}.json"
@@ -742,8 +743,9 @@ class HttpBacktestDataLoader:
                         cal=cal,
                         cache_path=cninfo_cache,
                     )
-                except Exception:  # noqa: BLE001 - non-fatal; resolve_daily_risk_states marks unknown instead of backfilling 5% ST!
+                except Exception:  # noqa: BLE001 - fail-closed: resolve_daily_risk_states marks buy_risk=UNKNOWN on outage!
                     cninfo_events_by_code = {}
+                    cninfo_available = False
 
             # 4. Reconstruct canonical raw_bars, 3-flag decoupled risk states, exact multiplicative hfq_bars (Main Board), dividends & stock_names
             raw_bars: dict[str, dict[str, dict[str, Any]]] = {}
@@ -775,6 +777,7 @@ class HttpBacktestDataLoader:
                         current_name=name,
                         delist_date=delist_d,
                         daily_bars=rmap,
+                        cninfo_available=cninfo_available,
                     )
                     for rd, bar_d in rmap.items():
                         rs = risk_states.get(rd)

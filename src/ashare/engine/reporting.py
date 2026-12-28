@@ -30,16 +30,22 @@ def assert_no_ai_cliches(text: str) -> None:
 
 
 def _validate_snapshot_doc(data: Any, expected_date: str) -> tuple[bool, str]:
-    """Validate snapshot JSON integrity (status != error, target_trade_date == dir date, non-empty data_time).
+    """Validate snapshot JSON integrity (status=='ok', target_trade_date==dir date, data_time matches expected_date).
 
     Deliberate flat days (status=='ok' with empty candidates/buy_signals) are strictly valid!
+    Error/partial/incomplete/date-mismatched snapshots are strictly rejected.
     """
     if not isinstance(data, dict) or not data:
         return False, ""
     meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
-    status = str(data.get("status") or meta.get("status") or "").strip().lower()
-    if status == "error":
-        return False, ""
+    raw_status = str(data.get("status") or meta.get("status") or "").strip().lower()
+    if raw_status:
+        if raw_status != "ok":
+            return False, ""
+    else:
+        # Legacy snapshot without explicit status: must carry real slot metadata (sentiment or market_regime or market_summary)
+        if not any(isinstance(data.get(k), dict) for k in ("sentiment", "market_regime", "market_summary")):
+            return False, ""
     td = str(data.get("target_trade_date") or meta.get("target_trade_date") or "").strip()[:10]
     if td != expected_date:
         return False, ""
@@ -50,7 +56,7 @@ def _validate_snapshot_doc(data: Any, expected_date: str) -> tuple[bool, str]:
         or meta.get("run_time_bj")
         or ""
     ).strip()
-    if not data_time:
+    if not data_time or data_time[:10] != expected_date:
         return False, ""
     ver = str(data.get("strategy_rule_version") or meta.get("strategy_rule_version") or "").strip()
     return True, ver

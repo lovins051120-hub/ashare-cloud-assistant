@@ -101,11 +101,16 @@ def parse_cninfo_announcement_to_events(
     ad = str(ann_date or "").strip()[:10]
     if not c6 or not t or not ad:
         return []
-    if _HINT_NOISE_RE.search(t) and "继续实施" not in t and "暨复牌" not in t and "撤销" not in t:
-        return []
-    # Skip pure pre-warning / application-without-approval hints
-    if ("可能被实施" in t or "风险提示" in t) and ("暨复牌" not in t) and ("继续实施" not in t) and ("撤销" not in t):
-        return []
+    # Strictly block speculative / hint / progress / inquiry / review announcements from EVER emitting REVOKE!
+    is_binding_resumption = ("暨复牌" in t) or ("暨摘帽" in t) or ("股票简称变更" in t)
+    is_speculative_noise = bool(_HINT_NOISE_RE.search(t)) or ("可能被实施" in t) or ("可能被撤销" in t) or ("风险提示" in t) or ("拟申请撤销" in t) or ("申请撤销" in t)
+    if is_speculative_noise:
+        # Binding continuation/implementation with resumption (e.g. '继续实施其他风险警示暨复牌') may still proceed;
+        # speculative hints/progress/inquiry/review titles MUST NEVER emit REVOKE!
+        if not is_binding_resumption:
+            return []
+        if "提示性" in t or "进展" in t or "问询" in t or "核查" in t or "可能被撤销" in t:
+            return []
     if "申请撤销" in t and ("同意" not in t and "核准" not in t and "暨复牌" not in t):
         return []
 
@@ -290,30 +295,60 @@ def _detect_confirmed_5pct_st_dates(
     daily_bars: Mapping[str, Mapping[str, Any]],
     *,
     st_change_date: str = "2026-07-06",
+    causal_only: bool = False,
 ) -> set[str]:
+    """Identify pre-2026-07-06 dates proven to have ±5% ST limit without leaking future hits or crossing proven ±10% normal gaps."""
     if not is_main_board_stock(code):
         return set()
-    five_pct_dates: list[str] = []
-    for d in sorted(daily_bars.keys()):
-        if d >= st_change_date:
-            continue
+    sorted_dts = sorted(d for d in daily_bars.keys() if d < st_change_date)
+    if not sorted_dts:
+        return set()
+
+    # Split timeline into contiguous segments broken by any proven >5.5% move (which proves ±10% normal status!)
+    confirmed: set[str] = set()
+    seg_hits: list[str] = []
+    seg_days: list[str] = []
+
+    def _flush_segment() -> None:
+        if len(seg_hits) < 3:
+            return
+        if causal_only:
+            # Point-in-time causal: only mark dates >= 3rd confirmed ±5% hit inside this segment (ZERO backward lookahead!)
+            start_d = seg_hits[2]
+            end_d = seg_hits[-1]
+        else:
+            start_d = seg_hits[0]
+            end_d = seg_hits[-1]
+        for sd in seg_days:
+            if start_d <= sd <= end_d:
+                confirmed.add(sd)
+
+    for d in sorted_dts:
         b = daily_bars[d]
         if int(b.get("tradestatus", 1)) != 1:
+            seg_days.append(d)
             continue
         pc = _safe_float(b.get("preclose"))
         cl = _safe_float(b.get("close"))
         hi = _safe_float(b.get("high"))
         lo = _safe_float(b.get("low"))
         if pc <= 0 or cl <= 0:
+            seg_days.append(d)
             continue
+        max_move = max(abs(hi - pc), abs(lo - pc), abs(cl - pc)) / pc
+        if max_move > 0.055:
+            # Proven ±10% standard limit day -> breaks any prior ±5% ST segment!
+            _flush_segment()
+            seg_hits = []
+            seg_days = []
+            continue
+        seg_days.append(d)
         up5 = round_half_up(pc * 1.05, 2)
         dn5 = round_half_up(pc * 0.95, 2)
         if (abs(cl - up5) <= 0.01 and abs(hi - up5) <= 0.01) or (abs(cl - dn5) <= 0.01 and abs(lo - dn5) <= 0.01):
-            five_pct_dates.append(d)
-    if len(five_pct_dates) < 3:
-        return set()
-    lo_d, hi_d = five_pct_dates[0], five_pct_dates[-1]
-    return {d for d in daily_bars if lo_d <= d <= hi_d and d < st_change_date}
+            seg_hits.append(d)
+    _flush_segment()
+    return confirmed
 
 
 def resolve_daily_risk_states(
@@ -327,6 +362,7 @@ def resolve_daily_risk_states(
     daily_bars: Mapping[str, Mapping[str, Any]] | None = None,
     st_change_date: str = "2026-07-06",
     view_mode: str = "revised",
+    cninfo_available: bool = True,
 ) -> dict[str, dict[str, int]]:
     """Resolve daily 3-flag risk warnings & decoupled (buy_risk_flag, price_limit_flag, bar_flags_mask).
 
@@ -387,52 +423,71 @@ def resolve_daily_risk_states(
             if str(ev.get("action") or "").upper() == "REVOKE":
                 cur_flags[fl] = FLAG_ON
 
-        # If stock is currently ST/delisted with ZERO events explaining its start, mark UNKNOWN honestly (NOT blind 13-month ON!)
+        # If CNINFO risk-warning feed was unavailable (outage), fail-closed to FLAG_UNKNOWN instead of BUY_RISK_NORMAL!
         upper_name = str(current_name or "").upper()
         cur_has_star_st = "*ST" in upper_name
         cur_has_st = ("ST" in upper_name) and (not cur_has_star_st)
         cur_has_delist = ("退" in str(current_name or "")) or bool(delist_date)
-        if not active_events:
+        if not cninfo_available:
+            for fl in ALL_RISK_FLAGS:
+                if cur_flags[fl] == FLAG_OFF:
+                    cur_flags[fl] = FLAG_UNKNOWN
+        elif not active_events:
             if cur_has_star_st:
                 cur_flags["delist_risk_warning"] = FLAG_UNKNOWN
             if cur_has_st:
                 cur_flags["other_risk_warning"] = FLAG_UNKNOWN
             if cur_has_delist:
                 cur_flags["delisting_period"] = FLAG_UNKNOWN
+        else:
+            # Even when some events exist, if a stock's current name is STILL *ST/ST/退 yet that flag has zero events explaining it, mark UNKNOWN!
+            seen_flags = {str(ev.get("flag") or "") for ev in active_events}
+            if cur_has_star_st and "delist_risk_warning" not in seen_flags:
+                cur_flags["delist_risk_warning"] = FLAG_UNKNOWN
+            if cur_has_st and "other_risk_warning" not in seen_flags:
+                cur_flags["other_risk_warning"] = FLAG_UNKNOWN
+            if cur_has_delist and "delisting_period" not in seen_flags:
+                cur_flags["delisting_period"] = FLAG_UNKNOWN
 
-    # Apply pre-window events (effective_date < first_day)
-    in_window_events: list[dict[str, Any]] = []
+    # Apply pre-window events & index in-window events cleanly by activation date
+    # In `as_reported` mode, a delayed event (first_seen_at > effective_date) activates on max(effective_date, first_seen_at) rather than being silently dropped!
+    in_window_events: list[tuple[str, dict[str, Any]]] = []
     for ev in active_events:
         fl = str(ev.get("flag") or "")
         eff_d = str(ev.get("effective_date") or "")
+        fseen = str(ev.get("first_seen_at") or "")
         act = str(ev.get("action") or "").upper()
         if fl not in cur_flags or not eff_d:
             continue
-        if eff_d < first_day:
+        act_date = max(eff_d, fseen) if (view_mode == "as_reported" and fseen) else eff_d
+        if act_date < first_day:
             if act == "IMPLEMENT":
                 cur_flags[fl] = FLAG_ON
             elif act == "REVOKE":
                 cur_flags[fl] = FLAG_OFF
         else:
-            in_window_events.append(ev)
+            in_window_events.append((act_date, ev))
 
-    confirmed_5pct_dates = _detect_confirmed_5pct_st_dates(c6, bars_map, st_change_date=st_change_date)
+    confirmed_5pct_dates = _detect_confirmed_5pct_st_dates(
+        c6,
+        bars_map,
+        st_change_date=st_change_date,
+        causal_only=(view_mode == "as_reported"),
+    )
 
-    # Pre-index in-window events by effective_date
+    # Pre-index in-window events by activation date (sorted deterministically)
+    in_window_events.sort(key=lambda pair: (pair[0], str(pair[1].get("effective_date") or ""), str(pair[1].get("action") or "")))
     evs_by_date: dict[str, list[dict[str, Any]]] = {}
-    for ev in in_window_events:
-        evs_by_date.setdefault(str(ev["effective_date"]), []).append(ev)
+    for act_d, ev in in_window_events:
+        # Snap to first trading day >= act_d so weekend/holiday announcements activate on next open trading day!
+        target_td = next((d for d in sorted_days if d >= act_d), "")
+        if target_td:
+            evs_by_date.setdefault(target_td, []).append(ev)
 
-    # Also handle post-hoc as_reported cutoff: only apply events with first_seen_at <= td!
     out: dict[str, dict[str, int]] = {}
-    # Track pending delayed-visibility events in as_reported mode
     state_flags = dict(cur_flags)
     for td in sorted_days:
         for ev in evs_by_date.get(td, ()):
-            if view_mode == "as_reported":
-                fseen = str(ev.get("first_seen_at") or "")
-                if fseen and fseen > td:
-                    continue
             fl = str(ev.get("flag") or "")
             act = str(ev.get("action") or "").upper()
             if act == "IMPLEMENT":
@@ -583,11 +638,13 @@ def validate_dataset_coverage_and_integrity(
                     f"{td}: {label}有效交易覆盖率过低 ({st['trading']}/{exp_n}={trade_ratio*100:.1f}% < {min_trading_ratio*100:.0f}%)，疑似盘中未收盘或全量停牌污染"
                 )
 
-        # 3. Verify every required holding / carry_over stock has an explicit bar on td
+        # 3. Verify every required holding / carry_over stock has an explicit bar on td (NEVER skip absent codes!)
         for hc in sorted(req_holdings):
             f_bar = first_bar_by_code.get(hc, "")
             dl = str(delist_map.get(hc) or "")
-            if f_bar and td >= f_bar and (not dl or td <= dl):
+            if not f_bar:
+                errors.append(f"{td}: 持仓/跨月接续股 {hc} 缺失全部行情")
+            elif td >= f_bar and (not dl or td <= dl):
                 if (raw_bars.get(hc) or {}).get(td) is None:
                     errors.append(f"{td}: 持仓/跨月接续股 {hc} 缺失当日行情")
 

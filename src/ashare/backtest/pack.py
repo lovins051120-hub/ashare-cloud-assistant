@@ -436,7 +436,8 @@ def write_monthly_shards(
         if idx_path.exists():
             latest_disk_id = str(json.loads(idx_path.read_text(encoding="utf-8")).get("build_id") or "")
         if latest_disk_id != str(expected_parent_build_id):
-            shutil.rmtree(ver_dir, ignore_errors=True)
+            if eff_build_id != latest_disk_id:
+                shutil.rmtree(ver_dir, ignore_errors=True)
             raise CASConflictError(
                 f"CAS 提交前冲突：index.json 已被更新为 '{latest_disk_id}' != '{expected_parent_build_id}'，已清理暂存目录"
             )

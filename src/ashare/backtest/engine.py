@@ -1019,6 +1019,7 @@ def run_pack_backtest_simulation(
                 )
                 after_open_positions.append(pos)
                 continue
+            pos["pending_review"] = False
 
             open_p = float(bar[1])
             pc = float(bar[5]) or float(pos["last_close"])
@@ -1248,6 +1249,7 @@ def run_pack_backtest_simulation(
                 pos["last_close"] = round_half_up(float(bar[4]), 2)
                 remaining_positions.append(pos)
                 continue
+            pos["pending_review"] = False
 
             high_p = float(bar[2])
             low_p = float(bar[3])

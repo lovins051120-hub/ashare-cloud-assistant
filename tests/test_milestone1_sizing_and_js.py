@@ -440,4 +440,3 @@ def test_js_m1_path_a_b_late_confirm_144059_and_stop_sell_arbitration() -> None:
     assert out["buyExecPrice"] == 10.26
     assert out["buyPricingBasis"] == "minute_sim"
     assert out["exposurePct"] > 0
-

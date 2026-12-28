@@ -8,6 +8,7 @@ import gzip
 import json
 import os
 import sys
+import uuid
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -288,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"全日期质量门禁未通过 ({len(cov_report['errors'])} 项): {'; '.join(cov_report['errors'][:5])}")
 
         now_bj = now_beijing()
-        build_id = now_bj.strftime("%Y%m%d-%H%M%S")
+        build_id = f"{now_bj.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         version = build_id
         full_pack = extract_backtest_pack(
             dataset,
