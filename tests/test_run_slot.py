@@ -995,7 +995,8 @@ def test_auto_slot_routing_and_forbid_before_guards(tmp_path: Path, monkeypatch:
     site_data = tmp_path / "site" / "data"
     _install_mock_sources(monkeypatch, target_date="2026-12-28", quote_time="2026-12-28 09:55:00")
 
-    # 1. Calling close_decision live at 09:55 without force MUST fail forbid_before_bj and NOT create close_decision.json
+    # 1. Calling close_decision live at 09:55 without force MUST fail forbid_before_bj, NOT create close_decision.json,
+    #    and NOT overwrite site/data with a fake public [异常] data-outage banner!
     r_early_cls = rs.run_slot(
         "close_decision",
         data_dir=data_dir,
@@ -1007,6 +1008,7 @@ def test_auto_slot_routing_and_forbid_before_guards(tmp_path: Path, monkeypatch:
     assert r_early_cls["exit_code"] == 2 and r_early_cls["ok"] is False
     assert "14:15:00" in r_early_cls["error"]
     assert not (data_dir / "snapshots" / "2026-12-28" / "close_decision.json").exists()
+    assert not (site_data / "manifest.json").exists()
 
     # 2. Calling afterhours live at 11:35 without force MUST fail forbid_before_bj and NOT create afterhours.json
     r_early_ah = rs.run_slot(
@@ -1020,6 +1022,7 @@ def test_auto_slot_routing_and_forbid_before_guards(tmp_path: Path, monkeypatch:
     assert r_early_ah["exit_code"] == 2 and r_early_ah["ok"] is False
     assert "15:05:00" in r_early_ah["error"]
     assert not (data_dir / "snapshots" / "2026-12-28" / "afterhours.json").exists()
+    assert not (site_data / "manifest.json").exists()
 
     # 3. run_auto_slot at 09:55 on a trading day routes safely to news_refresh_intraday (does not touch snapshots)
     r_auto_news = rs.run_auto_slot(
@@ -1049,7 +1052,6 @@ def test_auto_slot_routing_and_forbid_before_guards(tmp_path: Path, monkeypatch:
     # 5. CLI parser accepts --auto-slot cleanly
     parsed = rs.parse_args(["--auto-slot", "--dry-run"])
     assert parsed.auto_slot is True and parsed.dry_run is True
-
 
 
 

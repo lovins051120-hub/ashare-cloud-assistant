@@ -137,7 +137,74 @@ assert.equal(authCalls, 1);
 assert.equal(res401.status, 401);
 assert.ok(!JSON.stringify(res401).includes("ghp_TEST_SECRET_999"));
 
-// 7. Public HTTP fetch endpoint refuses triggers (404 scheduled-only)
+// 7. 429 rate-limit retries and succeeds on 204
+let rlCalls = 0;
+const rlFetch = async () => {{
+  rlCalls += 1;
+  return rlCalls === 1 ? new Response("rate limited", {{ status: 429 }}) : new Response(null, {{ status: 204 }});
+}};
+const res429 = await triggerWorkflowDispatch(
+  {{ workflow: "ashare_schedule.yml", inputs: {{ slot: "premarket" }}, label: "08:25" }},
+  {{ GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_REF: "main", GITHUB_TOKEN: "ghp_RL_SECRET" }},
+  {{ fetchFn: rlFetch, sleepFn: async () => {{}} }}
+);
+assert.equal(res429.ok, true);
+assert.equal(res429.attempts, 2);
+
+// 8. Network error retries up to 3 attempts and redacts token in thrown error message
+let netCalls = 0;
+const netFailFetch = async () => {{
+  netCalls += 1;
+  throw new Error("network boom ghp_NET_SECRET");
+}};
+const resNet = await triggerWorkflowDispatch(
+  {{ workflow: "ashare_schedule.yml", inputs: {{ slot: "auction" }}, label: "09:25" }},
+  {{ GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_REF: "main", GITHUB_TOKEN: "ghp_NET_SECRET" }},
+  {{ fetchFn: netFailFetch, sleepFn: async () => {{}} }}
+);
+assert.equal(resNet.ok, false);
+assert.equal(resNet.attempts, 3);
+assert.equal(netCalls, 3);
+assert.ok(!JSON.stringify(resNet).includes("ghp_NET_SECRET"));
+assert.ok(resNet.error.includes("[REDACTED]"));
+
+// 9. Missing env fails immediately without calling fetch
+let missingCalls = 0;
+const resMissing = await triggerWorkflowDispatch(
+  {{ workflow: "ashare_schedule.yml", inputs: {{ slot: "midday" }}, label: "11:35" }},
+  {{ GITHUB_OWNER: "o", GITHUB_REPO: "r" }},
+  {{ fetchFn: async () => {{ missingCalls += 1; return new Response(null, {{ status: 204 }}); }} }}
+);
+assert.equal(resMissing.ok, false);
+assert.equal(resMissing.attempts, 0);
+assert.equal(missingCalls, 0);
+
+// 10. End-to-end worker.scheduled(): no-op tick, success tick, and thrown error on failed dispatch
+const origFetch = globalThis.fetch;
+try {{
+  let scheduledCalls = [];
+  globalThis.fetch = async (url, init) => {{
+    scheduledCalls.push({{ url, body: JSON.parse(init.body) }});
+    return new Response(null, {{ status: 204 }});
+  }};
+  // Non-matching minute -> 0 fetches
+  await worker.scheduled({{ scheduledTime: bjUtcMs("2026-12-28T09:55:00") }}, {{ GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" }});
+  assert.equal(scheduledCalls.length, 0);
+  // Matching 14:25 Mon -> 1 fetch for close_decision
+  await worker.scheduled({{ scheduledTime: bjUtcMs("2026-12-28T14:25:00") }}, {{ GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" }});
+  assert.equal(scheduledCalls.length, 1);
+  assert.deepEqual(scheduledCalls[0].body, {{ ref: "main", inputs: {{ slot: "close_decision" }} }});
+  // Failed dispatch -> scheduled() rejects so Cloudflare records failure
+  globalThis.fetch = async () => new Response("forbidden", {{ status: 403 }});
+  await assert.rejects(
+    () => worker.scheduled({{ scheduledTime: bjUtcMs("2026-12-28T14:25:00") }}, {{ GITHUB_OWNER: "o", GITHUB_REPO: "r", GITHUB_TOKEN: "t" }}),
+    /Dispatch failed/
+  );
+}} finally {{
+  globalThis.fetch = origFetch;
+}}
+
+// 11. Public HTTP fetch endpoint refuses triggers (404 scheduled-only)
 const httpResp = await worker.fetch(new Request("https://example.workers.dev/"));
 assert.equal(httpResp.status, 404);
 console.log("WORKER_TESTS_OK");
@@ -151,3 +218,12 @@ console.log("WORKER_TESTS_OK");
     )
     assert proc.returncode == 0, f"Worker JS tests failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "WORKER_TESTS_OK" in proc.stdout
+
+
+def test_cloudflare_worker_matches_github_workflow_schedule_slots() -> None:
+    wf_text = (REPO_ROOT / ".github" / "workflows" / "ashare_schedule.yml").read_text(encoding="utf-8")
+    js_text = WORKER_JS.read_text(encoding="utf-8")
+    for slot in ("premarket", "auction", "news_refresh_intraday", "midday", "close_decision", "afterhours", "weekend", "news_refresh"):
+        assert f'SLOT="{slot}"' in wf_text or f"- {slot}" in wf_text
+        assert f'slot: "{slot}"' in js_text
+    assert 'workflow: "backtest_pack_weekly.yml"' in js_text

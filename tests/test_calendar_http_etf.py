@@ -124,14 +124,21 @@ def test_calendar_min_day_listed_days_renewal_and_slot_gate() -> None:
     assert ok_wk_fri is True
     assert td_wk_fri == "2026-12-28"
 
-    # Auto-slot routing across trading day, weekend, and weekday holiday
+    # Auto-slot routing across trading day, weekend, and weekday holiday (aligned with forbid_before_bj/wait windows)
     assert resolve_auto_slot(datetime(2026, 12, 28, 8, 25, tzinfo=BEIJING_TZ), cal) == "premarket"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 9, 15, tzinfo=BEIJING_TZ), cal) == "premarket"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 9, 16, tzinfo=BEIJING_TZ), cal) == "auction"
     assert resolve_auto_slot(datetime(2026, 12, 28, 9, 25, tzinfo=BEIJING_TZ), cal) == "auction"
     assert resolve_auto_slot(datetime(2026, 12, 28, 9, 55, tzinfo=BEIJING_TZ), cal) == "news_refresh_intraday"
     assert resolve_auto_slot(datetime(2026, 12, 28, 10, 15, tzinfo=BEIJING_TZ), cal) == "news_refresh_intraday"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 11, 25, tzinfo=BEIJING_TZ), cal) == "news_refresh_intraday"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 11, 30, tzinfo=BEIJING_TZ), cal) == "news_refresh_intraday"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 11, 31, tzinfo=BEIJING_TZ), cal) == "midday"
     assert resolve_auto_slot(datetime(2026, 12, 28, 11, 35, tzinfo=BEIJING_TZ), cal) == "midday"
     assert resolve_auto_slot(datetime(2026, 12, 28, 12, 55, tzinfo=BEIJING_TZ), cal) == "midday"
     assert resolve_auto_slot(datetime(2026, 12, 28, 13, 30, tzinfo=BEIJING_TZ), cal) == "news_refresh_intraday"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 14, 18, tzinfo=BEIJING_TZ), cal) == "news_refresh_intraday"
+    assert resolve_auto_slot(datetime(2026, 12, 28, 14, 19, tzinfo=BEIJING_TZ), cal) == "close_decision"
     assert resolve_auto_slot(datetime(2026, 12, 28, 14, 25, tzinfo=BEIJING_TZ), cal) == "close_decision"
     assert resolve_auto_slot(datetime(2026, 12, 28, 14, 55, tzinfo=BEIJING_TZ), cal) == "close_decision"
     assert resolve_auto_slot(datetime(2026, 12, 28, 20, 30, tzinfo=BEIJING_TZ), cal) == "afterhours"

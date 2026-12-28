@@ -102,14 +102,20 @@ export async function triggerWorkflowDispatch(
     "X-GitHub-Api-Version": "2022-11-28",
   };
   const body = JSON.stringify({ ref, inputs: dispatch.inputs });
+  const timeoutMs = 10000;
 
   let lastStatus = 0;
   let lastError = "";
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
     try {
-      const resp = await fetchFn(url, { method: "POST", headers, body });
+      const reqInit = { method: "POST", headers, body };
+      if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+        reqInit.signal = AbortSignal.timeout(timeoutMs);
+      }
+      const resp = await fetchFn(url, reqInit);
       lastStatus = Number(resp.status || 0);
       if (lastStatus >= 200 && lastStatus < 300) {
+        await resp.body?.cancel?.().catch(() => {});
         return {
           ok: true,
           status: lastStatus,

@@ -94,6 +94,8 @@ npx wrangler deploy
 4. 周一至周五 `13:30`、`20:30`（午后快讯 / 收盘总结）
 5. 周六、周日 `09:00`、`13:00`、`17:00`、`20:00`（周日自动走要闻，周六自动刷快讯）、`21:00`
 
+> 说明：工作日若遇法定节假日，`slot: "auto"` 会自动安全降级为仅刷新快讯（不生成交易快照）；周日 `20:00` 要闻的自动识别窗口为 `19:30–20:44`，建议周日 `20:00` 准点触发。
+
 另外再建 1 条周日 `21:05` 的回测分片任务：
 - **URL**：`https://api.github.com/repos/<你的用户名>/<你的仓库名>/actions/workflows/backtest_pack_weekly.yml/dispatches`
 - **Request body**：`{"ref":"main","inputs":{"incremental":"true"}}`

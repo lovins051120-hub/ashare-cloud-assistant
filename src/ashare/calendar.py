@@ -209,15 +209,15 @@ def resolve_auto_slot(
             return "weekend"
         return "news_refresh"
 
-    if hhmm < "09:15":
+    if hhmm < "09:16":
         return "premarket"
     if hhmm < "09:40":
         return "auction"
-    if hhmm < "11:25":
+    if hhmm < "11:31":
         return "news_refresh_intraday"
     if hhmm < "13:05":
         return "midday"
-    if hhmm < "14:15":
+    if hhmm < "14:19":
         return "news_refresh_intraday"
     if hhmm < "15:05":
         return "close_decision"

@@ -83,6 +83,10 @@ EXIT_OK = 0
 EXIT_DATA_ERROR = 2
 EXIT_INFRA_ERROR = 3
 
+
+class SlotWindowViolationError(RuntimeError):
+    """Raised when a live slot is triggered earlier than its forbid_before_bj window."""
+
 SLOT_LABELS: dict[str, str] = {
     "premarket": "08:30 盘前",
     "auction": "09:26 竞价",
@@ -943,7 +947,9 @@ def run_slot(
 
             forbid_before = slot_cfg.get("forbid_before_bj")
             if forbid_before and not force and now_dt.strftime("%H:%M:%S") < str(forbid_before):
-                raise RuntimeError(f"{slot} 禁止在 {forbid_before} 之前拉取数据（当前 {now_dt.strftime('%H:%M:%S')}）")
+                raise SlotWindowViolationError(
+                    f"{slot} 禁止在 {forbid_before} 之前拉取数据（当前 {now_dt.strftime('%H:%M:%S')}），如需强制运行请传 --force"
+                )
 
         delay_after = slot_cfg.get("delay_after_bj")
         delayed = bool(delay_after and (not explicit_date) and now_dt.strftime("%H:%M:%S") > str(delay_after))
@@ -1565,6 +1571,15 @@ def run_slot(
             news_ok = True
             data_time = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
+    except SlotWindowViolationError as exc:
+        # Premature manual invocation before forbid_before_bj: fail loudly (exit 2) without polluting live site/data
+        return {
+            "ok": False,
+            "exit_code": EXIT_DATA_ERROR,
+            "slot": slot,
+            "target_trade_date": target_date,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
     except (CalendarExpiredError, Exception) as exc:  # noqa: BLE001
         err_text = f"{type(exc).__name__}: {exc}"
         run_ts = now_fn().strftime("%Y-%m-%d %H:%M:%S")
@@ -1832,7 +1847,7 @@ def run_auto_slot(
             dry_run=dry_run,
             git_push=git_push,
             force=force,
-            refresh_news_on_holiday=refresh_news_on_holiday and resolved in ("premarket", "afterhours"),
+            refresh_news_on_holiday=refresh_news_on_holiday,
             data_dir=data_dir,
             site_data_dir=site_data_dir,
             repo_root=repo_root,
