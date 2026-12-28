@@ -1,0 +1,439 @@
+{
+  "meta": {
+    "slot": "close_decision",
+    "target_trade_date": "2026-12-28",
+    "run_time_bj": "2026-12-28 09:55:25",
+    "data_time": "2026-12-28 09:55:27",
+    "delayed": false,
+    "degraded_notes": [
+      "部分板块成分股拉取跳过: BK1011,BK0885,BK0492,BK1515,BK0546",
+      "板块5日量比K线源暂不可用，量比按实时值或默认1.0倍计"
+    ],
+    "verification_status": {
+      "verified": false,
+      "tag": "【未验证】",
+      "earliest_date": "2026-12-25",
+      "span_days": 3,
+      "snapshot_days": 1
+    }
+  },
+  "market_summary": {
+    "indices": {
+      "000001": {
+        "code": "000001",
+        "name": "上证指数",
+        "price": 3552.08,
+        "prev_close": 3557.74,
+        "pct_chg": -0.16,
+        "amount_yuan": 149979270000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 09:55:24"
+      },
+      "000300": {
+        "code": "000300",
+        "name": "沪深300",
+        "price": 3895.05,
+        "prev_close": 3902.84,
+        "pct_chg": -0.2,
+        "amount_yuan": 74502820000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 09:55:24"
+      },
+      "399001": {
+        "code": "399001",
+        "name": "深证成指",
+        "price": 10244.25,
+        "prev_close": 10310.05,
+        "pct_chg": -0.64,
+        "amount_yuan": 192101290000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 09:55:21"
+      },
+      "399006": {
+        "code": "399006",
+        "name": "创业板指",
+        "price": 2174.49,
+        "prev_close": 2189.33,
+        "pct_chg": -0.68,
+        "amount_yuan": 81809250000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 09:55:21"
+      },
+      "000688": {
+        "code": "000688",
+        "name": "科创50",
+        "price": 1213.52,
+        "prev_close": 1234.62,
+        "pct_chg": -1.71,
+        "amount_yuan": 16305590000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 09:55:24"
+      }
+    },
+    "breadth": {
+      "up_count": 1769,
+      "down_count": 3237,
+      "flat_count": 286,
+      "sh_sz_turnover_yuan": 343058763433.81,
+      "trade_date": "2026-12-28",
+      "data_time": "2026-12-28 09:55:27",
+      "source": "eastmoney_ulist"
+    },
+    "avg_20d_turnover_yuan": 1554953266915.9,
+    "zt_count": 21,
+    "dt_count": 26,
+    "zb_count": 7,
+    "zt_codes": [
+      "002212",
+      "600135",
+      "600120",
+      "600665",
+      "605566",
+      "600241",
+      "002520",
+      "000695",
+      "603595",
+      "600293",
+      "002645",
+      "000908",
+      "603026",
+      "000890",
+      "301053",
+      "002522",
+      "301560",
+      "603169",
+      "605006",
+      "605011",
+      "600868"
+    ]
+  },
+  "sentiment": {
+    "applicable": true,
+    "score": 35.1,
+    "label": "偏冷分歧（少动手多看）",
+    "components": {
+      "breadth_25": 6.58,
+      "zt_net_12": 0.0,
+      "zb_rate_10": 6.67,
+      "prev_zt_8": 5.36,
+      "max_lbc_8": 2.67,
+      "promo_7": 4.17,
+      "volume_20": 9.62,
+      "margin_10": 0.0
+    },
+    "metrics": {
+      "up_count": 1769,
+      "down_count": 3237,
+      "flat_count": 286,
+      "up_ratio_pct": 33.4,
+      "zt_count": 21,
+      "dt_count": 26,
+      "zb_count": 7,
+      "zb_rate_pct": 25.0,
+      "max_lbc": 3,
+      "lb2_plus_count": 5,
+      "promo_rate_pct": 20.8,
+      "prev_zt_cnt": 24,
+      "prev_zt_avg_pct": 2.02,
+      "sh_sz_turnover_yi": 3430.6,
+      "est_full_day_turnover_yi": 15342.5,
+      "avg_20d_turnover_yi": 15549.5,
+      "vol_ratio_20d": 0.99,
+      "rz_5d_pct": -1.5
+    },
+    "notes": []
+  },
+  "market_regime": {
+    "regime": "bear",
+    "regime_code": 0,
+    "above_count": 0,
+    "total_count": 4,
+    "above_ma60_count": 0,
+    "ma60_total_count": 4,
+    "deep_bear_active": true,
+    "required_above": 3,
+    "label": "退潮空头",
+    "details": {
+      "000001": {
+        "close": 3552.08,
+        "ma20": 3618.917,
+        "above_ma20": false,
+        "ma60": 3650.7682,
+        "above_ma60": false
+      },
+      "000300": {
+        "close": 3895.05,
+        "ma20": 3990.1725,
+        "above_ma20": false,
+        "ma60": 4056.9993,
+        "above_ma60": false
+      },
+      "399006": {
+        "close": 2174.49,
+        "ma20": 2328.234,
+        "above_ma20": false,
+        "ma60": 2494.9372,
+        "above_ma60": false
+      },
+      "000688": {
+        "close": 1213.52,
+        "ma20": 1329.8405,
+        "above_ma20": false,
+        "ma60": 1313.6752,
+        "above_ma60": false
+      }
+    }
+  },
+  "top_boards": [
+    {
+      "board_type": "industry",
+      "board_code": "BK1462",
+      "board_name": "玻纤制造",
+      "rank": 1,
+      "in_top20": true,
+      "pct_chg": 3.0,
+      "excess_pct": 3.16,
+      "limit_up_count": 1,
+      "limit_down_count": 0,
+      "broken_limit_count": 0,
+      "turnover_ratio_5d": 1.0,
+      "ths_hot_hit": false,
+      "consecutive_days": 1,
+      "excess_5d_sum": 3.16,
+      "rank_drop": null,
+      "stage": "震荡/观察",
+      "strength_score": 52.5
+    },
+    {
+      "board_type": "concept",
+      "board_code": "BK1682",
+      "board_name": "2026一季报扭亏",
+      "rank": 1,
+      "in_top20": true,
+      "pct_chg": 1.51,
+      "excess_pct": 1.67,
+      "limit_up_count": 1,
+      "limit_down_count": 0,
+      "broken_limit_count": 1,
+      "turnover_ratio_5d": 1.0,
+      "ths_hot_hit": false,
+      "consecutive_days": 1,
+      "excess_5d_sum": 1.67,
+      "rank_drop": null,
+      "stage": "震荡/观察",
+      "strength_score": 44.2
+    },
+    {
+      "board_type": "concept",
+      "board_code": "BK0907",
+      "board_name": "转基因",
+      "rank": 5,
+      "in_top20": true,
+      "pct_chg": 0.82,
+      "excess_pct": 0.98,
+      "limit_up_count": 0,
+      "limit_down_count": 0,
+      "broken_limit_count": 0,
+      "turnover_ratio_5d": 1.0,
+      "ths_hot_hit": false,
+      "consecutive_days": 1,
+      "excess_5d_sum": 0.98,
+      "rank_drop": null,
+      "stage": "震荡/观察",
+      "strength_score": 32.1
+    }
+  ],
+  "candidates": [],
+  "decision_gates": {
+    "market_ok": false,
+    "regime_ok": false,
+    "market_regime": {
+      "regime": "bear",
+      "regime_code": 0,
+      "above_count": 0,
+      "total_count": 4,
+      "above_ma60_count": 0,
+      "ma60_total_count": 4,
+      "deep_bear_active": true,
+      "required_above": 3,
+      "label": "退潮空头",
+      "details": {
+        "000001": {
+          "close": 3552.08,
+          "ma20": 3618.917,
+          "above_ma20": false,
+          "ma60": 3650.7682,
+          "above_ma60": false
+        },
+        "000300": {
+          "close": 3895.05,
+          "ma20": 3990.1725,
+          "above_ma20": false,
+          "ma60": 4056.9993,
+          "above_ma60": false
+        },
+        "399006": {
+          "close": 2174.49,
+          "ma20": 2328.234,
+          "above_ma20": false,
+          "ma60": 2494.9372,
+          "above_ma60": false
+        },
+        "000688": {
+          "close": 1213.52,
+          "ma20": 1329.8405,
+          "above_ma20": false,
+          "ma60": 1313.6752,
+          "above_ma60": false
+        }
+      }
+    },
+    "sentiment_ok": false,
+    "buy_cutoff_hit": false,
+    "sell_cutoff_hit": false,
+    "blocked_reasons": [
+      "四大指数全线跌破20日线，退潮空头期空仓观望",
+      "大盘情绪35.1不在开仓区间[45, 82]"
+    ]
+  },
+  "etf_panel": {
+    "ok": false,
+    "items": []
+  },
+  "top_news": [
+    {
+      "title": "央行今日进行560亿元人民币隔夜逆回购操作",
+      "summary": "央行今日进行560亿元人民币隔夜逆回购操作，操作利率为1.25%。",
+      "time_bj": "2026-12-28 09:21:37",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 36,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "强",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [
+        "股份回购"
+      ],
+      "analysis_note": "命中股份回购信号，偏暖提振大盘风险偏好，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.6,
+      "rank_score": 59.4
+    },
+    {
+      "title": "中信证券：预计四季度电子行业整体景气度维持但预期开始有所分化",
+      "summary": "【中信证券：预计四季度电子行业整体景气度维持但预期开始有所分化】中信证券预计2026年四季度电子行业整体景气度维持但预期开始有所分化，其中海外AI涨价链景气度最高，国产算力业绩释放强劲，半导体扩产链业绩受限于交付瓶颈、但订单景气度进一步增强，消费电子上中下游则在存储价格预期分化下开始从备库周期转向去库周期，拉货动能明显减弱。",
+      "time_bj": "2026-12-28 09:16:00",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 34,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "产业扩产",
+        "行业涨价"
+      ],
+      "analysis_note": "触发产业扩产、行业涨价催化，利多大金融方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.7,
+      "rank_score": 49.1
+    },
+    {
+      "title": "主动ETF减持海澜之家、齐鲁银行、渝农商行",
+      "summary": "【主动ETF减持海澜之家、齐鲁银行、渝农商行】今日共18只主动ETF披露申购赎回清单（PCF）。根据上述ETF申赎清单整理，12月25日，本期遭主动ETF减持的个股共451只，包括海澜之家、齐鲁银行、渝农商行、德业股份、太阳纸业、盐湖股份、中国东航、益丰药房、南方航空、中远海控等。减仓力度居首的是海澜之家。",
+      "time_bj": "2026-12-28 09:02:00",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": -28,
+      "direction": "bearish",
+      "direction_label": "利空",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "股东减持"
+      ],
+      "analysis_note": "出现股东减持扰动，利空大金融方向，短期回避该板块弱势补跌股。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.9,
+      "rank_score": 42.2
+    },
+    {
+      "title": "海关总署推出支持北京（京津冀）国际科技创新中心建设15条举措",
+      "summary": "【海关总署推出支持北京（京津冀）国际科技创新中心建设15条举措】据海关总署，为深入贯彻习近平总书记关于京津冀协同发展的重要指示精神，落实党中央、国务院部署，海关总署聚焦便利要素流动、服务科技创新、助力科技创新和产业创新深度融合、提升监管服务保障能力等方面精准发力，推出15项具体举措，持续深化京津冀海关协同合作，支持北京（京津冀）国际科技创新中心打造世界级科技创新策源高地。",
+      "time_bj": "2026-12-28 09:49:04",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 18,
+      "direction": "neutral",
+      "direction_label": "中性",
+      "impact_level": "弱",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [
+        "政策支持"
+      ],
+      "analysis_note": "属常规宏观动态，多空方向偏中性，继续观察盘面量能变化。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.1,
+      "rank_score": 38.7
+    },
+    {
+      "title": "主动ETF最新加仓南钢股份、工商银行 新进采纳股份、思泰克",
+      "summary": "【主动ETF最新加仓南钢股份、工商银行 新进采纳股份、思泰克】今日共18只主动ETF披露申购赎回清单（PCF）。根据上述ETF申赎清单整理，12月25日，最新获主动ETF增持的个股共375只，包括南钢股份、工商银行、网宿科技、中国电信、中国铝业、农业银行、长江电力、天山铝业、三峡能源、建设银行等。加仓力度居首的是南钢股份，目前共有2只主动ETF持有该股。",
+      "time_bj": "2026-12-28 09:02:00",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 22,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "资金增持"
+      ],
+      "analysis_note": "触发资金增持催化，利多大金融方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.9,
+      "rank_score": 35.3
+    },
+    {
+      "title": "港股人工智能应用股走低 迅策跌超10%",
+      "summary": "【港股人工智能应用股走低 迅策跌超10%】截至发稿，迅策(03317.HK)跌10.20%，五一视界(06651.HK)跌6.51%，智谱(02513.HK)跌5.94%，迈富时(02556.HK)跌5.94% 。",
+      "time_bj": "2026-12-28 09:51:07",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 0,
+      "direction": "neutral",
+      "direction_label": "中性",
+      "impact_level": "弱",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "算力AI"
+      ],
+      "matched_signals": [],
+      "analysis_note": "涉及算力AI方向，多空信号偏中性，看下个交易日资金是否买账。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.1,
+      "rank_score": 18.0
+    }
+  ],
+  "hot_list_hash": "f0308062177b1b89"
+}
