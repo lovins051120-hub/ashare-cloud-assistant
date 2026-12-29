@@ -321,3 +321,100 @@ def test_review_6_7_8_9_10_known_at_t1_addon_zero_share_locked_sl_and_strict_sna
     assert js_out["sellAlertsCount"] == 0  # All 100 sellable already frozen; 100 locked today NOT sellable!
     assert js_out["zeroFills"] == 0
     assert js_out["unlockExec"] == "0932" and js_out["unlockRem"] == 0 and js_out["unlockNext"] is False
+
+
+def test_intraday_catchup_does_not_false_alert_before_afterhours() -> None:
+    """Live intraday slots (premarket/auction/midday/close_decision) must expect EOD only through the prior trading day, while still flagging real prior/afterhours gaps and avoiding 2023-01-03 false window blocks for empty lastSettledDate."""
+    js = """
+    import * as eng from "./site/js/engine.js";
+    const cal = ["2023-01-03", "2026-12-25", "2026-12-28", "2026-12-29"];
+    const cfg = eng.buildEffectiveAccountCfg({});
+    const middayManifest = {
+      latest_trade_date: "2026-12-29",
+      latest_slot: "midday",
+      settled_dates: ["2026-12-28", "2026-12-25"],
+    };
+    const middayPriorGapManifest = {
+      latest_trade_date: "2026-12-29",
+      latest_slot: "midday",
+      settled_dates: ["2026-12-25"],
+    };
+    const failedAfterhoursManifest = {
+      latest_trade_date: "2026-12-29",
+      latest_slot: "afterhours",
+      settled_dates: ["2026-12-28", "2026-12-25"],
+    };
+    const settledAfterhoursManifest = {
+      latest_trade_date: "2026-12-29",
+      latest_slot: "afterhours",
+      settled_dates: ["2026-12-29", "2026-12-28", "2026-12-25"],
+    };
+
+    const endMidday = eng.resolveExpectedSettledEndDate(middayManifest, cal);
+    const endPriorGap = eng.resolveExpectedSettledEndDate(middayPriorGapManifest, cal);
+    const endFailedAh = eng.resolveExpectedSettledEndDate(failedAfterhoursManifest, cal);
+    const endSettledAh = eng.resolveExpectedSettledEndDate(settledAfterhoursManifest, cal);
+
+    const acc28 = eng.initLocalAccount(20000, "2026-12-28", "2026-12-28");
+    const acc25 = eng.initLocalAccount(20000, "2026-12-25", "2026-12-25");
+    const accFresh = eng.initLocalAccount(20000, "2026-12-29", "");
+
+    const repMiddayOk = eng.replayMissedEodDays(acc28, [], {
+      feesCfg: cfg.fees,
+      riskCfg: cfg.risk,
+      tradingCalendar: cal,
+      latestTradeDate: endMidday,
+      oldestArchiveDate: "2026-12-25",
+    });
+    const repPriorGap = eng.replayMissedEodDays(acc25, [], {
+      feesCfg: cfg.fees,
+      riskCfg: cfg.risk,
+      tradingCalendar: cal,
+      latestTradeDate: endPriorGap,
+      oldestArchiveDate: "2026-12-25",
+    });
+    const repFailedAh = eng.replayMissedEodDays(acc28, [], {
+      feesCfg: cfg.fees,
+      riskCfg: cfg.risk,
+      tradingCalendar: cal,
+      latestTradeDate: endFailedAh,
+      oldestArchiveDate: "2026-12-25",
+    });
+    const repFresh = eng.replayMissedEodDays(accFresh, [], {
+      feesCfg: cfg.fees,
+      riskCfg: cfg.risk,
+      tradingCalendar: cal,
+      latestTradeDate: endMidday,
+      oldestArchiveDate: "2026-12-25",
+    });
+
+    console.log(JSON.stringify({
+      endMidday,
+      endPriorGap,
+      endFailedAh,
+      endSettledAh,
+      middayBlocked: repMiddayOk.blockedDate,
+      middayReason: repMiddayOk.blockedReason,
+      priorGapBlocked: repPriorGap.blockedDate,
+      priorGapReason: repPriorGap.blockedReason,
+      failedAhBlocked: repFailedAh.blockedDate,
+      failedAhReason: repFailedAh.blockedReason,
+      freshBlocked: repFresh.blockedDate,
+      freshReason: repFresh.blockedReason,
+    }));
+    """
+    proc = subprocess.run(["node", "--input-type=module", "-e", js], cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8")
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["endMidday"] == "2026-12-28"
+    assert out["endPriorGap"] == "2026-12-28"
+    assert out["endFailedAh"] == "2026-12-29"
+    assert out["endSettledAh"] == "2026-12-29"
+    assert out["middayBlocked"] == "" and out["middayReason"] == ""
+    assert out["priorGapBlocked"] == "2026-12-28" and out["priorGapReason"] == "MISSING_HISTORY_DAY"
+    assert out["failedAhBlocked"] == "2026-12-29" and out["failedAhReason"] == "MISSING_HISTORY_DAY"
+    assert out["freshBlocked"] == "" and out["freshReason"] == ""
+
+    app_text = (REPO_ROOT / "site" / "js" / "app.js").read_text(encoding="utf-8")
+    assert "resolveExpectedSettledEndDate(" in app_text
+    assert "(state.manifest.available_dates || []).sort()" not in app_text

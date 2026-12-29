@@ -555,9 +555,9 @@ function getActiveCard() {
 }
 
 async function runMultiDayCatchup() {
+  state.catchupNotice = "";
   if (!state.account || !state.manifest) return;
   const lastSettled = String(state.account.lastSettledDate || "");
-  const latestDate = String(state.manifest.latest_trade_date || "");
   let tradingCalendar = null;
   try {
     const calDoc = await fetchJson("./data/trading_calendar.json");
@@ -568,10 +568,19 @@ async function runMultiDayCatchup() {
     tradingCalendar = null;
   }
 
+  const expectedEnd = eng.resolveExpectedSettledEndDate(state.manifest, tradingCalendar);
+  if (!expectedEnd) return;
+
+  const availDates = [...(state.manifest.available_dates || [])].sort();
+  const startFloor = lastSettled ? "" : String(state.account.createdDate || state.account.asOfDate || availDates[0] || "");
   const settledSet = new Set(state.manifest.settled_dates || []);
   const targetDates = tradingCalendar
-    ? tradingCalendar.filter(d => d > lastSettled && (!latestDate || d <= latestDate)).sort()
-    : (state.manifest.settled_dates || []).filter(d => d > lastSettled).sort();
+    ? tradingCalendar
+        .filter(d => (lastSettled ? d > lastSettled : !startFloor || d >= startFloor) && d <= expectedEnd)
+        .sort()
+    : (state.manifest.settled_dates || [])
+        .filter(d => (lastSettled ? d > lastSettled : !startFloor || d >= startFloor) && d <= expectedEnd)
+        .sort();
   if (targetDates.length === 0) return;
 
   const docs = [];
@@ -614,14 +623,13 @@ async function runMultiDayCatchup() {
   }
 
   const cfg = eng.buildEffectiveAccountCfg(state.settings);
-  const availDates = (state.manifest.available_dates || []).sort();
   const res = eng.replayMissedEodDays(state.account, docs, {
     feesCfg: cfg.fees,
     maxPositions: cfg.max_positions,
     maxDrawdownPausePct: cfg.risk.max_drawdown_pause_pct,
     riskCfg: cfg.risk,
     tradingCalendar,
-    latestTradeDate: latestDate,
+    latestTradeDate: expectedEnd,
     oldestArchiveDate: availDates[0] || "",
   });
   if (res.settledDates.length > 0) {

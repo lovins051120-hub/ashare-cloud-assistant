@@ -2702,6 +2702,32 @@ export function settleLocalAccountDay(
   return { account: next, settled: true };
 }
 
+const POST_CLOSE_SLOTS = new Set(["afterhours", "weekend"]);
+
+/**
+ * Determine the latest trading date that MUST already have an EOD settlement archive.
+ * During intraday slots (premarket / auction / midday / close_decision) before 15:20 afterhours,
+ * today's session has not closed yet, so EOD settlement is only expected through the prior trading day.
+ */
+export function resolveExpectedSettledEndDate(manifest, tradingCalendar = null) {
+  const latestDate = String(manifest?.latest_trade_date || "");
+  const latestSlot = String(manifest?.latest_slot || "");
+  const settledSorted = [...(manifest?.settled_dates || [])].map(String).filter(Boolean).sort();
+  const settledSet = new Set(settledSorted);
+  if (!latestDate) {
+    return settledSorted.length > 0 ? settledSorted[settledSorted.length - 1] : "";
+  }
+  if (settledSet.has(latestDate) || POST_CLOSE_SLOTS.has(latestSlot)) {
+    return latestDate;
+  }
+  if (Array.isArray(tradingCalendar) && tradingCalendar.length > 0) {
+    const prevDays = tradingCalendar.map(String).filter(d => d < latestDate).sort();
+    if (prevDays.length > 0) return prevDays[prevDays.length - 1];
+  }
+  const prevSettled = settledSorted.filter(d => d < latestDate);
+  return prevSettled.length > 0 ? prevSettled[prevSettled.length - 1] : "";
+}
+
 /**
  * Chronologically replay all missed settled EOD days (> account.lastSettledDate),
  * strictly pausing on any missing intermediate trading day or batch_id mismatch.
@@ -2721,8 +2747,16 @@ export function replayMissedEodDays(account, historyDays, options = {}) {
   let expectedDates = [];
   if (cal && cal.length > 0) {
     const latestDocDate = docByDate.size > 0 ? [...docByDate.keys()].sort().slice(-1)[0] : "";
-    const targetEnd = String(options?.latestTradeDate || latestDocDate || "");
-    expectedDates = cal.filter(d => d > lastSettled && (!targetEnd || d <= targetEnd));
+    const hasExplicitEnd = Boolean(options && Object.prototype.hasOwnProperty.call(options, "latestTradeDate"));
+    const targetEnd = hasExplicitEnd ? String(options.latestTradeDate || "") : latestDocDate;
+    if (!targetEnd) {
+      expectedDates = [];
+    } else if (lastSettled) {
+      expectedDates = cal.filter(d => d > lastSettled && d <= targetEnd);
+    } else {
+      const startFloor = String(curr.createdDate || curr.asOfDate || oldestArchiveDate || "");
+      expectedDates = cal.filter(d => (!startFloor || d >= startFloor) && d <= targetEnd);
+    }
   } else {
     expectedDates = [...docByDate.keys()].filter(d => d > lastSettled).sort();
   }
