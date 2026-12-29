@@ -1,0 +1,491 @@
+{
+  "status": "ok",
+  "target_trade_date": "2026-12-29",
+  "data_time": "2026-12-29 14:28:39",
+  "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+  "meta": {
+    "status": "ok",
+    "slot": "close_decision",
+    "target_trade_date": "2026-12-29",
+    "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+    "batch_id": "2026-12-29_close_decision_20261229T142954",
+    "run_time_bj": "2026-12-29 14:29:54",
+    "run_start_time_bj": "2026-12-29 14:28:30",
+    "compute_done_time_bj": "2026-12-29 14:29:54",
+    "data_time": "2026-12-29 14:28:39",
+    "delayed": false,
+    "degraded_notes": [
+      "部分板块成分股拉取跳过: BK0655,BK0885,BK1129,BK1559,BK0737",
+      "板块5日量比K线源暂不可用，量比按实时值或默认1.0倍计"
+    ],
+    "verification_status": {
+      "verified": false,
+      "tag": "【未验证】",
+      "threshold_label": "未达到最低统计样本门槛",
+      "earliest_date": "2026-12-25",
+      "span_days": 4,
+      "snapshot_days": 2,
+      "invalid_or_error_days": 0,
+      "current_strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+      "current_version_earliest_date": "",
+      "current_version_span_days": 0,
+      "current_version_snapshot_days": 0,
+      "version_snapshot_counts": {}
+    }
+  },
+  "market_summary": {
+    "indices": {
+      "000001": {
+        "code": "000001",
+        "name": "上证指数",
+        "price": 3565.32,
+        "prev_close": 3553.67,
+        "pct_chg": 0.33,
+        "amount_yuan": 465774730000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 14:28:30"
+      },
+      "000300": {
+        "code": "000300",
+        "name": "沪深300",
+        "price": 3916.05,
+        "prev_close": 3899.96,
+        "pct_chg": 0.41,
+        "amount_yuan": 283496580000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 14:28:30"
+      },
+      "399001": {
+        "code": "399001",
+        "name": "深证成指",
+        "price": 10312.65,
+        "prev_close": 10274.88,
+        "pct_chg": 0.37,
+        "amount_yuan": 563683930000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 14:28:27"
+      },
+      "399006": {
+        "code": "399006",
+        "name": "创业板指",
+        "price": 2197.99,
+        "prev_close": 2194.4,
+        "pct_chg": 0.16,
+        "amount_yuan": 250232600000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 14:28:27"
+      },
+      "000688": {
+        "code": "000688",
+        "name": "科创50",
+        "price": 1215.29,
+        "prev_close": 1212.07,
+        "pct_chg": 0.27,
+        "amount_yuan": 57866180000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 14:28:30"
+      }
+    },
+    "breadth": {
+      "up_count": 3166,
+      "down_count": 1955,
+      "flat_count": 172,
+      "sh_sz_turnover_yuan": 1030189009441.14,
+      "trade_date": "2026-12-29",
+      "data_time": "2026-12-29 14:28:39",
+      "source": "eastmoney_ulist"
+    },
+    "avg_20d_turnover_yuan": 1495496607479.55,
+    "zt_count": 54,
+    "dt_count": 17,
+    "zb_count": 16,
+    "zt_codes": [
+      "002912",
+      "003016",
+      "002593",
+      "002583",
+      "000721",
+      "603169",
+      "603052",
+      "002819",
+      "002439",
+      "000032",
+      "300996",
+      "002829",
+      "002935",
+      "002212",
+      "003029",
+      "688561",
+      "300779",
+      "002708",
+      "603370",
+      "002520",
+      "002048",
+      "601858",
+      "002491",
+      "002396",
+      "600665",
+      "600706",
+      "002197",
+      "002553",
+      "603112",
+      "603496",
+      "002657",
+      "000590",
+      "003004",
+      "688060",
+      "002735",
+      "002072",
+      "603166",
+      "002989",
+      "600271",
+      "688244",
+      "000066",
+      "605288",
+      "605398",
+      "003023",
+      "603897",
+      "603065",
+      "000888",
+      "300521",
+      "603270",
+      "605188",
+      "605179",
+      "000402",
+      "601579",
+      "688651"
+    ]
+  },
+  "sentiment": {
+    "applicable": true,
+    "score": 44.3,
+    "label": "偏冷分歧（少动手多看）",
+    "components": {
+      "breadth_25": 16.01,
+      "zt_net_12": 4.8,
+      "zb_rate_10": 7.14,
+      "prev_zt_8": 5.49,
+      "max_lbc_8": 4.0,
+      "promo_7": 2.73,
+      "volume_20": 4.15,
+      "margin_10": 0.0
+    },
+    "metrics": {
+      "up_count": 3166,
+      "down_count": 1955,
+      "flat_count": 172,
+      "up_ratio_pct": 59.8,
+      "zt_count": 54,
+      "dt_count": 17,
+      "zb_count": 16,
+      "zb_rate_pct": 22.9,
+      "max_lbc": 4,
+      "lb2_plus_count": 6,
+      "promo_rate_pct": 13.6,
+      "prev_zt_cnt": 44,
+      "prev_zt_avg_pct": 2.12,
+      "sh_sz_turnover_yi": 10301.9,
+      "est_full_day_turnover_yi": 11890.5,
+      "avg_20d_turnover_yi": 14955.0,
+      "vol_ratio_20d": 0.8,
+      "rz_5d_pct": -1.94
+    },
+    "notes": []
+  },
+  "market_regime": {
+    "regime": "bear",
+    "regime_code": 0,
+    "above_count": 0,
+    "total_count": 4,
+    "above_ma60_count": 0,
+    "ma60_total_count": 4,
+    "deep_bear_active": true,
+    "required_above": 3,
+    "label": "退潮空头",
+    "details": {
+      "000001": {
+        "close": 3565.32,
+        "ma20": 3614.6015,
+        "above_ma20": false,
+        "ma60": 3646.3758,
+        "above_ma60": false
+      },
+      "000300": {
+        "close": 3916.05,
+        "ma20": 3982.107,
+        "above_ma20": false,
+        "ma60": 4049.9285,
+        "above_ma60": false
+      },
+      "399006": {
+        "close": 2197.99,
+        "ma20": 2315.6745,
+        "above_ma20": false,
+        "ma60": 2479.5262,
+        "above_ma60": false
+      },
+      "000688": {
+        "close": 1215.29,
+        "ma20": 1321.9485,
+        "above_ma20": false,
+        "ma60": 1307.7502,
+        "above_ma60": false
+      }
+    }
+  },
+  "top_boards": [
+    {
+      "board_type": "concept",
+      "board_code": "BK1047",
+      "board_name": "数据安全",
+      "rank": 1,
+      "in_top20": true,
+      "pct_chg": 5.94,
+      "excess_pct": 5.61,
+      "limit_up_count": 11,
+      "limit_down_count": 0,
+      "broken_limit_count": 1,
+      "turnover_ratio_5d": 1.0,
+      "ths_hot_hit": true,
+      "consecutive_days": 1,
+      "excess_5d_sum": 5.61,
+      "rank_drop": null,
+      "stage": "震荡/观察",
+      "strength_score": 78.9
+    },
+    {
+      "board_type": "industry",
+      "board_code": "BK1448",
+      "board_name": "横向通用软件",
+      "rank": 2,
+      "in_top20": true,
+      "pct_chg": 6.21,
+      "excess_pct": 5.88,
+      "limit_up_count": 6,
+      "limit_down_count": 0,
+      "broken_limit_count": 0,
+      "turnover_ratio_5d": 1.0,
+      "ths_hot_hit": false,
+      "consecutive_days": 1,
+      "excess_5d_sum": 5.88,
+      "rank_drop": null,
+      "stage": "震荡/观察",
+      "strength_score": 72.6
+    },
+    {
+      "board_type": "concept",
+      "board_code": "BK1075",
+      "board_name": "电子身份证",
+      "rank": 2,
+      "in_top20": true,
+      "pct_chg": 5.56,
+      "excess_pct": 5.23,
+      "limit_up_count": 3,
+      "limit_down_count": 0,
+      "broken_limit_count": 2,
+      "turnover_ratio_5d": 1.0,
+      "ths_hot_hit": true,
+      "consecutive_days": 1,
+      "excess_5d_sum": 5.23,
+      "rank_drop": null,
+      "stage": "震荡/观察",
+      "strength_score": 67.6
+    }
+  ],
+  "candidates": [],
+  "decision_gates": {
+    "market_ok": false,
+    "regime_ok": false,
+    "market_regime": {
+      "regime": "bear",
+      "regime_code": 0,
+      "above_count": 0,
+      "total_count": 4,
+      "above_ma60_count": 0,
+      "ma60_total_count": 4,
+      "deep_bear_active": true,
+      "required_above": 3,
+      "label": "退潮空头",
+      "details": {
+        "000001": {
+          "close": 3565.32,
+          "ma20": 3614.6015,
+          "above_ma20": false,
+          "ma60": 3646.3758,
+          "above_ma60": false
+        },
+        "000300": {
+          "close": 3916.05,
+          "ma20": 3982.107,
+          "above_ma20": false,
+          "ma60": 4049.9285,
+          "above_ma60": false
+        },
+        "399006": {
+          "close": 2197.99,
+          "ma20": 2315.6745,
+          "above_ma20": false,
+          "ma60": 2479.5262,
+          "above_ma60": false
+        },
+        "000688": {
+          "close": 1215.29,
+          "ma20": 1321.9485,
+          "above_ma20": false,
+          "ma60": 1307.7502,
+          "above_ma60": false
+        }
+      }
+    },
+    "sentiment_ok": false,
+    "buy_cutoff_hit": false,
+    "sell_cutoff_hit": false,
+    "blocked_reasons": [
+      "四大指数全线跌破20日线，退潮空头期空仓观望",
+      "大盘情绪44.3不在开仓区间[45, 82]"
+    ]
+  },
+  "etf_panel": {
+    "ok": false,
+    "items": []
+  },
+  "top_news": [
+    {
+      "title": "全球AI网络安全支出有望翻倍，科创创业人工智能ETF永赢盘中涨超2%！",
+      "summary": "【全球AI网络安全支出有望翻倍，科创创业人工智能ETF永赢盘中涨超2%！】12月29日，A股网络安全、国产算力及AI应用板块走强。相关ETF方面，科创创业人工智能ETF永赢（159141）盘中涨超2%，成分股奇安信20CM涨停，深信服涨超7%，海光信息涨超4%，优刻得、星环科技、恒玄科技、盛科通信等个股跟涨。",
+      "time_bj": "2026-12-29 13:23:03",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 35,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "算力AI",
+        "软件信创"
+      ],
+      "matched_signals": [
+        "业绩翻倍"
+      ],
+      "analysis_note": "触发业绩翻倍催化，利多算力AI、软件信创方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 1.1,
+      "rank_score": 58.25
+    },
+    {
+      "title": "东山精密盘中涨超10% 光模块覆盖全速率",
+      "summary": "【东山精密盘中涨超10% 光模块覆盖全速率】12月29日，东山精密（02384.HK）盘中涨超10%，截至13时29分，涨10.31%，报68.450港元/股，成交额7307.26万港元。财信证券及东海证券等机构指出，AI端侧应用普及与国产替代红利下，算力芯片、光模块、PCB及高端存储等上游环节长期仍有增长空间。",
+      "time_bj": "2026-12-29 13:34:48",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 22,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "算力AI"
+      ],
+      "matched_signals": [
+        "国产替代"
+      ],
+      "analysis_note": "触发国产替代催化，利多算力AI方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.9,
+      "rank_score": 35.3
+    },
+    {
+      "title": "今年广州港预计货物吞吐量突破7亿吨 商品汽车出口超120万辆",
+      "summary": "【今年广州港预计货物吞吐量突破7亿吨 商品汽车出口超120万辆】据广视网消息，12月29日，商品汽车出口保障大会在广州南沙区沙仔岛海嘉汽车码头举行。会上宣布：2026年广州港预计完成货物吞吐量7.08亿吨，成为我国第5个、全球第5个年货物吞吐量突破7亿吨的港口；同期商品汽车出口超过120万辆。",
+      "time_bj": "2026-12-29 14:27:45",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 20,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "汽车智驾"
+      ],
+      "matched_signals": [
+        "关键突破"
+      ],
+      "analysis_note": "触发关键突破催化，利多汽车智驾方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.0,
+      "rank_score": 33.0
+    },
+    {
+      "title": "国债保证金折扣升至90%，30年国债ETF博时近5日净流入近3亿，机构：超长端利差跨年突破",
+      "summary": "【国债保证金折扣升至90%，30年国债ETF博时近5日净流入近3亿，机构：超长端利差跨年突破】12月29日，上期所及上期能源、郑商所、大商所、中金所、广期所分别发布《关于有价证券作为保证金业务有关事项的通知》，自2026年12月29日起，标准仓单和国债作为保证金业务的手续费标准调整为0；自12月29日结算时起，国债作为保证金业务的折扣比率调整为90%，标准仓单维持80%不变。",
+      "time_bj": "2026-12-29 13:45:57",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 20,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "关键突破"
+      ],
+      "analysis_note": "触发关键突破催化，利多大金融方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.7,
+      "rank_score": 33.0
+    },
+    {
+      "title": "马斯克否认SpaceX享英伟达芯片特殊折扣：我们和其他客户价格一样",
+      "summary": "【马斯克否认SpaceX享英伟达芯片特殊折扣：我们和其他客户价格一样】SpaceX 首席执行官埃隆 · 马斯克（Elon Musk）在 X 平台发文，回应有关英伟达向 SpaceX 提供特殊采购优惠的报道。马斯克在回复雅虎财经的帖文时表示：“据我所知，我们支付的价格和其他客户一样。英伟达在保持定价一致性方面非常严格。”",
+      "time_bj": "2026-12-29 14:27:14",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 12,
+      "direction": "neutral",
+      "direction_label": "中性",
+      "impact_level": "弱",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "半导体",
+        "算力AI"
+      ],
+      "matched_signals": [
+        "采购落地"
+      ],
+      "analysis_note": "涉及半导体、算力AI方向，多空信号偏中性，看下个交易日资金是否买账。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.0,
+      "rank_score": 23.8
+    },
+    {
+      "title": "沪深两市成交额超1万亿元 较上日此时放量超300亿元",
+      "summary": "沪深两市成交额超1万亿元，较上日此时放量超300亿元。",
+      "time_bj": "2026-12-29 14:16:53",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 0,
+      "direction": "neutral",
+      "direction_label": "中性",
+      "impact_level": "弱",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [],
+      "analysis_note": "属常规宏观动态，多空方向偏中性，继续观察盘面量能变化。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.2,
+      "rank_score": 18.0
+    }
+  ],
+  "hot_list_hash": "d066b41decb5d66d"
+}
