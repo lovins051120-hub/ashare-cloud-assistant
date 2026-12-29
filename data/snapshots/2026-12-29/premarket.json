@@ -1,0 +1,246 @@
+{
+  "status": "ok",
+  "target_trade_date": "2026-12-29",
+  "data_time": "2026-12-28 16:14:48",
+  "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+  "meta": {
+    "status": "ok",
+    "slot": "premarket",
+    "target_trade_date": "2026-12-29",
+    "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+    "batch_id": "2026-12-29_premarket_20261229T082613",
+    "run_time_bj": "2026-12-29 08:26:13",
+    "run_start_time_bj": "2026-12-29 08:26:08",
+    "compute_done_time_bj": "2026-12-29 08:26:13",
+    "data_time": "2026-12-28 16:14:48",
+    "delayed": false,
+    "degraded_notes": [],
+    "verification_status": {
+      "verified": false,
+      "tag": "【未验证】",
+      "threshold_label": "未达到最低统计样本门槛",
+      "earliest_date": "2026-12-25",
+      "span_days": 4,
+      "snapshot_days": 2,
+      "invalid_or_error_days": 0,
+      "current_strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+      "current_version_earliest_date": "",
+      "current_version_span_days": 0,
+      "current_version_snapshot_days": 0,
+      "version_snapshot_counts": {}
+    }
+  },
+  "market_summary": {
+    "indices": {
+      "000001": {
+        "code": "000001",
+        "name": "上证指数",
+        "price": 3553.67,
+        "prev_close": 3557.74,
+        "pct_chg": -0.11,
+        "amount_yuan": 520528460000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 16:14:27"
+      },
+      "000300": {
+        "code": "000300",
+        "name": "沪深300",
+        "price": 3899.96,
+        "prev_close": 3902.84,
+        "pct_chg": -0.07,
+        "amount_yuan": 308338440000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 16:14:09"
+      },
+      "399001": {
+        "code": "399001",
+        "name": "深证成指",
+        "price": 10274.88,
+        "prev_close": 10310.05,
+        "pct_chg": -0.34,
+        "amount_yuan": 614082720000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 16:14:33"
+      },
+      "399006": {
+        "code": "399006",
+        "name": "创业板指",
+        "price": 2194.4,
+        "prev_close": 2189.33,
+        "pct_chg": 0.23,
+        "amount_yuan": 275816280000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 16:14:48"
+      },
+      "000688": {
+        "code": "000688",
+        "name": "科创50",
+        "price": 1212.07,
+        "prev_close": 1234.62,
+        "pct_chg": -1.83,
+        "amount_yuan": 61125310000.0,
+        "trade_date": "2026-12-28",
+        "data_time": "2026-12-28 16:14:09"
+      }
+    },
+    "breadth": {},
+    "avg_20d_turnover_yuan": 0.0,
+    "zt_count": null,
+    "dt_count": null,
+    "zb_count": null,
+    "zt_codes": []
+  },
+  "sentiment": {},
+  "market_regime": {},
+  "top_boards": [],
+  "candidates": [],
+  "decision_gates": {},
+  "etf_panel": {
+    "ok": false,
+    "items": []
+  },
+  "top_news": [
+    {
+      "title": "年内A股回购增持量质齐升",
+      "summary": "【年内A股回购增持量质齐升】今年以来，在政策持续引导与上市公司积极作为的双重作用下，A股市场回购增持持续升温。数据显示，截至12月28日，年内已有1029家A股上市公司披露回购方案1160单，回购金额上限合计3211.34亿元，同比增长101.96%；737家A股上市公司披露重要股东增持计划，同比增长26.63%，金额上限合计超1000亿元。",
+      "time_bj": "2026-12-29 07:48:00",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 86,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "强",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [
+        "资金增持",
+        "股份回购",
+        "同比增长"
+      ],
+      "analysis_note": "命中资金增持、股份回购信号，偏暖提振大盘风险偏好，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.6,
+      "rank_score": 116.9
+    },
+    {
+      "title": "上市公司回购增持分红齐发力 产业资本正以真金白银确立价值锚点",
+      "summary": "【上市公司回购增持分红齐发力 产业资本正以真金白银确立价值锚点】数据显示，截至12月28日记者发稿时，今年以来A股上市公司披露的申请股票回购增持贷款金额上限合计超过1400亿元，披露家数和金额均超过去年全年；A股公司实施现金分红总额已超2.5万亿元。此外，沪深两市上市公司新增披露近千单回购计划，预计回购金额上限超3000亿元，已近去年全年的2倍，创单年度回购计划金额历史新高。",
+      "time_bj": "2026-12-29 07:52:03",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 82,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "强",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "稀土有色"
+      ],
+      "matched_signals": [
+        "资金增持",
+        "股份回购",
+        "现金分红"
+      ],
+      "analysis_note": "触发资金增持、股份回购催化，利多稀土有色方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.6,
+      "rank_score": 112.3
+    },
+    {
+      "title": "AI数据中心重构光纤市场 产业链加速扩产升级",
+      "summary": "【AI数据中心重构光纤市场 产业链加速扩产升级】从服务千家万户的通信网络，到连接数据中心内的算力集群，一根光纤背后的市场需求正在发生变化。亨通光电相关负责人告诉记者：“光纤以前主要的客户是运营商，数据中心市场在2025年年底之前，占比很少，但现在，数据中心市场出货量的占比越来越大，增长非常迅速。”2026年1-11月，我国光纤制造、光缆制造行业利润分别增长6.6倍和1.7倍。国家统计局工业司首席统计师于卫宁解读相关数据时表示，“算力驱动推高光纤光缆行业景气度。”",
+      "time_bj": "2026-12-29 07:54:05",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 45,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "算力AI",
+        "通信6G"
+      ],
+      "matched_signals": [
+        "产业扩产",
+        "产业升级"
+      ],
+      "analysis_note": "触发产业扩产、产业升级催化，利多算力AI、通信6G方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.5,
+      "rank_score": 69.75
+    },
+    {
+      "title": "多地披露明年一季度地方债发行计划",
+      "summary": "【多地披露明年一季度地方债发行计划】地方政府专项债券是带动扩大有效投资的重要工具。目前，不少地方已开始筹备新一年的发债工作。万得数据显示，截至12月28日，浙江、山东、江苏等地已披露2027年一季度地方政府债券发行计划，合计规模达到13285.29亿元，其中新增专项债7875.97亿元，占比达到59.3%。",
+      "time_bj": "2026-12-29 07:47:00",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 21,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [
+        "专项债支持"
+      ],
+      "analysis_note": "命中专项债支持信号，偏暖提振大盘风险偏好，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.7,
+      "rank_score": 42.15
+    },
+    {
+      "title": "齐心集团中标光大银行全行营销宣传品供应商选型入围项目",
+      "summary": "【齐心集团中标光大银行全行营销宣传品供应商选型入围项目】据齐心集团消息，近日，齐心集团中标光大银行全行营销宣传品供应商选型入围项目，为光大银行提供营销宣传品一站式数字化采购服务。",
+      "time_bj": "2026-12-29 08:21:12",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 26,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "中标订单",
+        "采购落地"
+      ],
+      "analysis_note": "触发中标订单、采购落地催化，利多大金融方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.1,
+      "rank_score": 39.9
+    },
+    {
+      "title": "国家药监局通过脑机接口“聚智行动”方案 供应链有望迎来订单释放",
+      "summary": "【国家药监局通过脑机接口“聚智行动”方案 供应链有望迎来订单释放】国家药监局党组书记、局长黄果27日主持召开会议，深入学习贯彻中央经济工作会议精神，研究部署优化中药审评审批、建立药品市场独占期制度、推动脑机接口医疗器械创新高质量发展等工作。会议审议通过了国家药监局《关于优化中药审评审批工作有关事项的公告》《罕见病和儿童用药品市场独占期实施办法》和《脑机接口医疗器械创新高质量发展“聚智行动”方案》等。",
+      "time_bj": "2026-12-29 08:14:03",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 22,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "医药生物"
+      ],
+      "matched_signals": [
+        "创出新高"
+      ],
+      "analysis_note": "触发创出新高催化，利多医药生物方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.2,
+      "rank_score": 35.3
+    }
+  ],
+  "hot_list_hash": ""
+}
