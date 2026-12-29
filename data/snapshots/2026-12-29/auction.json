@@ -1,0 +1,242 @@
+{
+  "status": "ok",
+  "target_trade_date": "2026-12-29",
+  "data_time": "2026-12-29 09:26:03",
+  "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+  "meta": {
+    "status": "ok",
+    "slot": "auction",
+    "target_trade_date": "2026-12-29",
+    "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+    "batch_id": "2026-12-29_auction_20261229T092609",
+    "run_time_bj": "2026-12-29 09:26:09",
+    "run_start_time_bj": "2026-12-29 09:26:03",
+    "compute_done_time_bj": "2026-12-29 09:26:09",
+    "data_time": "2026-12-29 09:26:03",
+    "delayed": false,
+    "degraded_notes": [],
+    "verification_status": {
+      "verified": false,
+      "tag": "【未验证】",
+      "threshold_label": "未达到最低统计样本门槛",
+      "earliest_date": "2026-12-25",
+      "span_days": 4,
+      "snapshot_days": 2,
+      "invalid_or_error_days": 0,
+      "current_strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+      "current_version_earliest_date": "",
+      "current_version_span_days": 0,
+      "current_version_snapshot_days": 0,
+      "version_snapshot_counts": {}
+    }
+  },
+  "market_summary": {
+    "indices": {
+      "000001": {
+        "code": "000001",
+        "name": "上证指数",
+        "price": 3554.26,
+        "prev_close": 3553.67,
+        "pct_chg": 0.02,
+        "amount_yuan": 2789210000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 09:26:03"
+      },
+      "000300": {
+        "code": "000300",
+        "name": "沪深300",
+        "price": 3901.67,
+        "prev_close": 3899.96,
+        "pct_chg": 0.04,
+        "amount_yuan": 1203670000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 09:26:03"
+      },
+      "399001": {
+        "code": "399001",
+        "name": "深证成指",
+        "price": 10290.12,
+        "prev_close": 10274.88,
+        "pct_chg": 0.15,
+        "amount_yuan": 4187380000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 09:25:03"
+      },
+      "399006": {
+        "code": "399006",
+        "name": "创业板指",
+        "price": 2201.02,
+        "prev_close": 2194.4,
+        "pct_chg": 0.3,
+        "amount_yuan": 0.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 09:25:03"
+      },
+      "000688": {
+        "code": "000688",
+        "name": "科创50",
+        "price": 1218.22,
+        "prev_close": 1212.07,
+        "pct_chg": 0.51,
+        "amount_yuan": 229570000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 09:26:03"
+      }
+    },
+    "breadth": {},
+    "avg_20d_turnover_yuan": 0.0,
+    "zt_count": null,
+    "dt_count": null,
+    "zb_count": null,
+    "zt_codes": []
+  },
+  "sentiment": {},
+  "market_regime": {},
+  "top_boards": [],
+  "candidates": [],
+  "decision_gates": {},
+  "etf_panel": {
+    "ok": false,
+    "items": []
+  },
+  "top_news": [
+    {
+      "title": "深圳前11月对APEC成员经济体进出口同比增42%",
+      "summary": "【深圳前11月对APEC成员经济体进出口同比增42%】深圳海关12月28日透露，前11个月，深圳对APEC其他成员经济体进出口总值4.03万亿元，同比增长42%，规模创历史同期新高。APEC区域经贸合作红利持续释放，成为拉动深圳外贸增长的重要引擎。",
+      "time_bj": "2026-12-29 09:10:20",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 33,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [
+        "同比增长"
+      ],
+      "analysis_note": "命中同比增长信号，偏暖提振大盘风险偏好，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.3,
+      "rank_score": 55.95
+    },
+    {
+      "title": "主动ETF十大重仓股：中际旭创遭大幅减持",
+      "summary": "【主动ETF十大重仓股：中际旭创遭大幅减持】今日共18只主动ETF披露申购赎回清单（PCF）。根据上述ETF申赎清单整理，12月28日，主动ETF十大重仓股名单较上期未变。持股市值前三位是贵州茅台、美的集团、招商银行。",
+      "time_bj": "2026-12-29 08:59:00",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": -34,
+      "direction": "bearish",
+      "direction_label": "利空",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "股东减持"
+      ],
+      "analysis_note": "出现股东减持扰动，利空大金融方向，短期回避该板块弱势补跌股。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.5,
+      "rank_score": 49.1
+    },
+    {
+      "title": "主动ETF减持亚钾国际、兆驰股份、良信股份",
+      "summary": "【主动ETF减持亚钾国际、兆驰股份、良信股份】今日共18只主动ETF披露申购赎回清单（PCF）。根据上述ETF申赎清单整理，12月28日，本期遭主动ETF减持的个股共572只，包括亚钾国际、兆驰股份、良信股份、中国东航、浙商银行、爱尔眼科、中国石化、工业富联、石化油服、光大银行等。减仓力度居首的是亚钾国际。",
+      "time_bj": "2026-12-29 08:59:00",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": -28,
+      "direction": "bearish",
+      "direction_label": "利空",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "股东减持"
+      ],
+      "analysis_note": "出现股东减持扰动，利空大金融方向，短期回避该板块弱势补跌股。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.5,
+      "rank_score": 42.2
+    },
+    {
+      "title": "行云科技成为天行云合作HBM系列产品独家授权分销商",
+      "summary": "【行云科技成为天行云合作HBM系列产品独家授权分销商】近期，行云科技已与深圳市天行云供应链有限公司签订《HBM3E高带宽存储器产品采购合同》。根据合同，行云科技作为天行云HBM系列产品独家授权分销商，将面向AI服务器、智算集群等客户承接该系列产品的渠道、认证与技术支持工作，并解决部分自用。",
+      "time_bj": "2026-12-29 09:14:29",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 22,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "算力AI"
+      ],
+      "matched_signals": [
+        "采购落地",
+        "政策支持"
+      ],
+      "analysis_note": "触发采购落地、政策支持催化，利多算力AI方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.2,
+      "rank_score": 35.3
+    },
+    {
+      "title": "主动ETF最新加仓京沪高铁、工商银行 新进湘财股份、金证股份",
+      "summary": "【主动ETF最新加仓京沪高铁、工商银行 新进湘财股份、金证股份】今日共18只主动ETF披露申购赎回清单（PCF）。根据上述ETF申赎清单整理，12月28日，最新获主动ETF增持的个股共146只，包括京沪高铁、工商银行、邮储银行、中国人保、云天化、中国银行、隆鑫通用、交通银行、北方稀土、紫江企业等。加仓力度居首的是京沪高铁，目前共有5只主动ETF持有该股。新进个股共6只，包括湘财股份、金证股份、英杰电气、容百科技、信捷电气、山西证券。买入数量最高的是湘财股份。",
+      "time_bj": "2026-12-29 08:59:00",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 22,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "资金增持"
+      ],
+      "analysis_note": "触发资金增持催化，利多大金融方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.5,
+      "rank_score": 35.3
+    },
+    {
+      "title": "台积电先进制程明年拟再涨价5%至10%",
+      "summary": "【台积电先进制程明年拟再涨价5%至10%】12月29日，据报道，受AI及高速运算需求强劲、生产成本上升等因素推动，台积电计划2027年再次上调先进制程报价，涨幅约为5%至10%，具体取决于客户采用的制程及订单规模。业界称，台积电2纳米及A16制程产能供不应求，订单已排至2028年以后。台积电此前已与客户协商，计划2026年至2029年连续四年调价。公司表示，定价策略以价值为导向，将继续与客户紧密合作，但不评论具体价格。",
+      "time_bj": "2026-12-29 08:58:10",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 22,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "算力AI"
+      ],
+      "matched_signals": [
+        "行业涨价"
+      ],
+      "analysis_note": "触发行业涨价催化，利多算力AI方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.5,
+      "rank_score": 35.3
+    }
+  ],
+  "hot_list_hash": "df9bad0db60f3162"
+}
