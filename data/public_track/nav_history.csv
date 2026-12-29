@@ -1,3 +1,4 @@
-trade_date,cash_weight,market_weight,unit_nav,peak_unit_nav,drawdown_pct,positions_count,buy_paused,nav_000001,excess_000001,nav_000300,excess_000300,nav_399001,excess_399001,nav_399006,excess_399006,nav_000688,excess_000688
-2026-12-25,1.0,0,1.0,1.0,0.0,0,False,0.9928,0.72,0.9932,0.68,0.984,1.6,0.9782,2.18,0.9775,2.25
-2026-12-28,1.0,0,1.0,1.0,0.0,0,False,0.9916,0.84,0.9925,0.75,0.9806,1.94,0.9805,1.95,0.9596,4.04
+trade_date,cash_weight,ledger_cash_weight,frozen_cash_weight,available_cash_weight,market_weight,exposure_pct,unit_nav,peak_unit_nav,drawdown_pct,cycle_drawdown_pct,global_drawdown_pct,positions_count,buy_paused,strategy_rule_version,nav_000001,excess_000001,nav_000300,excess_000300,nav_399001,excess_399001,nav_399006,excess_399006,nav_000688,excess_000688
+2026-12-25,1.0,,,,0,,1.0,1.0,0.0,,,0,False,,0.9928,0.72,0.9932,0.68,0.984,1.6,0.9782,2.18,0.9775,2.25
+2026-12-28,1.0,,,,0,,1.0,1.0,0.0,,,0,False,,0.9916,0.84,0.9925,0.75,0.9806,1.94,0.9805,1.95,0.9596,4.04
+2026-12-29,1.0,1.0,0.0,1.0,0,0.0,1.0,1.0,0.0,0.0,0.0,0,False,m2-r2-s1:43902c6aef6c,0.9941,0.59,0.9955,0.45,0.9847,1.53,0.9828,1.72,0.9632,3.68
