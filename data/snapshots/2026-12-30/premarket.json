@@ -1,0 +1,247 @@
+{
+  "status": "ok",
+  "target_trade_date": "2026-12-30",
+  "data_time": "2026-12-29 16:14:36",
+  "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+  "meta": {
+    "status": "ok",
+    "slot": "premarket",
+    "target_trade_date": "2026-12-30",
+    "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+    "batch_id": "2026-12-30_premarket_20261230T082611",
+    "run_time_bj": "2026-12-30 08:26:11",
+    "run_start_time_bj": "2026-12-30 08:26:06",
+    "compute_done_time_bj": "2026-12-30 08:26:11",
+    "data_time": "2026-12-29 16:14:36",
+    "delayed": false,
+    "degraded_notes": [],
+    "verification_status": {
+      "verified": false,
+      "tag": "【未验证】",
+      "threshold_label": "未达到最低统计样本门槛",
+      "earliest_date": "2026-12-25",
+      "span_days": 5,
+      "snapshot_days": 3,
+      "invalid_or_error_days": 0,
+      "current_strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+      "current_version_earliest_date": "2026-12-29",
+      "current_version_span_days": 1,
+      "current_version_snapshot_days": 1,
+      "version_snapshot_counts": {
+        "m2-r2-s1:43902c6aef6c": 1
+      }
+    }
+  },
+  "market_summary": {
+    "indices": {
+      "000001": {
+        "code": "000001",
+        "name": "上证指数",
+        "price": 3562.5,
+        "prev_close": 3553.67,
+        "pct_chg": 0.25,
+        "amount_yuan": 528167810000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 16:14:27"
+      },
+      "000300": {
+        "code": "000300",
+        "name": "沪深300",
+        "price": 3912.01,
+        "prev_close": 3899.96,
+        "pct_chg": 0.31,
+        "amount_yuan": 323517020000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 16:14:09"
+      },
+      "399001": {
+        "code": "399001",
+        "name": "深证成指",
+        "price": 10317.81,
+        "prev_close": 10274.88,
+        "pct_chg": 0.42,
+        "amount_yuan": 636392320000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 16:14:21"
+      },
+      "399006": {
+        "code": "399006",
+        "name": "创业板指",
+        "price": 2199.48,
+        "prev_close": 2194.4,
+        "pct_chg": 0.23,
+        "amount_yuan": 282584270000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 16:14:36"
+      },
+      "000688": {
+        "code": "000688",
+        "name": "科创50",
+        "price": 1216.62,
+        "prev_close": 1212.07,
+        "pct_chg": 0.38,
+        "amount_yuan": 65103740000.0,
+        "trade_date": "2026-12-29",
+        "data_time": "2026-12-29 16:14:09"
+      }
+    },
+    "breadth": {},
+    "avg_20d_turnover_yuan": 0.0,
+    "zt_count": null,
+    "dt_count": null,
+    "zb_count": null,
+    "zt_codes": []
+  },
+  "sentiment": {},
+  "market_regime": {},
+  "top_boards": [],
+  "candidates": [],
+  "decision_gates": {},
+  "etf_panel": {
+    "ok": false,
+    "items": []
+  },
+  "top_news": [
+    {
+      "title": "举牌退潮仓位升高 险资权益配置换挡前行",
+      "summary": "【举牌退潮仓位升高 险资权益配置换挡前行】险资权益布局的“反差”成为市场关注焦点：一方面，举牌明显降温。据中国保险行业协会披露信息统计，按上市公司公告日口径，2026年险资实际举牌9次，较2025年公告日口径34次、交易日口径41次大幅回落；另一方面，仓位持续提升。金融监管总局数据显示，三季度末保险行业资金运用余额41.64万亿元，股票投资余额4.25万亿元，占产寿险公司投资资产比例10.56%，环比提高0.15个百分点，创监管披露以来新高。",
+      "time_bj": "2026-12-30 07:40:09",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": -36,
+      "direction": "bearish",
+      "direction_label": "利空",
+      "impact_level": "强",
+      "scope": "大盘宏观",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "大幅回落"
+      ],
+      "analysis_note": "命中大幅回落风险，压制市场风险偏好，重点施压大金融，早盘防低开分歧，先管住手。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.8,
+      "rank_score": 59.4
+    },
+    {
+      "title": "“以旧换新”新目录来了！看看哪些能省钱？",
+      "summary": "【“以旧换新”新目录来了！看看哪些能省钱？】以前，要享受新能源车补贴，必须置换更新或者报废更新才可以，也就是说必须有一台旧车才能享受政策。这次，新政策明确提出，支持“新购”新能源车。这就意味着，现在手里没车的，在买车时也能享受到补贴，政策覆盖范围扩大了。对于很多年轻人来说，可以考虑买自己人生的第一台车了。另外，还有很多人喜欢皮卡车，按照新政策，购买新能源皮卡，也能享受优惠。",
+      "time_bj": "2026-12-30 07:53:50",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 29,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大消费"
+      ],
+      "matched_signals": [
+        "政策刺激",
+        "政策支持"
+      ],
+      "analysis_note": "触发政策刺激、政策支持催化，利多大消费方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.5,
+      "rank_score": 43.35
+    },
+    {
+      "title": "固态电池产业近期利好频现 17只概念股未来两年业绩有望高增长",
+      "summary": "【固态电池产业近期利好频现 17只概念股未来两年业绩有望高增长】固态电池产业近期利好频现。近期丰田披露全固态电池最新进展：项目已进入生产筹备和产线工艺搭建阶段，量产目标窗口锁定2027年至2028年，计划在此期间实现首次商业化装车。宁德时代也传出大消息，公司250MWh新型电池研发项目已于近期取得环评批复，项目投资约2.61亿元。",
+      "time_bj": "2026-12-30 07:47:04",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 28,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "新能源"
+      ],
+      "matched_signals": [
+        "明确利好"
+      ],
+      "analysis_note": "触发明确利好催化，利多新能源方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.7,
+      "rank_score": 42.2
+    },
+    {
+      "title": "广东2027年度中长期电价同比上涨近25% 电力板块或迎基本面拐点",
+      "summary": "【广东2027年度中长期电价同比上涨近25% 电力板块或迎基本面拐点】广发公用团队在2027年度策略中表示，电价面临周期拐点，电力基本面改善确定性强。在煤价上涨驱动电价回升的同时，供需格局也出现反转迹象，一方面需求端新兴产业如算力等有望带动用电量超预期增长，另一方面供给端装机增长放缓，火电核准量下降，风光新增装机大幅放缓，供给增速放缓电力供需反转在即，未来1-2年有望出现供需的明显改善，将支撑电价保持温和上涨。",
+      "time_bj": "2026-12-30 08:14:50",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 27,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "电力能源"
+      ],
+      "matched_signals": [
+        "超预期"
+      ],
+      "analysis_note": "触发超预期催化，利多电力能源方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.2,
+      "rank_score": 41.05
+    },
+    {
+      "title": "英伟达成AI基建关键风险？“大空头”：泡沫已破 但部分股票仍有望创新高！",
+      "summary": "【英伟达成AI基建关键风险？“大空头”：泡沫已破 但部分股票仍有望创新高！】众所周知，知名做空投资人、素有“大空头”之称的迈克尔·伯里（Michael Burry）是人工智能（AI）领域最著名的怀疑论者之一。他本周发出最新警告称，人工智能泡沫已经破裂。他在日前发表于美国杂志《纽约客》的采访中警告，英伟达相关融资困难可能使AI基础设施资本开支提前见顶，并引发持续数年的投资收缩，甚至可能拖累美国经济。",
+      "time_bj": "2026-12-30 08:13:06",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 26,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "算力AI",
+        "地产基建"
+      ],
+      "matched_signals": [
+        "创出新高"
+      ],
+      "analysis_note": "触发创出新高催化，利多算力AI、地产基建方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.2,
+      "rank_score": 39.9
+    },
+    {
+      "title": "中信证券：2027年煤价中枢有望继续抬升 关注三条主线",
+      "summary": "【中信证券：2027年煤价中枢有望继续抬升，关注三条主线】中信证券发布煤炭板块2027年投资策略称，2027年行业供给或继续受到安监因素的约束，供给弹性受限，难以恢复到矿难前水平，需求虽缺乏增长动力，但行业供需基本平衡，煤价中枢有望继续抬升，利好板块估值改善及红利龙头稳健增长。建议沿三条主线寻找投资机会：一是红利龙头目前仍有估值提升空间，建议逢低配置、长期持有动力煤红利龙头；二是关注有产能扩张的Alpha公司；三是把握煤价预期差驱动的反弹行情，建议关注弹性大的公司。",
+      "time_bj": "2026-12-30 08:13:23",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 24,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "明确利好"
+      ],
+      "analysis_note": "触发明确利好催化，利多大金融方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.2,
+      "rank_score": 37.6
+    }
+  ],
+  "hot_list_hash": ""
+}
