@@ -1,0 +1,235 @@
+{
+  "status": "ok",
+  "target_trade_date": "2026-12-30",
+  "data_time": "2026-12-30 09:26:24",
+  "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+  "meta": {
+    "status": "ok",
+    "slot": "auction",
+    "target_trade_date": "2026-12-30",
+    "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+    "batch_id": "2026-12-30_auction_20261230T092626",
+    "run_time_bj": "2026-12-30 09:26:26",
+    "run_start_time_bj": "2026-12-30 09:26:21",
+    "compute_done_time_bj": "2026-12-30 09:26:26",
+    "data_time": "2026-12-30 09:26:24",
+    "delayed": false,
+    "degraded_notes": [],
+    "verification_status": {
+      "verified": false,
+      "tag": "【未验证】",
+      "threshold_label": "未达到最低统计样本门槛",
+      "earliest_date": "2026-12-25",
+      "span_days": 5,
+      "snapshot_days": 3,
+      "invalid_or_error_days": 0,
+      "current_strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+      "current_version_earliest_date": "2026-12-29",
+      "current_version_span_days": 1,
+      "current_version_snapshot_days": 1,
+      "version_snapshot_counts": {
+        "m2-r2-s1:43902c6aef6c": 1
+      }
+    }
+  },
+  "market_summary": {
+    "indices": {
+      "000001": {
+        "code": "000001",
+        "name": "上证指数",
+        "price": 3553.1,
+        "prev_close": 3562.5,
+        "pct_chg": -0.26,
+        "amount_yuan": 3636210000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 09:26:03"
+      },
+      "000300": {
+        "code": "000300",
+        "name": "沪深300",
+        "price": 3902.05,
+        "prev_close": 3912.01,
+        "pct_chg": -0.25,
+        "amount_yuan": 1805050000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 09:26:03"
+      },
+      "399001": {
+        "code": "399001",
+        "name": "深证成指",
+        "price": 10274.22,
+        "prev_close": 10317.81,
+        "pct_chg": -0.42,
+        "amount_yuan": 5828320000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 09:26:09"
+      },
+      "399006": {
+        "code": "399006",
+        "name": "创业板指",
+        "price": 2190.06,
+        "prev_close": 2199.48,
+        "pct_chg": -0.43,
+        "amount_yuan": 0.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 09:25:03"
+      },
+      "000688": {
+        "code": "000688",
+        "name": "科创50",
+        "price": 1207.63,
+        "prev_close": 1216.62,
+        "pct_chg": -0.74,
+        "amount_yuan": 354110000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 09:26:03"
+      }
+    },
+    "breadth": {},
+    "avg_20d_turnover_yuan": 0.0,
+    "zt_count": null,
+    "dt_count": null,
+    "zb_count": null,
+    "zt_codes": []
+  },
+  "sentiment": {},
+  "market_regime": {},
+  "top_boards": [],
+  "candidates": [],
+  "decision_gates": {},
+  "etf_panel": {
+    "ok": false,
+    "items": []
+  },
+  "top_news": [
+    {
+      "title": "机构：2026年全球纯晶圆代工市场营收将达2360亿美元 同比增长37%",
+      "summary": "【机构：2026年全球纯晶圆代工市场营收将达2360亿美元 同比增长37%】Counterpoint Research预估，因AI需求持续畅旺，全球半导体产业全面成长，今年全球纯晶圆代工市场营收将达2360亿美元，同比增长37%，台积电全年营收可望达1760亿美元，同比增长约44%，成长幅度优于整体市场。",
+      "time_bj": "2026-12-30 09:08:54",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 34,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "半导体"
+      ],
+      "matched_signals": [
+        "同比增长"
+      ],
+      "analysis_note": "触发同比增长催化，利多半导体方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.3,
+      "rank_score": 49.1
+    },
+    {
+      "title": "港股2027年怎么走？券商有哪些分歧与共识？",
+      "summary": "【港股2027年怎么走？券商有哪些分歧与共识？】上周港股如期在圣诞节前出现修复，恒指周涨3.1%。不过，反弹能否延续至跨年，机构判断仍偏谨慎。结合券商2027年港股年度策略与今年年末行情，多数观点认为压制港股的因素正在边际缓和，但流动性拐点尚未到来；盈利温和修复、估值扩张空间有限，全年更可能前低后高、结构分化。分歧则主要在转机出现在年中还是一季度后，以及红利与科技如何切换。",
+      "time_bj": "2026-12-30 08:48:00",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 23,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "风险缓和"
+      ],
+      "analysis_note": "触发风险缓和催化，利多大金融方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.6,
+      "rank_score": 44.45
+    },
+    {
+      "title": "巴西粮食产量创新高 中国是巴西农产品最大出口市场",
+      "summary": "【巴西粮食产量创新高 中国是巴西农产品最大出口市场】报告显示，尽管面临经济和气候等多重挑战，巴西农业仍保持较强增长韧性，粮食产量较上一作物年度增长2.6%，几乎所有主要农作物均实现增产。",
+      "time_bj": "2026-12-30 09:05:05",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 26,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "农林牧渔"
+      ],
+      "matched_signals": [
+        "创出新高"
+      ],
+      "analysis_note": "触发创出新高催化，利多农林牧渔方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.4,
+      "rank_score": 39.9
+    },
+    {
+      "title": "央行今日进行2115亿元人民币隔夜逆回购操作",
+      "summary": "【央行今日进行2115亿元人民币隔夜逆回购操作】12月30日消息，央行今日进行2115亿元人民币隔夜逆回购操作，操作利率为1.25%。",
+      "time_bj": "2026-12-30 09:22:42",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 0,
+      "direction": "neutral",
+      "direction_label": "中性",
+      "impact_level": "弱",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [],
+      "analysis_note": "属常规宏观动态，多空方向偏中性，继续观察盘面量能变化。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.1,
+      "rank_score": 18.0
+    },
+    {
+      "title": "香港恒生指数跌0.31%",
+      "summary": "港股开盘，香港恒生指数跌0.31%，报22425.24点；恒生科技指数跌0.58%，报3492.35点。",
+      "time_bj": "2026-12-30 09:21:08",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 0,
+      "direction": "neutral",
+      "direction_label": "中性",
+      "impact_level": "弱",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [],
+      "analysis_note": "属常规宏观动态，多空方向偏中性，继续观察盘面量能变化。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.1,
+      "rank_score": 18.0
+    },
+    {
+      "title": "东软医疗启动IPO辅导",
+      "summary": "【东软医疗启动IPO辅导】证监会网站披露，东软医疗系统股份有限公司于2026年12月29日在辽宁证监局办理辅导备案登记，拟首次公开发行股票并上市，辅导券商为中信证券。辅导备案报告显示，该公司无控股股东、实际控制人。",
+      "time_bj": "2026-12-30 09:16:08",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 0,
+      "direction": "neutral",
+      "direction_label": "中性",
+      "impact_level": "弱",
+      "scope": "大盘宏观",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [],
+      "analysis_note": "涉及大金融方向，多空信号偏中性，看下个交易日资金是否买账。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.2,
+      "rank_score": 18.0
+    }
+  ],
+  "hot_list_hash": "05d83eaf36c36329"
+}
