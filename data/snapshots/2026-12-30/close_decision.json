@@ -1,0 +1,461 @@
+{
+  "status": "ok",
+  "target_trade_date": "2026-12-30",
+  "data_time": "2026-12-30 14:28:33",
+  "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+  "meta": {
+    "status": "ok",
+    "slot": "close_decision",
+    "target_trade_date": "2026-12-30",
+    "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+    "batch_id": "2026-12-30_close_decision_20261230T142944",
+    "run_time_bj": "2026-12-30 14:29:44",
+    "run_start_time_bj": "2026-12-30 14:28:30",
+    "compute_done_time_bj": "2026-12-30 14:29:44",
+    "data_time": "2026-12-30 14:28:33",
+    "delayed": false,
+    "degraded_notes": [
+      "部分板块成分股拉取跳过: BK0505,BK1666,BK1139,BK0979,BK1623,BK1412",
+      "板块5日量比K线源暂不可用，量比按实时值或默认1.0倍计"
+    ],
+    "verification_status": {
+      "verified": false,
+      "tag": "【未验证】",
+      "threshold_label": "未达到最低统计样本门槛",
+      "earliest_date": "2026-12-25",
+      "span_days": 5,
+      "snapshot_days": 3,
+      "invalid_or_error_days": 0,
+      "current_strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+      "current_version_earliest_date": "2026-12-29",
+      "current_version_span_days": 1,
+      "current_version_snapshot_days": 1,
+      "version_snapshot_counts": {
+        "m2-r2-s1:43902c6aef6c": 1
+      }
+    }
+  },
+  "market_summary": {
+    "indices": {
+      "000001": {
+        "code": "000001",
+        "name": "上证指数",
+        "price": 3587.53,
+        "prev_close": 3562.5,
+        "pct_chg": 0.7,
+        "amount_yuan": 501681400000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 14:28:27"
+      },
+      "000300": {
+        "code": "000300",
+        "name": "沪深300",
+        "price": 3955.68,
+        "prev_close": 3912.01,
+        "pct_chg": 1.12,
+        "amount_yuan": 313567170000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 14:28:27"
+      },
+      "399001": {
+        "code": "399001",
+        "name": "深证成指",
+        "price": 10344.75,
+        "prev_close": 10317.81,
+        "pct_chg": 0.26,
+        "amount_yuan": 602474560000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 14:28:27"
+      },
+      "399006": {
+        "code": "399006",
+        "name": "创业板指",
+        "price": 2199.2,
+        "prev_close": 2199.48,
+        "pct_chg": -0.01,
+        "amount_yuan": 254272590000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 14:28:27"
+      },
+      "000688": {
+        "code": "000688",
+        "name": "科创50",
+        "price": 1219.66,
+        "prev_close": 1216.62,
+        "pct_chg": 0.25,
+        "amount_yuan": 55562860000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 14:28:27"
+      }
+    },
+    "breadth": {
+      "up_count": 1437,
+      "down_count": 3764,
+      "flat_count": 93,
+      "sh_sz_turnover_yuan": 1104404721857.58,
+      "trade_date": "2026-12-30",
+      "data_time": "2026-12-30 14:28:33",
+      "source": "eastmoney_ulist"
+    },
+    "avg_20d_turnover_yuan": 1458746396000.0,
+    "zt_count": 42,
+    "dt_count": 41,
+    "zb_count": 16,
+    "zt_codes": [
+      "000402",
+      "002482",
+      "002543",
+      "002912",
+      "600665",
+      "000590",
+      "600881",
+      "002474",
+      "300779",
+      "003029",
+      "600850",
+      "605366",
+      "601068",
+      "002116",
+      "600241",
+      "000151",
+      "300374",
+      "000717",
+      "603876",
+      "601106",
+      "600654",
+      "603458",
+      "000839",
+      "002439",
+      "002105",
+      "002972",
+      "301292",
+      "001306",
+      "603906",
+      "002805",
+      "603026",
+      "605318",
+      "002221",
+      "000695",
+      "001257",
+      "002378",
+      "002812",
+      "000020",
+      "002842",
+      "000688",
+      "603162",
+      "603103"
+    ]
+  },
+  "sentiment": {
+    "applicable": true,
+    "score": 22.8,
+    "label": "冰点退潮（空仓观望）",
+    "components": {
+      "breadth_25": 4.34,
+      "zt_net_12": 0.0,
+      "zb_rate_10": 6.09,
+      "prev_zt_8": 1.01,
+      "max_lbc_8": 2.67,
+      "promo_7": 2.33,
+      "volume_20": 6.4,
+      "margin_10": 0.0
+    },
+    "metrics": {
+      "up_count": 1437,
+      "down_count": 3764,
+      "flat_count": 93,
+      "up_ratio_pct": 27.1,
+      "zt_count": 42,
+      "dt_count": 41,
+      "zb_count": 16,
+      "zb_rate_pct": 27.6,
+      "max_lbc": 3,
+      "lb2_plus_count": 7,
+      "promo_rate_pct": 11.7,
+      "prev_zt_cnt": 60,
+      "prev_zt_avg_pct": -1.24,
+      "sh_sz_turnover_yi": 11044.0,
+      "est_full_day_turnover_yi": 12751.0,
+      "avg_20d_turnover_yi": 14587.5,
+      "vol_ratio_20d": 0.87,
+      "rz_5d_pct": -1.6
+    },
+    "notes": []
+  },
+  "market_regime": {
+    "regime": "bear",
+    "regime_code": 0,
+    "above_count": 0,
+    "total_count": 4,
+    "above_ma60_count": 0,
+    "ma60_total_count": 4,
+    "deep_bear_active": true,
+    "required_above": 3,
+    "label": "退潮空头",
+    "details": {
+      "000001": {
+        "close": 3587.53,
+        "ma20": 3610.449,
+        "above_ma20": false,
+        "ma60": 3642.0845,
+        "above_ma60": false
+      },
+      "000300": {
+        "close": 3955.68,
+        "ma20": 3975.8845,
+        "above_ma20": false,
+        "ma60": 4043.1622,
+        "above_ma60": false
+      },
+      "399006": {
+        "close": 2199.2,
+        "ma20": 2301.494,
+        "above_ma20": false,
+        "ma60": 2463.9497,
+        "above_ma60": false
+      },
+      "000688": {
+        "close": 1219.66,
+        "ma20": 1313.111,
+        "above_ma20": false,
+        "ma60": 1302.5998,
+        "above_ma60": false
+      }
+    }
+  },
+  "top_boards": [
+    {
+      "board_type": "industry",
+      "board_code": "BK1625",
+      "board_name": "钨",
+      "rank": 2,
+      "in_top20": true,
+      "pct_chg": 6.64,
+      "excess_pct": 5.94,
+      "limit_up_count": 2,
+      "limit_down_count": 0,
+      "broken_limit_count": 0,
+      "turnover_ratio_5d": 1.0,
+      "ths_hot_hit": true,
+      "consecutive_days": 1,
+      "excess_5d_sum": 5.94,
+      "rank_drop": null,
+      "stage": "震荡/观察",
+      "strength_score": 64.3
+    },
+    {
+      "board_type": "concept",
+      "board_code": "BK1645",
+      "board_name": "昨日打二板以上表现",
+      "rank": 1,
+      "in_top20": true,
+      "pct_chg": 2.93,
+      "excess_pct": 2.23,
+      "limit_up_count": 0,
+      "limit_down_count": 0,
+      "broken_limit_count": 1,
+      "turnover_ratio_5d": 1.0,
+      "ths_hot_hit": false,
+      "consecutive_days": 2,
+      "excess_5d_sum": 6.89,
+      "rank_drop": -6,
+      "stage": "震荡/观察",
+      "strength_score": 45.0
+    }
+  ],
+  "candidates": [],
+  "decision_gates": {
+    "market_ok": false,
+    "regime_ok": false,
+    "market_regime": {
+      "regime": "bear",
+      "regime_code": 0,
+      "above_count": 0,
+      "total_count": 4,
+      "above_ma60_count": 0,
+      "ma60_total_count": 4,
+      "deep_bear_active": true,
+      "required_above": 3,
+      "label": "退潮空头",
+      "details": {
+        "000001": {
+          "close": 3587.53,
+          "ma20": 3610.449,
+          "above_ma20": false,
+          "ma60": 3642.0845,
+          "above_ma60": false
+        },
+        "000300": {
+          "close": 3955.68,
+          "ma20": 3975.8845,
+          "above_ma20": false,
+          "ma60": 4043.1622,
+          "above_ma60": false
+        },
+        "399006": {
+          "close": 2199.2,
+          "ma20": 2301.494,
+          "above_ma20": false,
+          "ma60": 2463.9497,
+          "above_ma60": false
+        },
+        "000688": {
+          "close": 1219.66,
+          "ma20": 1313.111,
+          "above_ma20": false,
+          "ma60": 1302.5998,
+          "above_ma60": false
+        }
+      }
+    },
+    "sentiment_ok": false,
+    "buy_cutoff_hit": false,
+    "sell_cutoff_hit": false,
+    "blocked_reasons": [
+      "四大指数全线跌破20日线，退潮空头期空仓观望",
+      "大盘情绪22.8不在开仓区间[45, 82]"
+    ]
+  },
+  "etf_panel": {
+    "ok": false,
+    "items": []
+  },
+  "top_news": [
+    {
+      "title": "宁德时代成交额A股第一，电池ETF涨超2.7%",
+      "summary": "【宁德时代成交额A股第一，电池ETF涨超2.7%】今日午后锂电材料盘中走强，消息面上，政策端持续强调锂电池等制造业产能调控与治理“内卷式”竞争，市场对新能源行业供需格局改善的预期升温。A股锂电池板块爆发，宁德时代大涨，市值重回万亿元。截至2026年12月30日13：30，宁德时代成交额约86.76亿元，为A股第一。电池整体行业受资金面影响跟随上涨行情，电池ETF东财（159160）涨2.70%，成交量近2000万元。",
+      "time_bj": "2026-12-30 13:35:22",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 31,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "大盘宏观",
+      "affected_sectors": [
+        "新能源"
+      ],
+      "matched_signals": [
+        "强势大涨"
+      ],
+      "analysis_note": "命中强势大涨信号，偏暖提振大盘风险偏好，顺带催化新能源，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.9,
+      "rank_score": 53.65
+    },
+    {
+      "title": "芬兰11月GDP同比增长0.4%",
+      "summary": "芬兰11月GDP同比增长0.4%。",
+      "time_bj": "2026-12-30 14:15:59",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 29,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [
+        "同比增长"
+      ],
+      "analysis_note": "命中同比增长信号，偏暖提振大盘风险偏好，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.2,
+      "rank_score": 51.35
+    },
+    {
+      "title": "新能源车国补带来重磅利好，电池ETF鹏华涨超2%",
+      "summary": "【新能源车国补带来重磅利好，电池ETF鹏华涨超2%】消息面上，GGII预计到2030年我国固态电池出货量有望达到110GWh，2025-2030年年复合增速达到55.8%。相应地，2025年全固态电池装备市场规模仅3.6亿元，至2030年预计达到100亿元。此外，2027年汽车国补迎来重磅更新，消费者名下无车，无需报废、置换也有机会享受到国补。同时，新能源皮卡车纳入补贴范围，并新增个人消费者直接购新补贴。",
+      "time_bj": "2026-12-30 13:30:36",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 34,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "新能源",
+        "汽车智驾"
+      ],
+      "matched_signals": [
+        "明确利好"
+      ],
+      "analysis_note": "触发明确利好催化，利多新能源、汽车智驾方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 1.0,
+      "rank_score": 49.1
+    },
+    {
+      "title": "沪深两市成交额突破1万亿元 较上一个交易日此时放量超700亿元",
+      "summary": "沪深两市成交额突破1万亿元，较上一个交易日此时放量超700亿元。",
+      "time_bj": "2026-12-30 13:56:44",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 26,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "大盘宏观",
+      "affected_sectors": [],
+      "matched_signals": [
+        "关键突破"
+      ],
+      "analysis_note": "命中关键突破信号，偏暖提振大盘风险偏好，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.5,
+      "rank_score": 47.9
+    },
+    {
+      "title": "港股汽车股持续走高 比亚迪股份涨近7%",
+      "summary": "港股汽车股持续走高，比亚迪股份涨近7%，理想汽车-W涨超4%，小鹏集团-W、零跑汽车、小米集团-W跟涨。",
+      "time_bj": "2026-12-30 14:08:03",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 25,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "汽车智驾"
+      ],
+      "matched_signals": [
+        "价格走高"
+      ],
+      "analysis_note": "触发价格走高催化，利多汽车智驾方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.3,
+      "rank_score": 46.75
+    },
+    {
+      "title": "这只REIT连续回调引关注 原始权益人拟出资最高5000万元护盘",
+      "summary": "【这只REIT连续回调引关注 原始权益人拟出资最高5000万元护盘】2026年12月30日上午，基金管理人浙江浙商证券资产管理有限公司发布公告称，原始权益人浙江沪杭甬高速公路股份有限公司拟出资2000万元至5000万元增持基金份额，以稳定市场预期。",
+      "time_bj": "2026-12-30 13:38:18",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 22,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "资金增持"
+      ],
+      "analysis_note": "触发资金增持催化，利多大金融方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.8,
+      "rank_score": 35.3
+    }
+  ],
+  "hot_list_hash": "ef6ac50d8a71f13c"
+}
