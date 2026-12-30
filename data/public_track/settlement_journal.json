@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "status": "COMMITTED",
-  "batch_id": "2026-12-29_afterhours_20261229T203352",
+  "batch_id": "2026-12-30_afterhours_20261230T203302",
   "is_public_track": true,
   "state": {
     "schema_version": 1,
-    "as_of_date": "2026-12-29",
+    "as_of_date": "2026-12-30",
     "last_slot": "afterhours",
-    "last_run_id": "2026-12-29:afterhours",
+    "last_run_id": "2026-12-30:afterhours",
     "cash_weight": 1.0,
     "unit_nav": 1.0,
     "peak_unit_nav": 1.0,
@@ -32,7 +32,7 @@
   },
   "new_trades": [],
   "nav_row": {
-    "trade_date": "2026-12-29",
+    "trade_date": "2026-12-30",
     "cash_weight": 1.0,
     "ledger_cash_weight": 1.0,
     "frozen_cash_weight": 0.0,
@@ -47,15 +47,15 @@
     "positions_count": 0,
     "buy_paused": false,
     "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
-    "nav_000001": 0.9941,
-    "excess_000001": 0.59,
-    "nav_000300": 0.9955,
-    "excess_000300": 0.45,
-    "nav_399001": 0.9847,
-    "excess_399001": 1.53,
-    "nav_399006": 0.9828,
-    "excess_399006": 1.72,
-    "nav_000688": 0.9632,
-    "excess_000688": 3.68
+    "nav_000001": 1.0,
+    "excess_000001": 0.0,
+    "nav_000300": 1.0053,
+    "excess_000300": -0.53,
+    "nav_399001": 0.9853,
+    "excess_399001": 1.47,
+    "nav_399006": 0.9809,
+    "excess_399006": 1.91,
+    "nav_000688": 0.9643,
+    "excess_000688": 3.57
   }
 }

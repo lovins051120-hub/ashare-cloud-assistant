@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "as_of_date": "2026-12-29",
+  "as_of_date": "2026-12-30",
   "last_slot": "afterhours",
-  "last_run_id": "2026-12-29:afterhours",
+  "last_run_id": "2026-12-30:afterhours",
   "cash_weight": 1.0,
   "unit_nav": 1.0,
   "peak_unit_nav": 1.0,
