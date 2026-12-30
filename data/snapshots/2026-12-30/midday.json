@@ -1,0 +1,436 @@
+{
+  "status": "ok",
+  "target_trade_date": "2026-12-30",
+  "data_time": "2026-12-30 11:36:09",
+  "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+  "meta": {
+    "status": "ok",
+    "slot": "midday",
+    "target_trade_date": "2026-12-30",
+    "strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+    "batch_id": "2026-12-30_midday_20261230T113728",
+    "run_time_bj": "2026-12-30 11:37:28",
+    "run_start_time_bj": "2026-12-30 11:36:04",
+    "compute_done_time_bj": "2026-12-30 11:37:28",
+    "data_time": "2026-12-30 11:36:09",
+    "delayed": false,
+    "degraded_notes": [
+      "部分板块成分股拉取跳过: BK0505,BK1666,BK1139,BK0868,BK1623,BK1559,BK1302",
+      "板块5日量比K线源暂不可用，量比按实时值或默认1.0倍计"
+    ],
+    "verification_status": {
+      "verified": false,
+      "tag": "【未验证】",
+      "threshold_label": "未达到最低统计样本门槛",
+      "earliest_date": "2026-12-25",
+      "span_days": 5,
+      "snapshot_days": 3,
+      "invalid_or_error_days": 0,
+      "current_strategy_rule_version": "m2-r2-s1:43902c6aef6c",
+      "current_version_earliest_date": "2026-12-29",
+      "current_version_span_days": 1,
+      "current_version_snapshot_days": 1,
+      "version_snapshot_counts": {
+        "m2-r2-s1:43902c6aef6c": 1
+      }
+    }
+  },
+  "market_summary": {
+    "indices": {
+      "000001": {
+        "code": "000001",
+        "name": "上证指数",
+        "price": 3557.79,
+        "prev_close": 3562.5,
+        "pct_chg": -0.13,
+        "amount_yuan": 339616670000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 11:36:00"
+      },
+      "000300": {
+        "code": "000300",
+        "name": "沪深300",
+        "price": 3920.94,
+        "prev_close": 3912.01,
+        "pct_chg": 0.23,
+        "amount_yuan": 201712670000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 11:36:00"
+      },
+      "399001": {
+        "code": "399001",
+        "name": "深证成指",
+        "price": 10232.34,
+        "prev_close": 10317.81,
+        "pct_chg": -0.83,
+        "amount_yuan": 425878670000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 11:35:09"
+      },
+      "399006": {
+        "code": "399006",
+        "name": "创业板指",
+        "price": 2177.28,
+        "prev_close": 2199.48,
+        "pct_chg": -1.01,
+        "amount_yuan": 177717840000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 11:35:24"
+      },
+      "000688": {
+        "code": "000688",
+        "name": "科创50",
+        "price": 1206.12,
+        "prev_close": 1216.62,
+        "pct_chg": -0.86,
+        "amount_yuan": 35402280000.0,
+        "trade_date": "2026-12-30",
+        "data_time": "2026-12-30 11:36:00"
+      }
+    },
+    "breadth": {
+      "up_count": 779,
+      "down_count": 4414,
+      "flat_count": 101,
+      "sh_sz_turnover_yuan": 765495335272.8,
+      "trade_date": "2026-12-30",
+      "data_time": "2026-12-30 11:36:09",
+      "source": "eastmoney_ulist"
+    },
+    "avg_20d_turnover_yuan": 1458746396000.0,
+    "zt_count": 28,
+    "dt_count": 27,
+    "zb_count": 18,
+    "zt_codes": [
+      "000402",
+      "002482",
+      "002543",
+      "002912",
+      "600665",
+      "000590",
+      "600881",
+      "002474",
+      "300779",
+      "003029",
+      "600850",
+      "605366",
+      "601068",
+      "002116",
+      "600241",
+      "000151",
+      "603876",
+      "600654",
+      "603458",
+      "000839",
+      "002105",
+      "002972",
+      "301292",
+      "301053",
+      "001306",
+      "603906",
+      "002805",
+      "603026"
+    ]
+  },
+  "sentiment": {
+    "applicable": true,
+    "score": 17.0,
+    "label": "冰点退潮（空仓观望）",
+    "components": {
+      "breadth_25": 0.0,
+      "zt_net_12": 0.0,
+      "zb_rate_10": 3.53,
+      "prev_zt_8": 1.51,
+      "max_lbc_8": 2.67,
+      "promo_7": 2.0,
+      "volume_20": 7.28,
+      "margin_10": 0.0
+    },
+    "metrics": {
+      "up_count": 779,
+      "down_count": 4414,
+      "flat_count": 101,
+      "up_ratio_pct": 14.7,
+      "zt_count": 28,
+      "dt_count": 27,
+      "zb_count": 18,
+      "zb_rate_pct": 39.1,
+      "max_lbc": 3,
+      "lb2_plus_count": 6,
+      "promo_rate_pct": 10.0,
+      "prev_zt_cnt": 60,
+      "prev_zt_avg_pct": -0.87,
+      "sh_sz_turnover_yi": 7655.0,
+      "est_full_day_turnover_yi": 13198.2,
+      "avg_20d_turnover_yi": 14587.5,
+      "vol_ratio_20d": 0.9,
+      "rz_5d_pct": -1.6
+    },
+    "notes": []
+  },
+  "market_regime": {
+    "regime": "bear",
+    "regime_code": 0,
+    "above_count": 0,
+    "total_count": 4,
+    "above_ma60_count": 0,
+    "ma60_total_count": 4,
+    "deep_bear_active": true,
+    "required_above": 3,
+    "label": "退潮空头",
+    "details": {
+      "000001": {
+        "close": 3557.79,
+        "ma20": 3608.962,
+        "above_ma20": false,
+        "ma60": 3641.5888,
+        "above_ma60": false
+      },
+      "000300": {
+        "close": 3920.94,
+        "ma20": 3974.1475,
+        "above_ma20": false,
+        "ma60": 4042.5832,
+        "above_ma60": false
+      },
+      "399006": {
+        "close": 2177.28,
+        "ma20": 2300.398,
+        "above_ma20": false,
+        "ma60": 2463.5843,
+        "above_ma60": false
+      },
+      "000688": {
+        "close": 1206.12,
+        "ma20": 1312.434,
+        "above_ma20": false,
+        "ma60": 1302.3742,
+        "above_ma60": false
+      }
+    }
+  },
+  "top_boards": [
+    {
+      "board_type": "concept",
+      "board_code": "BK1645",
+      "board_name": "昨日打二板以上表现",
+      "rank": 1,
+      "in_top20": true,
+      "pct_chg": 2.73,
+      "excess_pct": 2.86,
+      "limit_up_count": 0,
+      "limit_down_count": 0,
+      "broken_limit_count": 1,
+      "turnover_ratio_5d": 1.0,
+      "ths_hot_hit": false,
+      "consecutive_days": 2,
+      "excess_5d_sum": 7.52,
+      "rank_drop": -6,
+      "stage": "震荡/观察",
+      "strength_score": 48.5
+    }
+  ],
+  "candidates": [],
+  "decision_gates": {
+    "market_ok": false,
+    "regime_ok": false,
+    "market_regime": {
+      "regime": "bear",
+      "regime_code": 0,
+      "above_count": 0,
+      "total_count": 4,
+      "above_ma60_count": 0,
+      "ma60_total_count": 4,
+      "deep_bear_active": true,
+      "required_above": 3,
+      "label": "退潮空头",
+      "details": {
+        "000001": {
+          "close": 3557.79,
+          "ma20": 3608.962,
+          "above_ma20": false,
+          "ma60": 3641.5888,
+          "above_ma60": false
+        },
+        "000300": {
+          "close": 3920.94,
+          "ma20": 3974.1475,
+          "above_ma20": false,
+          "ma60": 4042.5832,
+          "above_ma60": false
+        },
+        "399006": {
+          "close": 2177.28,
+          "ma20": 2300.398,
+          "above_ma20": false,
+          "ma60": 2463.5843,
+          "above_ma60": false
+        },
+        "000688": {
+          "close": 1206.12,
+          "ma20": 1312.434,
+          "above_ma20": false,
+          "ma60": 1302.3742,
+          "above_ma60": false
+        }
+      }
+    },
+    "sentiment_ok": false,
+    "zb_rate_ok": false,
+    "vol_ratio_ok": true,
+    "buy_cutoff_hit": false,
+    "sell_cutoff_hit": false,
+    "blocked_reasons": [
+      "四大指数全线跌破20日线，退潮空头期空仓观望",
+      "午盘大盘情绪17.0不在严格开仓区间[58, 82]",
+      "早盘炸板率39.1%超红线35%，防午后跳水"
+    ]
+  },
+  "etf_panel": {
+    "ok": false,
+    "items": []
+  },
+  "top_news": [
+    {
+      "title": "专家：2027年“两新”政策重在精准提效",
+      "summary": "【专家：2027年“两新”政策重在精准提效】国家发展改革委、财政部近日印发《关于2027年实施大规模设备更新和消费品以旧换新政策的通知》，设备更新聚焦民生改善、绿色低碳、产业升级、安全韧性，消费品以旧换新突出精准化精细化。国家发展改革委国家信息中心经济预测部政策仿真实验室主任肖宏伟接受采访时表示，2027年“两新”政策重点放在精准上，衡量政策关键看补贴补得准不准、更新是否取得实效。",
+      "time_bj": "2026-12-30 11:25:24",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 46,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "强",
+      "scope": "大盘宏观",
+      "affected_sectors": [
+        "大消费"
+      ],
+      "matched_signals": [
+        "政策刺激",
+        "产业升级"
+      ],
+      "analysis_note": "命中政策刺激、产业升级信号，偏暖提振大盘风险偏好，顺带催化大消费，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.2,
+      "rank_score": 70.9
+    },
+    {
+      "title": "云从科技中标赣州银行人脸识别系统国产化升级项目",
+      "summary": "【云从科技中标赣州银行人脸识别系统国产化升级项目】记者从云从科技(688327)获悉，公司中标赣州银行人脸识别系统国产化升级改造项目，进一步深化双方在金融身份安全与自主可控领域的合作。",
+      "time_bj": "2026-12-30 11:03:51",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 32,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "大金融"
+      ],
+      "matched_signals": [
+        "中标订单",
+        "产业升级"
+      ],
+      "analysis_note": "触发中标订单、产业升级催化，利多大金融方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.5,
+      "rank_score": 46.8
+    },
+    {
+      "title": "国家能源局：进一步推动抽水蓄能高质量发展",
+      "summary": "【国家能源局：进一步推动抽水蓄能高质量发展】国家能源局发布《关于进一步推动抽水蓄能高质量发展的指导意见》提出，到2030年，全国抽水蓄能装机规模达到1.6亿千瓦左右，新一代抽水蓄能技术取得突破，“抽水蓄能+”新模式新业态蓬勃发展，一批储能时长8小时以上、具有跨日或周以上调节能力项目启动实施，储能成本稳中有降，布局科学合理、建设积极有序、创新动能强劲、治理协同高效的高质量发展格局基本形成。",
+      "time_bj": "2026-12-30 11:15:54",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 22,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "大盘宏观",
+      "affected_sectors": [
+        "新能源"
+      ],
+      "matched_signals": [
+        "关键突破"
+      ],
+      "analysis_note": "命中关键突破信号，偏暖提振大盘风险偏好，顺带催化新能源，盯紧开盘承接力度。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.3,
+      "rank_score": 43.3
+    },
+    {
+      "title": "亚马逊又涨价了：砍掉AI算力预订折扣 企业客户租一套每周或多掏35万元 年内多次上调部分AI算力服务价格",
+      "summary": "【亚马逊又涨价了：砍掉AI算力预订折扣 企业客户租一套每周或多掏35万元 年内多次上调部分AI算力服务价格】据科技媒体The Next Web当地时间12月29日报道，美国亚马逊公司旗下的亚马逊云科技（AWS）近日调整面向企业客户的折扣政策，将部分新推出的人工智能（AI）算力预订服务排除在协议折扣适用范围之外，其中包括搭载英伟达最新一代GPU（图形处理器）的算力服务。",
+      "time_bj": "2026-12-30 10:52:17",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 22,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "算力AI"
+      ],
+      "matched_signals": [
+        "行业涨价"
+      ],
+      "analysis_note": "触发行业涨价催化，利多算力AI方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.7,
+      "rank_score": 35.3
+    },
+    {
+      "title": "机构：2035年全球物理AI设备出货量预计突破3500万台",
+      "summary": "【机构：2035年全球物理AI设备出货量预计突破3500万台】根据Counterpoint Research的物理AI研究，全球物理AI设备出货量预计将从2025年的280万台增长至2035年的3,500万台以上，年复合增长率为29%。目前，无人机、工业机器人和服务机器人占据市场出货量的主要份额；未来，人形机器人和自动驾驶汽车预计将在出货量及市场价值方面成为重要增长驱动力。",
+      "time_bj": "2026-12-30 11:33:54",
+      "source": "eastmoney",
+      "is_major": true,
+      "score": 20,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "算力AI"
+      ],
+      "matched_signals": [
+        "关键突破"
+      ],
+      "analysis_note": "触发关键突破催化，利多算力AI方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.0,
+      "rank_score": 33.0
+    },
+    {
+      "title": "青岛港全年货物吞吐量突破8亿吨",
+      "summary": "【青岛港全年货物吞吐量突破8亿吨】12月30日，随着366米集装箱船“东方韩国”轮最后一个集装箱起吊装船，山东港口青岛港集团全年货物吞吐量突破8亿吨，集装箱吞吐量突破3600万标箱。",
+      "time_bj": "2026-12-30 11:15:53",
+      "source": "eastmoney",
+      "is_major": false,
+      "score": 20,
+      "direction": "bullish",
+      "direction_label": "利多",
+      "impact_level": "中",
+      "scope": "行业板块",
+      "affected_sectors": [
+        "航运港口"
+      ],
+      "matched_signals": [
+        "关键突破"
+      ],
+      "analysis_note": "触发关键突破催化，利多航运港口方向，留意板块前排竞价强度，不盲目追高。",
+      "is_noise": false,
+      "freshness_weight": 1.0,
+      "age_hours": 0.3,
+      "rank_score": 33.0
+    }
+  ],
+  "hot_list_hash": "def94c3a31019634"
+}
